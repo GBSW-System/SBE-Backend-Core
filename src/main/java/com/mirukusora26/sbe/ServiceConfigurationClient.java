@@ -13,6 +13,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.concurrent.TimeUnit;
+import java.util.UUID;
+import org.slf4j.MDC;
 
 // Spring이 이 클래스의 인스턴스를 만들고, 이후 컨트롤러를 주입한다.
 @Service
@@ -23,6 +25,8 @@ public class ServiceConfigurationClient {
             Metadata.Key.of("x-sbe-gateway-token", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> AUTHORIZATION =
             Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+    private static final Metadata.Key<String> REQUEST_ID =
+            Metadata.Key.of("x-request-id", Metadata.ASCII_STRING_MARSHALLER);
 
     // 모든 호출이 공유하는 스텁, 여기에는 게이트웨이 토큰만 붙인다.
     private final ServiceRegistryGrpc.ServiceRegistryBlockingStub registry;
@@ -59,6 +63,10 @@ public class ServiceConfigurationClient {
 
         var headers = new Metadata();
         headers.put(AUTHORIZATION, authorization);
+
+        // 현재 GET 또는 PUT 요청에서 발급한 ID를 이 RPC에만 붙인다.
+        String reqId = MDC.get(RequestIdFilter.MDC_KEY);
+        headers.put(REQUEST_ID, reqId != null ? reqId : UUID.randomUUID().toString());
 
         return registry
                 .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers))

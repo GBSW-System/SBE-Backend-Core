@@ -37,7 +37,7 @@ async fn main() -> Result<()> {
 
     let url = env::var("DATABASE_URL").context("DATABASE_URL이 필요합니다.")?;
     let db = Database::connect(&url).await.map_err(|error| {
-        telemetry::log_db_error("database.connect", None, &error);
+        telemetry::log_db_error("database.connect", None, None, &error);
         anyhow::anyhow!("PostgreSQL 초기화 실패")
     })?;
 
