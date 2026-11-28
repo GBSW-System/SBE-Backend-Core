@@ -55,7 +55,7 @@ impl RegistryHandler {
             .await
             .map_err(|e| {
                 // DB 장애는 서버에 기록한다. 사용자 토큰은 로그에 넣지 않는다.
-                tracing::error!(%e, "서비스 설정 권한 조회 실패");
+                crate::telemetry::log_db_error("configuration.access", Some(service_id), &e);
                 Status::internal("서비스 설정 권한을 확인할 수 없습니다.")
             })?
             .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
@@ -95,7 +95,7 @@ impl ServiceRegistry for RegistryHandler {
             .await
             .map_err(|err| {
                 // DB 오류는 서버에 기록하고 클라이언트에는 gRPC 오류를 반환한다.
-                eprintln!("서비스 설정 조회 실패 (service_id={service_id}): {err}");
+                crate::telemetry::log_db_error("configuration.read", Some(service_id), &err);
                 Status::internal("서비스 설정을 조회할 수 없습니다.")
             })?;
 
@@ -184,7 +184,7 @@ impl ServiceRegistry for RegistryHandler {
                     ))
                 }
                 ConfigUpdateError::Database(e) => {
-                    tracing::error!(service_id, error = %e, "서비스 설정 저장 실패");
+                    crate::telemetry::log_db_error("configuration.write", Some(service_id), &e);
                     Status::internal("서비스 설정을 저장할 수 없습니다.")
                 }
             })?;

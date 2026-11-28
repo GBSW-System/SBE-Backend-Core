@@ -1,13 +1,14 @@
 mod database;
 mod gateway_auth;
 mod registry_handler;
+mod telemetry;
 
 mod registry {
     // build.rs가 생성한 요청/응답 타입과 ServiceRegistry 트레이트를 가져온다.
     tonic::include_proto!("sbe.registry.v1");
 }
 
-use anyhow::{bail, Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use database::Database;
 use gateway_auth::GatewayAuth;
 use registry::service_registry_server::ServiceRegistryServer;
@@ -25,6 +26,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 async fn main() -> Result<()> {
     // 로컬 .env를 읽는다.
     dotenvy::dotenv().ok();
+    telemetry::init();
 
     let gateway_auth = GatewayAuth::new(
         env::var("SBE_GATEWAY_TOKEN")
@@ -33,8 +35,12 @@ async fn main() -> Result<()> {
             .context("SBE_GATEWAY_TOKEN에 ASCII 토큰을 설정하세요.")?,
     )?;
 
-    // DB 풀을 생성하고 적용 대기 중인 마이그레이션을 실행한다.
-    let db = Database::connect(&env::var("DATABASE_URL")?).await?;
+    let url = env::var("DATABASE_URL").context("DATABASE_URL이 필요합니다.")?;
+    let db = Database::connect(&url).await.map_err(|error| {
+        telemetry::log_db_error("database.connect", None, &error);
+        anyhow::anyhow!("PostgreSQL 초기화 실패")
+    })?;
+
     let addr = env::var("GPRC_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:50051".into())
         .parse()?;
@@ -64,17 +70,23 @@ async fn main() -> Result<()> {
 
     // 이 작업이 끝나면 Tonic이 새 연결을 닫고 진행 중인 RPC를 기다린다.
     let shutdown = async move {
-        // macOS와 Linux에서는 두 신호 중 먼저 들어온 것에 반응한다.
+        // macOS/Linux에서는 먼저 도착한 종료 신호의 이름을 남긴다.
         #[cfg(unix)]
-        tokio::select! {
-            _ = sigint.recv() => {},
-            _ = sigterm.recv() => {},
-        }
+        let signal = tokio::select! {
+            _ = sigint.recv() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+        };
 
         #[cfg(not(unix))]
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("Ctrl+C 수신 실패: {error}");
-        }
+        let signal = match tokio::signal::ctrl_c().await {
+            Ok(()) => "Ctrl+C",
+            Err(error) => {
+                tracing::error!(event = "server.signal_error", %error, "종료 신호 수신 실패");
+                "listener_error"
+            }
+        };
+
+        tracing::info!(event = "server.shutdown_requested", signal, "종료 절차 시작");
     };
 
     // 두 핸들은 같은 상태를 공유한다. 한쪽에서 알리면 다른 쪽의 대기가 풀린다.
@@ -111,7 +123,7 @@ async fn main() -> Result<()> {
         reporter.set_service_status("", ServingStatus::NotServing).await;
     };
 
-    println!("Rust gPRC: {addr}");
+    tracing::info!(event = "server.starting", %addr, "gRPC 서버 시작 시도");
 
     let server = Server::builder()
         .add_service(health_service)
@@ -127,10 +139,18 @@ async fn main() -> Result<()> {
         biased;
         // 서버 종료와 시간 만료가 동시에 준비되면 서버의 실제 결과를 우선한다.
         result = server => result?,
-        _ = grace_expired => anyhow::bail!(
-            "gRPC 종료 대기 시간 {}초 경과", SHUTDOWN_GRACE.as_secs()
-        ),
+        _ = grace_expired => {
+            // 로그에서 제한 시간을 숫자 필드로 조회할 수 있다.
+            let grace_seconds = SHUTDOWN_GRACE.as_secs();
+            tracing::error!(
+                event = "server.shutdown_timeout",
+                grace_seconds,
+                "종료 대기 시간 초과"
+            );
+            anyhow::bail!("gRPC 종료 대기 시간 {grace_seconds}초 경과");
+        }
     }
 
+    tracing::info!(event = "server.stopped", "gRPC 서버 정상 종료");
     Ok(())
 }
