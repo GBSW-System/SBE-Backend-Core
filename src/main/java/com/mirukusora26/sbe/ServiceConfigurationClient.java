@@ -1,10 +1,6 @@
 package com.mirukusora26.sbe;
 
-import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationAtRevisionRequest;
-import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationRequest;
-import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationResponse;
-import com.mirukusora26.sbe.grpc.registry.v1.UpdateServiceConfigurationRequest;
-import com.mirukusora26.sbe.grpc.registry.v1.ServiceRegistryGrpc;
+import com.mirukusora26.sbe.grpc.registry.v1.*;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Status;
@@ -93,6 +89,19 @@ public class ServiceConfigurationClient {
         // 기존 조회와 같은 인증 헤더, 요청 ID, 3초 제한을 사용한다.
         return userStub(authorization).getServiceConfigurationAtRevision(request);
 
+    }
+
+    public ListServiceConfigurationRevisionsResponse listConfigurationRevisions(
+            long serviceId, Long beforeRevision, String authorization) {
+        var request = ListServiceConfigurationRevisionsRequest.newBuilder()
+                .setServiceId(serviceId);
+
+        // 첫 페이지에서는 필드를 생략한다, 사용자가 0을 보내면 Rust가 검증한다.
+        if (beforeRevision != null) {
+            request.setBeforeRevision(beforeRevision);
+        }
+
+        return userStub(authorization).listServiceConfigurationRevisions(request.build());
     }
 
     // PUT 컨트롤러가 호출할 메서드. 저장에 성공하면 새 리비전을 반환한다.

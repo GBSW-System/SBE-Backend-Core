@@ -23,6 +23,7 @@ public class WebSecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET,
                                 "/services/{id}/configuration",
+                                "/services/{id}/configuration/revisions",
                                 "/services/{id}/configuration/revisions/{revision}")
                         .permitAll()
                         .requestMatchers(putConfiguration)
