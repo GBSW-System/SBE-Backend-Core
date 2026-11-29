@@ -1,5 +1,6 @@
 package com.mirukusora26.sbe;
 
+import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationResponse;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
@@ -11,6 +12,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -85,5 +87,45 @@ public class ServiceConfigurationControllerTest {
                     org.junit.jupiter.api.Assertions.assertFalse(id.isBlank());
                     jsonPath("$.requestId").value(id).match(result);
                 });
+    }
+
+    @Test
+    void readsRequestedRevision() throws Exception {
+        // Rust가 보낸 JSON 문자열이 HTTP 응답에서는 JSON 개체로 전달되어야한다.
+        var saved = GetServiceConfigurationResponse.newBuilder()
+                .setConfigurationRevision(1)
+                .setConfigurationJson("{\"enabled\":true}")
+                .build();
+        when(client.getConfigurationAtRevision(7L, 1L, AUTH)).thenReturn(saved);
+
+        mvc.perform(get(URL + "/revisions/{revision}", 1)
+                        .header(HttpHeaders.AUTHORIZATION, AUTH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.configurationRevision").value(1))
+                .andExpect(jsonPath("$.configuration.enabled").value(true));
+    }
+
+    @Test
+    void missingRevisionReturns404() throws Exception {
+        // 서비스 7은 있지만 요청한 리비전 99가 없는 경우이다.
+        when(client.getConfigurationAtRevision(7L, 99L, AUTH))
+                .thenThrow(Status.NOT_FOUND.asRuntimeException());
+
+        mvc.perform(get(URL + "/revisions/{revision}", 99)
+                        .header(HttpHeaders.AUTHORIZATION, AUTH))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("REVISION_NOT_FOUND"));
+    }
+
+    @Test
+    void historyPermissionDeniedReturns403() throws Exception {
+        // Rust가 읽기 권한을 거부하면 Java도 403과 권한 오류 코드를 돌려준다.
+        when(client.getConfigurationAtRevision(7L, 1L, AUTH))
+                .thenThrow(Status.PERMISSION_DENIED.asRuntimeException());
+
+        mvc.perform(get(URL + "/revisions/{revision}", 1)
+                        .header(HttpHeaders.AUTHORIZATION, AUTH))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("PERMISSION_DENIED"));
     }
 }

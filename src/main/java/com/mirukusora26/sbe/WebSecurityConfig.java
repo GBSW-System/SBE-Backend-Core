@@ -21,7 +21,9 @@ public class WebSecurityConfig {
                 // CSRF 예외를 해당 메서드와 경로에만 적용한다.
                 .csrf(csrf -> csrf.ignoringRequestMatchers(putConfiguration))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(HttpMethod.GET, "/services/{id}/configuration")
+                        .requestMatchers(HttpMethod.GET,
+                                "/services/{id}/configuration",
+                                "/services/{id}/configuration/revisions/{revision}")
                         .permitAll()
                         .requestMatchers(putConfiguration)
                         .permitAll()
