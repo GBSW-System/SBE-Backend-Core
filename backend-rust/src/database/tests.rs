@@ -61,5 +61,22 @@ async fn stale_revision_cannot_overwrite_configuration(pool: PgPool) -> anyhow::
     .await?;
     assert_eq!(history_count, 1);
 
+    // 현재 설정을 비워서  리비전 2를 만든다.
+    let next = db
+        .update_service_configuration(service_id, 1, None, user_id)
+        .await?;
+    assert_eq!(next, 2);
+
+    // 현재 값이 비어있어도 리비전 1을 요청하면 당시 설정이 나와야한다.
+    let old = db
+        .read(ReadQuery::ServiceConfigurationAt { service_id, revision: 1 })
+        .await?;
+    let ReadResult::ServiceConfiguration(Some(old)) = old else {
+        anyhow::bail!("리비전 1을 찾을 수 없습니다.");
+    };
+
+    assert_eq!(old.configuration_revision, 1);
+    assert_eq!(old.configuration, row.configuration);
+
     Ok(())
 }
