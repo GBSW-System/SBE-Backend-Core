@@ -14,6 +14,10 @@ service ServiceRegistry {
   rpc GetServiceConfiguration(GetServiceConfigurationRequest)
       returns (GetServiceConfigurationResponse);
 
+  // 지정한 리비전에 저장된 서비스 설정을 조회한다.
+  rpc GetServiceConfigurationAtRevision(GetServiceConfigurationAtRevisionRequest)
+      returns (GetServiceConfigurationResponse);
+
   // 호출자가 읽었던 리비전을 기준으로 설정을 저장하거나 지운다.
   rpc UpdateServiceConfiguration(UpdateServiceConfigurationRequest)
       returns (UpdateServiceConfigurationResponse);
@@ -22,6 +26,14 @@ service ServiceRegistry {
 message GetServiceConfigurationRequest {
   // 필드 식별 번호는 1이다.
   int64 service_id = 1;
+}
+
+message GetServiceConfigurationAtRevisionRequest {
+  // 어느 서비스의 설정 이력을 조회할지 지정한다.
+  int64 service_id = 1;
+
+  // 조회할 리비전 번호이다. 첫 번째로 지정된 설정은 리비전 1이다. (여기서 2는 식별번호.)
+  int64 revision = 2;
 }
 
 message GetServiceConfigurationResponse {
