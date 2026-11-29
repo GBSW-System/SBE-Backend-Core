@@ -8,7 +8,7 @@ mod registry {
     tonic::include_proto!("sbe.registry.v1");
 }
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use database::Database;
 use gateway_auth::GatewayAuth;
 use registry::service_registry_server::ServiceRegistryServer;

@@ -49,4 +49,33 @@ pub(crate) fn log_db_error(
         sqlstate = sqlstate.as_deref(),
         "DB 작업 실패"
     );
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keeps_request_id_from_gateway() {
+            let id = "550e8400-e29b-41d4-a716-446655440000";
+            let mut metadata = MetadataMap::new();
+            metadata.insert("x-request-id", id.parse().unwrap());
+
+            // Rust가 여기서 새 ID를 발급하면 로그와 연결할 수 없다.
+            assert_eq!(request_id(&metadata).to_string(), id);
+        }
+
+        #[test]
+        fn generates_request_id_for_missing_invalid_metadata() {
+            let mut metadata = MetadataMap::new();
+            let missing = request_id(&metadata);
+
+            metadata.insert("x-request-id", "invalid".parse().unwrap());
+            let invalid = request_id(&metadata);
+
+            // ID가 없거나 형식이 잘못된 기존 gRPC 흐름도 각각 추적할 수 있어야한다.
+            assert_eq!(missing.get_version_num(), 4);
+            assert_eq!(invalid.get_version_num(), 4);
+            assert_eq!(missing, invalid);
+        }
+    }
 }
