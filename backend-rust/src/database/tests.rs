@@ -144,3 +144,37 @@ async fn history_requires_read_access_to_target_service(pool: PgPool) {
         assert_eq!(e.code(), Code::PermissionDenied);
     }
 }
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn lists_configuration_revisions_by_page(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool };
+
+    // 실제 저장 함수를 사용해 서비스 101의 리비전을 2에서 22까지 올린다.
+    for expected in 2..22 {
+        db.update_service_configuration(101, expected, None, 1).await?;
+    }
+
+    let first = db.list_configuration_revisions(101, None).await?;
+    assert_eq!(first.revisions, (3..=22).rev().collect::<Vec<_>>());
+    assert_eq!(first.next_before_revision, Some(3));
+
+    // 실제 첫 응답이 준 번호를 넘겨야 두 페이지 사이의 중복도 잡을 수 있다.
+    let second = db.list_configuration_revisions(101, first.next_before_revision).await?;
+    assert_eq!(second.revisions, vec![2, 1]);
+    assert_eq!(second.next_before_revision, None);
+
+    // 정확히 20개 남았으면 이 페이지가 마지막이다.
+    let exact = db.list_configuration_revisions(101, Some(21)).await?;
+    assert_eq!(exact.revisions, (1..=20).rev().collect::<Vec<_>>());
+    assert_eq!(exact.next_before_revision, None);
+
+    // 다른 서비스의 이력이 섞이거나 첫 리비전보다 오래된 값이 나오면 안 된다.
+    let other = db.list_configuration_revisions(102, None).await?;
+    assert_eq!(other.revisions, vec![1]);
+    assert_eq!(other.next_before_revision, None);
+
+    let empty = db.list_configuration_revisions(101, Some(1)).await?;
+    assert!(empty.revisions.is_empty());
+    assert_eq!(empty.next_before_revision, None);
+    Ok(())
+}

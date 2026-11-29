@@ -3,7 +3,7 @@ mod initialize_db;
 mod tests;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use sqlx::PgPool;
+use sqlx::{PgPool, query_scalar};
 
 #[derive(Clone)]
 pub struct Database {
@@ -57,6 +57,15 @@ pub enum ConfigUpdateError {
     Database(#[from] sqlx::Error),
 }
 
+const CONFIGURATION_HISTORY_PAGE_SIZE: usize = 20;
+
+pub struct ConfigurationRevisionPage {
+    // 최신 리비전부터 담는다.
+    pub revisions: Vec<i64>,
+
+    // 다음 호출의 before_revision에 넣을 값, 마지막 페이지면 None이다.
+    pub next_before_revision: Option<i64>,
+}
 impl Database {
     pub async fn read(&self, query: ReadQuery) -> Result<ReadResult, sqlx::Error> {
         match query {
@@ -96,7 +105,10 @@ impl Database {
                 Ok(ReadResult::ServiceConfiguration(row))
             }
 
-            ReadQuery::ServiceConfigurationAt { service_id, revision } => {
+            ReadQuery::ServiceConfigurationAt {
+                service_id,
+                revision,
+            } => {
                 // 서비스마다 리비전 1이 있을 수 있으므로 두 값을 함께 조회한다.
                 let row = sqlx::query_as::<_, ServiceConfigRow>(
                     "SELECT configuration, revision AS configuration_revision
@@ -113,6 +125,39 @@ impl Database {
         }
     }
 
+    pub async fn list_configuration_revisions(
+        &self,
+        service_id: i64,
+        before_revision: Option<i64>,
+    ) -> Result<ConfigurationRevisionPage, sqlx::Error> {
+        // 첫 번째 페이지는 None, 두 번째 페이지부터는 직전 페이지의 마지막 번호를 받는다.
+        let mut revisions = sqlx::query_scalar::<_, i64>(
+            "SELECT revision
+                 FROM service_configuration_versions
+                 WHERE service_id = $1
+                    AND ($2::bigint IS NULL OR revision < $2)
+                ORDER BY revision DESC
+                                  LIMIT $3",
+        )
+        .bind(service_id)
+        .bind(before_revision)
+        .bind((CONFIGURATION_HISTORY_PAGE_SIZE + 1) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        // 21번 째 행이 있어야 다음 페이지가 있다. 사용자에게는 20개의 행만 돌려준다.
+        let next_before_revision = if revisions.len() > CONFIGURATION_HISTORY_PAGE_SIZE {
+            revisions.truncate(CONFIGURATION_HISTORY_PAGE_SIZE);
+            revisions.last().copied()
+        } else {
+            None
+        };
+
+        Ok(ConfigurationRevisionPage {
+            revisions,
+            next_before_revision,
+        })
+    }
     pub async fn read_many(
         &self,
         queries: Vec<ReadQuery>,
