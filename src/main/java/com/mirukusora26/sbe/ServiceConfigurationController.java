@@ -42,7 +42,7 @@ public class ServiceConfigurationController {
         var body = json.createObjectNode();
 
         // 결과가 앖어도 응답에는 "revisions": []가 들어간다.
-        var revisions = body.putArray("revision");
+        var revisions = body.putArray("revisions");
         for (long revision : page.getRevisionsList()) {
             revisions.add(revision);
         }
