@@ -3831,6 +3831,7 @@ dependencies = [
  "futures",
  "hmac",
  "jsonwebtoken",
+ "log",
  "metrics",
  "metrics-exporter-prometheus",
  "mime",

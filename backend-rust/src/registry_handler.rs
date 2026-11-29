@@ -1,10 +1,7 @@
 use crate::database::ConfigUpdateError;
 use crate::database::ConfigurationAction;
 use crate::database::{Database, ReadQuery, ReadResult};
-use crate::registry::{
-    GetServiceConfigurationRequest, GetServiceConfigurationResponse,
-    service_registry_server::ServiceRegistry,
-};
+use crate::registry::{service_registry_server::ServiceRegistry, GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest, GetServiceConfigurationResponse};
 use crate::registry::{
     UpdateServiceConfigurationRequest, UpdateServiceConfigurationResponse,
     update_service_configuration_request::Change,
@@ -31,6 +28,63 @@ impl RegistryHandler {
         Self { db }
     }
 
+    async fn read_configuration(
+        &self,
+        metadata: &MetadataMap,
+        service_id: i64,
+        revision: Option<i64>,
+    ) -> Result<Response<GetServiceConfigurationResponse>, Status> {
+        let request_id = crate::telemetry::request_id(metadata);
+
+        // 현재 설정과 이력 모두 해당 서비스의 읽기 권한이 필요하다.
+        // 권한을 먼저 확인해야 다른 서비스의 이력 존재 여부도 노출되지 않는다.
+        self.require_configuration_access(
+            metadata,
+            service_id,
+            ConfigurationAction::Read,
+            request_id,
+        )
+            .await?;
+
+        // 조회할 테이블과, 결과가 없을 때 돌려줄 메시지를 함께 고른다.
+        let (query, missing) = match revision {
+            None => (
+                ReadQuery::ServiceConfiguration(service_id),
+                "서비스를 찾을 수 없습니다.",
+            ),
+            Some(n) if n < 1 => {
+                return Err(Status::invalid_argument("revision은 1 이상이어야 합니다."));
+            }
+            Some(revision) => (
+                ReadQuery::ServiceConfigurationAt { service_id, revision },
+                "해당 서비스의 설정 리비전을 찾을 수 없습니다.",
+            ),
+        };
+
+        let result = self.db.read(query).await.map_err(|e| {
+            crate::telemetry::log_db_error(
+                "configuration.read",
+                Some(service_id),
+                Some(request_id),
+                &e,
+            );
+            Status::internal("서비스 설정을 조회할 수 없습니다.")
+        })?;
+
+        let row = match result {
+            ReadResult::ServiceConfiguration(Some(row)) => row,
+            ReadResult::ServiceConfiguration(None) => {
+                return Err(Status::not_found(missing));
+            }
+            _ => return Err(Status::internal("조회 결과 타입이 올바르지 않습니다.")),
+        };
+
+        Ok(Response::new(GetServiceConfigurationResponse {
+            // SQL NULL이면 필드를 생략하고, JSON null이면 문자열 "null"을 보낸다.
+            configuration_json: row.configuration.map(|v| v.to_string()),
+            configuration_revision: row.configuration_revision,
+        }))
+    }
     async fn require_configuration_access(
         &self,
         metadata: &MetadataMap,
@@ -78,48 +132,19 @@ impl ServiceRegistry for RegistryHandler {
         &self,
         request: Request<GetServiceConfigurationRequest>,
     ) -> Result<Response<GetServiceConfigurationResponse>, Status> {
-        let request_id = crate::telemetry::request_id(request.metadata());
-        // get_ref()로 ID만 빌려 읽으면 같은 요청에서 metadata()도 읽을 수 있다.
-        let service_id = request.get_ref().service_id;
-
-        // 해당 서비스의 read 권한을 확인한다.
-        // 조회에서는 사용자 ID를 쓸 일이 없으므로 성고 여부만 확인한다.
-        self.require_configuration_access(
-            request.metadata(),
-            service_id,
-            ConfigurationAction::Read,
-            request_id,
-        )
-        .await?;
-
-        let result = self
-            .db
-            .read(ReadQuery::ServiceConfiguration(service_id))
+        // 기존 RPC는 리비전을 지정하지 안으므로 현재 설정을 조회한다.
+        self.read_configuration(request.metadata(), request.get_ref().service_id, None)
             .await
-            .map_err(|err| {
-                // DB 오류는 서버에 기록하고 클라이언트에는 gRPC 오류를 반환한다.
-                crate::telemetry::log_db_error("configuration.read", Some(service_id), Some(request_id), &err);
-                Status::internal("서비스 설정을 조회할 수 없습니다.")
-            })?;
+    }
 
-        let row = match result {
-            // 서비스가 존재하면 설정값이 SQL NULL이어도 row는 존재한다.
-            ReadResult::ServiceConfiguration(Some(row)) => row,
-
-            // 여기서 None은 서비스 행 자체를 찾지는 못했다는 뜻이다.
-            ReadResult::ServiceConfiguration(None) => {
-                return Err(Status::not_found("서비스를 찾을 수 없습니다."));
-            }
-
-            // 요청한 쿼리와 다른 종류의 결과가 오면 내부 구현 오류이다.
-            _ => return Err(Status::internal("조회 결과 타입이 일치하지 않습니다.")),
-        };
-
-        Ok(Response::new(GetServiceConfigurationResponse {
-            // Some(JSON)이면 문자열로, SQL NULL이면 필드 생략으로 전달한다.
-            configuration_json: row.configuration.map(|value| value.to_string()),
-            configuration_revision: row.configuration_revision,
-        }))
+    async fn get_service_configuration_at_revision(
+        &self,
+        request: Request<GetServiceConfigurationAtRevisionRequest>,
+    ) -> Result<Response<GetServiceConfigurationResponse>, Status> {
+        // 본문에서 서비스 ID와 리비전을 빌려 읽고, 헤더는 권한 검사에 넘긴다.
+        let input = request.get_ref();
+        self.read_configuration(request.metadata(), input.service_id, Some(input.revision))
+            .await
     }
 
     async fn update_service_configuration(
