@@ -7,13 +7,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.RequestHeader;
-import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.PutMapping;
-import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.*;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -36,6 +30,29 @@ public class ServiceConfigurationController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
             String authorization) {
         return configurationResponse(client.getConfiguration(serviceId, authorization));
+    }
+
+    @GetMapping("/services/{id}/configuration/revisions")
+    public ResponseEntity<ObjectNode> listConfigurationRevisions(
+            @PathVariable("id") long serviceId,
+            @RequestParam(name = "beforeRevision", required = false) Long beforeRevision,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
+            String authorization) {
+        var page = client.listConfigurationRevisions(serviceId, beforeRevision, authorization);
+        var body = json.createObjectNode();
+
+        // 결과가 앖어도 응답에는 "revisions": []가 들어간다.
+        var revisions = body.putArray("revisions");
+        for (long revision : page.getRevisionsList()) {
+            revisions.add(revision);
+        }
+
+        // 마지막 페이지에서는 nextBeforeRevision 필드를 생략한다.
+        if (page.hasNextBeforeRevision()) {
+            body.put("nextBeforeRevision", page.getNextBeforeRevision());
+        }
+
+        return ResponseEntity.ok(body);
     }
 
     @GetMapping("/services/{id}/configuration/revisions/{revision}")

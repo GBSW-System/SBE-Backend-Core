@@ -2,8 +2,7 @@ use super::{ConfigUpdateError, Database, ReadQuery, ReadResult};
 use serde_json::json;
 use sqlx::PgPool;
 use tonic::{Code, Request};
-use log::error;
-use crate::registry::GetServiceConfigurationAtRevisionRequest;
+use crate::registry::{GetServiceConfigurationAtRevisionRequest, ListServiceConfigurationRevisionsRequest};
 use crate::registry::service_registry_server::ServiceRegistry;
 use crate::registry_handler::RegistryHandler;
 
@@ -143,4 +142,116 @@ async fn history_requires_read_access_to_target_service(pool: PgPool) {
 
         assert_eq!(e.code(), Code::PermissionDenied);
     }
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn lists_configuration_revisions_by_page(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool };
+
+    // 실제 저장 함수를 사용해 서비스 101의 리비전을 2에서 22까지 올린다.
+    for expected in 2..22 {
+        db.update_service_configuration(101, expected, None, 1).await?;
+    }
+
+    let first = db.list_configuration_revisions(101, None).await?;
+    assert_eq!(first.revisions, (3..=22).rev().collect::<Vec<_>>());
+    assert_eq!(first.next_before_revision, Some(3));
+
+    // 실제 첫 응답이 준 번호를 넘겨야 두 페이지 사이의 중복도 잡을 수 있다.
+    let second = db.list_configuration_revisions(101, first.next_before_revision).await?;
+    assert_eq!(second.revisions, vec![2, 1]);
+    assert_eq!(second.next_before_revision, None);
+
+    // 정확히 20개 남았으면 이 페이지가 마지막이다.
+    let exact = db.list_configuration_revisions(101, Some(21)).await?;
+    assert_eq!(exact.revisions, (1..=20).rev().collect::<Vec<_>>());
+    assert_eq!(exact.next_before_revision, None);
+
+    // 다른 서비스의 이력이 섞이거나 첫 리비전보다 오래된 값이 나오면 안 된다.
+    let other = db.list_configuration_revisions(102, None).await?;
+    assert_eq!(other.revisions, vec![1]);
+    assert_eq!(other.next_before_revision, None);
+
+    let empty = db.list_configuration_revisions(101, Some(1)).await?;
+    assert!(empty.revisions.is_empty());
+    assert_eq!(empty.next_before_revision, None);
+    Ok(())
+}
+
+fn list_request(
+    service_id: i64,
+    before_revision: Option<i64>,
+) -> Request<ListServiceConfigurationRevisionsRequest> {
+    let mut request = Request::new(ListServiceConfigurationRevisionsRequest {
+        service_id,
+        before_revision
+    });
+
+    // 테스트 DB에 등록된 교사 세션을 gRPC 요청 헤더에 넣는다.
+    request.metadata_mut().insert(
+        "authorization",
+        "Bearer history-test-session".parse().unwrap(),
+    );
+
+    request
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn list_rpc_returns_pages(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool };
+
+    // 서비스 101은 리비전 2에서 시작한다. 22까지 올려 두 페이지를 만든다.
+    for expected in 2..22 {
+        db.update_service_configuration(101, expected, None, 1).await?;
+    }
+
+    let handler = RegistryHandler::new(db);
+    let list = |cursor| {
+        handler.list_service_configuration_revisions(list_request(101, cursor))
+    };
+
+    let first = list(None).await?.into_inner();
+    assert_eq!(first.revisions, (3..=22).rev().collect::<Vec<_>>());
+    assert_eq!(first.next_before_revision, Some(3));
+
+    // 클라이언트가 첫 응답의 커서를 넘기면 남은 리비전 2, 1을 받아야 한다.
+    let second = list(first.next_before_revision).await?.into_inner();
+    assert_eq!(second.revisions, vec![2, 1]);
+    assert_eq!(second.next_before_revision, None);
+
+    // 1보다 오래된 리비전은 없다. 빈 페이지도 성공 응답이다.
+    let empty = list(Some(1)).await?.into_inner();
+    assert!(empty.revisions.is_empty());
+    assert_eq!(empty.next_before_revision, None);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn list_rpc_checks_access_and_cursor(pool: PgPool) {
+    let handler = RegistryHandler::new(Database { pool });
+    let list = |id, cursor| {
+        handler.list_service_configuration_revisions(list_request(id, cursor))
+    };
+
+    // 읽기 권한이 있는 서비스에서 0이나 음수를 직접 보내면 잘못된 요청이다.
+    for cursor in [0, -1] {
+        let error = list(101, Some(cursor)).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+    }
+
+    // 102에는 읽기 권한이 없다. 커서가 잘못됐더라도 권한 검사에서 먼저 끝난다.
+    for cursor in [None, Some(0), Some(1)] {
+        let error = list(102, cursor).await.unwrap_err();
+        assert_eq!(error.code(), Code::PermissionDenied);
+    }
+
+    // 세션 없이 호출한 경우와 로그인했지만 권한이 없는 경우도 구분한다.
+    let anonymous = Request::new(ListServiceConfigurationRevisionsRequest {
+        service_id: 101,
+        before_revision: None,
+    });
+    let error = handler.list_service_configuration_revisions(anonymous)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unauthenticated);
 }

@@ -1,6 +1,7 @@
 package com.mirukusora26.sbe;
 
 import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationResponse;
+import com.mirukusora26.sbe.grpc.registry.v1.ListServiceConfigurationRevisionsResponse;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
@@ -33,6 +34,43 @@ public class ServiceConfigurationControllerTest {
     // Rust로 나가는 호출은 테스트가 제어한다. 실제 토큰이나 DB는 필요없다.
     @MockitoBean
     private ServiceConfigurationClient client;
+
+    @Test
+    void firstPageReturnsRevisionsAndNextCursor() throws Exception {
+        // 커서를 생략하면 첫 페이지에 리비전 22부터 3까지, 총 20개가 온다.
+        var page = ListServiceConfigurationRevisionsResponse.newBuilder();
+        for (long revision = 22; revision >= 3; revision--) {
+            page.addRevisions(revision);
+        }
+        when(client.listConfigurationRevisions(7L, null, AUTH))
+                .thenReturn(page.setNextBeforeRevision(3).build());
+
+        mvc.perform(get(URL + "/revisions").header(HttpHeaders.AUTHORIZATION, AUTH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.revisions.length()").value(20))
+                .andExpect(jsonPath("$.revisions[0]").value(22))
+                .andExpect(jsonPath("$.revisions[19]").value(3))
+                .andExpect(jsonPath("$.nextBeforeRevision").value(3));
+    }
+
+    @Test
+    void lastPageUsesCursorAndOmitsNextCursor() throws Exception {
+        // beforeRevision=3을 전달하면 남은 리비전 2와 1이 온다.
+        var page = ListServiceConfigurationRevisionsResponse.newBuilder()
+                .addRevisions(2)
+                .addRevisions(1)
+                .build();
+        when(client.listConfigurationRevisions(7L, 3L, AUTH)).thenReturn(page);
+
+        mvc.perform(get(URL + "/revisions")
+                        .param("beforeRevision", "3")
+                        .header(HttpHeaders.AUTHORIZATION, AUTH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.revisions.length()").value(2))
+                .andExpect(jsonPath("$.revisions[0]").value(2))
+                .andExpect(jsonPath("$.revisions[1]").value(1))
+                .andExpect(jsonPath("$.nextBeforeRevision").doesNotHaveJsonPath());
+    }
 
     @Test
     void missingExpectedRevisionReturns400() throws Exception {

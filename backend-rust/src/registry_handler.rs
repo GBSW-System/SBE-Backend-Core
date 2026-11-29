@@ -1,7 +1,11 @@
 use crate::database::ConfigUpdateError;
 use crate::database::ConfigurationAction;
 use crate::database::{Database, ReadQuery, ReadResult};
-use crate::registry::{service_registry_server::ServiceRegistry, GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest, GetServiceConfigurationResponse};
+use crate::registry::{
+    GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest,
+    GetServiceConfigurationResponse, ListServiceConfigurationRevisionsRequest,
+    ListServiceConfigurationRevisionsResponse, service_registry_server::ServiceRegistry,
+};
 use crate::registry::{
     UpdateServiceConfigurationRequest, UpdateServiceConfigurationResponse,
     update_service_configuration_request::Change,
@@ -44,7 +48,7 @@ impl RegistryHandler {
             ConfigurationAction::Read,
             request_id,
         )
-            .await?;
+        .await?;
 
         // 조회할 테이블과, 결과가 없을 때 돌려줄 메시지를 함께 고른다.
         let (query, missing) = match revision {
@@ -56,7 +60,10 @@ impl RegistryHandler {
                 return Err(Status::invalid_argument("revision은 1 이상이어야 합니다."));
             }
             Some(revision) => (
-                ReadQuery::ServiceConfigurationAt { service_id, revision },
+                ReadQuery::ServiceConfigurationAt {
+                    service_id,
+                    revision,
+                },
                 "해당 서비스의 설정 리비전을 찾을 수 없습니다.",
             ),
         };
@@ -110,7 +117,12 @@ impl RegistryHandler {
             .await
             .map_err(|e| {
                 // DB 장애는 서버에 기록한다. 사용자 토큰은 로그에 넣지 않는다.
-                crate::telemetry::log_db_error("configuration.access", Some(service_id), Some(request_id), &e);
+                crate::telemetry::log_db_error(
+                    "configuration.access",
+                    Some(service_id),
+                    Some(request_id),
+                    &e,
+                );
                 Status::internal("서비스 설정 권한을 확인할 수 없습니다.")
             })?
             .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
@@ -147,6 +159,47 @@ impl ServiceRegistry for RegistryHandler {
             .await
     }
 
+    async fn list_service_configuration_revisions(
+        &self,
+        request: Request<ListServiceConfigurationRevisionsRequest>,
+    ) -> Result<Response<ListServiceConfigurationRevisionsResponse>, Status> {
+        let req_id = crate::telemetry::request_id(request.metadata());
+        let input = request.get_ref();
+
+        // 리비전 번호 목록도 해당 서비스의 설정 읽기 권한이 필요하다.
+        self.require_configuration_access(
+            request.metadata(),
+            input.service_id,
+            ConfigurationAction::Read,
+            req_id,
+        )
+        .await?;
+
+        // 첫 페이지(None)는 허용하고, 직접 보낸 0과 음수는 거절한다.
+        if input.before_revision.is_some_and(|rev| rev <= 0) {
+            return Err(Status::invalid_argument("before_revision은 1 이상이어야 합니디."));
+        }
+
+        let page = self.db
+            .list_configuration_revisions(input.service_id, input.before_revision)
+            .await
+            .map_err(|e| {
+                crate::telemetry::log_db_error(
+                    "configuration.list_revision",
+                    Some(input.service_id),
+                    Some(req_id),
+                    &e,
+                );
+                Status::internal("서비스 설정 리비전 목록을 조회할 수 없습니다.")
+            })?;
+
+        // 빈 페이지도 정상 응답이다, DB에서 계산한 다음 커서를 그대로 전달한다.
+        Ok(Response::new(ListServiceConfigurationRevisionsResponse {
+            revisions: page.revisions,
+            next_before_revision: page.next_before_revision,
+        }))
+    }
+
     async fn update_service_configuration(
         &self,
         request: Request<UpdateServiceConfigurationRequest>,
@@ -156,8 +209,8 @@ impl ServiceRegistry for RegistryHandler {
 
         // 수정에는 같은 서비스의 write 권한이 필요하다.
         // 반환된 user_id는 아래 DB 저장 호출에서 changed_by로 사용한다.
-        let user_id = self.
-            require_configuration_access(
+        let user_id = self
+            .require_configuration_access(
                 request.metadata(),
                 service_id,
                 ConfigurationAction::Write,
@@ -214,7 +267,12 @@ impl ServiceRegistry for RegistryHandler {
                     ))
                 }
                 ConfigUpdateError::Database(e) => {
-                    crate::telemetry::log_db_error("configuration.write", Some(service_id), Some(request_id), &e);
+                    crate::telemetry::log_db_error(
+                        "configuration.write",
+                        Some(service_id),
+                        Some(request_id),
+                        &e,
+                    );
                     Status::internal("서비스 설정을 저장할 수 없습니다.")
                 }
             })?;
