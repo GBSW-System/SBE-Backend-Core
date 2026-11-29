@@ -50,7 +50,7 @@ class ServiceConfigurationHttpTest {
 
             String firstId = first.headers().firstValue("X-Request-Id").orElseThrow();
             String secondId = second.headers().firstValue("X-Request-Id").orElseThrow();
-            assertEquals(firstId, secondId);
+            assertNotEquals(firstId, secondId);
 
             for (String id : List.of(firstId, secondId)) {
                 UUID uuid = UUID.fromString(id);
