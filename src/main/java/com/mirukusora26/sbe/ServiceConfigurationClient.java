@@ -1,6 +1,6 @@
 package com.mirukusora26.sbe;
 
-
+import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationAtRevisionRequest;
 import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationRequest;
 import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationResponse;
 import com.mirukusora26.sbe.grpc.registry.v1.UpdateServiceConfigurationRequest;
@@ -80,6 +80,19 @@ public class ServiceConfigurationClient {
                 .build();
 
         return userStub(authorization).getServiceConfiguration(request);
+    }
+
+    // 저장한 리비전에 저장된 설정과 당시 리비전 번호를 반환한다.
+    public GetServiceConfigurationResponse getConfigurationAtRevision(
+            long serviceId, long revision, String authorization) {
+        var request = GetServiceConfigurationAtRevisionRequest.newBuilder()
+                .setServiceId(serviceId)
+                .setRevision(revision)
+                .build();
+
+        // 기존 조회와 같은 인증 헤더, 요청 ID, 3초 제한을 사용한다.
+        return userStub(authorization).getServiceConfigurationAtRevision(request);
+
     }
 
     // PUT 컨트롤러가 호출할 메서드. 저장에 성공하면 새 리비전을 반환한다.

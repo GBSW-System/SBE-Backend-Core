@@ -1,5 +1,7 @@
 package com.mirukusora26.sbe;
 
+import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationResponse;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -33,25 +35,39 @@ public class ServiceConfigurationController {
             @PathVariable("id") long serviceId,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
             String authorization) {
+        return configurationResponse(client.getConfiguration(serviceId, authorization));
+    }
+
+    @GetMapping("/services/{id}/configuration/revisions/{revision}")
+    public ResponseEntity<?> getConfigurationAtRevision(
+            @PathVariable("id") long serviceId,
+            @PathVariable("revision") long revision,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
+            String authorization) {
+        try {
+            var result = client.getConfigurationAtRevision(serviceId, revision, authorization);
+            return configurationResponse(result);
+        } catch (StatusRuntimeException e) {
+            // 이 RPC에서 NOT_FOUND는 요청한 리비전이 없다는 뜻이다.
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                return ApiError.response(HttpStatus.NOT_FOUND, "REVISION_NOT_FOUND");
+            }
+            // 인증 실패, 권한 부족, 시간 초과 등은 기존 공통 처리기로 보낸다.
+            throw e;
+        }
+    }
+
+    private ResponseEntity<?> configurationResponse(GetServiceConfigurationResponse result) {
+        var body = json.createObjectNode();
+        body.put("configurationRevision", result.getConfigurationRevision());
 
         try {
-            // ex. GET /services/7/configuration -> serviceId는 7
-            // Authorization 헤더 전체를 전달한다. "Bearer "를 다시 붙이지 않는다.
-            // required = false 이므로 헤더가 없어도 아래에서 일관되게 401로 처리할 수 있다.
-            var result = client.getConfiguration(serviceId, authorization);
-
-            var body = json.createObjectNode();
-            body.put("configurationRevision", result.getConfigurationRevision());
-
+            // SQL NULL이면 필드를 생략하고, JSON 값은 원래 타입으로 돌려준다.
             if (result.hasConfigurationJson()) {
-                // Rust는 JSON을 문자열로 보낸다. -> readTree로 파싱해야
-                // HTTP 응답에서 {"enabled": true}가 되어 실제 JSON 객체로 전달된다.
                 body.set("configuration", json.readTree(result.getConfigurationJson()));
             }
-
             return ResponseEntity.ok(body);
         } catch (JacksonException e) {
-            // Rust에서 받은 설정 문자열을 JSON으로 해석할 수 없는 경우
             return ApiError.response(HttpStatus.BAD_GATEWAY, "INVALID_UPSTREAM_RESPONSE");
         }
     }
