@@ -27,6 +27,7 @@ pub enum ReadQuery {
     ServiceName(String),       // 서비스 code로 이름 조회
     EnrolledCount(i32),        // 학년도로 재학 중인 학생 수 조회
     ServiceConfiguration(i64), // 서비스 ID로 설정 조회
+    ServiceConfigurationAt { service_id: i64, revision: i64 }, // 서비스 하나의 과거 설정을 지정한 리비전으로 조회
 }
 
 // SQL 결과 행을 컬럼 이름에 맞춰 이 구조체로 변환한다.
@@ -89,6 +90,21 @@ impl Database {
                             WHERE id = $1",
                 )
                 .bind(service_id)
+                .fetch_optional(&self.pool)
+                .await?;
+
+                Ok(ReadResult::ServiceConfiguration(row))
+            }
+
+            ReadQuery::ServiceConfigurationAt { service_id, revision } => {
+                // 서비스마다 리비전 1이 있을 수 있으므로 두 값을 함께 조회한다.
+                let row = sqlx::query_as::<_, ServiceConfigRow>(
+                    "SELECT configuration, revision AS configuration_revision
+                         FROM service_configuration_versions
+                         WHERE service_id = $1 AND revision = $2",
+                )
+                .bind(service_id)
+                .bind(revision)
                 .fetch_optional(&self.pool)
                 .await?;
 
@@ -192,7 +208,7 @@ impl Database {
 
         let action_name = match action {
             ConfigurationAction::Read => "read",
-            ConfigurationAction::Write => "write"
+            ConfigurationAction::Write => "write",
         };
 
         // include_str()는 빌드할 때 SQL 파일의 내용을 문자열로 포함한다.

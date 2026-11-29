@@ -29,7 +29,7 @@ public class ServiceConfigurationController {
     }
 
     @GetMapping("/services/{id}/configuration")
-    public ResponseEntity<ObjectNode> getConfiguration(
+    public ResponseEntity<?> getConfiguration(
             @PathVariable("id") long serviceId,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
             String authorization) {
@@ -52,38 +52,33 @@ public class ServiceConfigurationController {
             return ResponseEntity.ok(body);
         } catch (JacksonException e) {
             // Rust에서 받은 설정 문자열을 JSON으로 해석할 수 없는 경우
-            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).build();
+            return ApiError.response(HttpStatus.BAD_GATEWAY, "INVALID_UPSTREAM_RESPONSE");
         }
     }
 
     @ExceptionHandler(StatusRuntimeException.class)
-    public ResponseEntity<Void> handleGrpcError(StatusRuntimeException e) {
-        var status = switch (e.getStatus().getCode()) {
-            case UNAUTHENTICATED -> HttpStatus.UNAUTHORIZED;
-            case PERMISSION_DENIED -> HttpStatus.FORBIDDEN;
-            case INVALID_ARGUMENT -> HttpStatus.BAD_REQUEST;
-            case NOT_FOUND -> HttpStatus.NOT_FOUND;
-            case ABORTED -> HttpStatus.CONFLICT;  // 이미 다른 요청이 리비전을 변경했다.
-            case UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
-            case DEADLINE_EXCEEDED -> HttpStatus.GATEWAY_TIMEOUT;
-            default -> HttpStatus.BAD_GATEWAY;
+    public ResponseEntity<ApiError> handleGrpcError(StatusRuntimeException e) {
+        // HTTP 상태는 기존 규칙을 유지하고, 클라이언트가 분기할 수 있는 코드를 붙인다.
+        return switch (e.getStatus().getCode()) {
+            case UNAUTHENTICATED -> ApiError.response(HttpStatus.UNAUTHORIZED, "AUTHENTICATION_REQUIRED");
+            case PERMISSION_DENIED -> ApiError.response(HttpStatus.FORBIDDEN, "PERMISSION_DENIED");
+            case INVALID_ARGUMENT -> ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT");
+            case NOT_FOUND -> ApiError.response(HttpStatus.NOT_FOUND, "SERVICE_NOT_FOUND");
+            case ABORTED -> ApiError.response(HttpStatus.CONFLICT, "REVISION_CONFLICT");
+            case UNAVAILABLE -> ApiError.response(HttpStatus.SERVICE_UNAVAILABLE, "UPSTREAM_UNAVAILABLE");
+            case DEADLINE_EXCEEDED -> ApiError.response(HttpStatus.GATEWAY_TIMEOUT, "UPSTREAM_TIMEOUT");
+            default -> ApiError.response(HttpStatus.BAD_GATEWAY, "UPSTREAM_ERROR");
         };
-
-        var res = ResponseEntity.status(status);
-        if (status == HttpStatus.UNAUTHORIZED) {
-            res.header(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
-        }
-
-        return res.build();
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public ResponseEntity<Void> handleUnreadableBody() {
-        return ResponseEntity.badRequest().build();
+    public ResponseEntity<ApiError> handleUnreadableBody() {
+        // JSON이 깨지면 PUT 메서드에 진입하기 전에 여기로 온다.
+        return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_REQUEST_BODY");
     }
 
     @PutMapping(value = "/services/{id}/configuration", consumes = "application/json")
-    public ResponseEntity<ObjectNode> updateConfiguration(
+    public ResponseEntity<?> updateConfiguration(
             @PathVariable("id") long serviceId,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
             String authorization,
@@ -93,14 +88,14 @@ public class ServiceConfigurationController {
         var revision = body.get("expectedRevision");
         if (revision == null || !revision.isIntegralNumber() ||
                 !revision.canConvertToLong() || revision.longValue() < 0) {
-            return ResponseEntity.badRequest().build();
+            return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_EXPECTED_REVISION");
         }
 
         // 빌드가 빠지만 Java null이다.
         // 명시적으로 보낸 {"configuration": null}은 JSON 값이므로 저장할 수 있다.
         var configuration = body.get("configuration");
         if (configuration == null) {
-            return ResponseEntity.badRequest().build();
+            return ApiError.response(HttpStatus.BAD_REQUEST, "MISSING_CONFIGURATION");
         }
 
         // gRPC는 설정을 JSON 문자열로 받는다.

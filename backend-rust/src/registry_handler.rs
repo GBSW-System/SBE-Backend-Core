@@ -36,6 +36,7 @@ impl RegistryHandler {
         metadata: &MetadataMap,
         service_id: i64,
         action: ConfigurationAction,
+        request_id: uuid::Uuid,
     ) -> Result<i64, Status> {
         // Java가 보낸 "authorization: Bearer <세션 토큰>" 에서 토큰을 꺼낸다.
         let token = metadata
@@ -55,7 +56,7 @@ impl RegistryHandler {
             .await
             .map_err(|e| {
                 // DB 장애는 서버에 기록한다. 사용자 토큰은 로그에 넣지 않는다.
-                tracing::error!(%e, "서비스 설정 권한 조회 실패");
+                crate::telemetry::log_db_error("configuration.access", Some(service_id), Some(request_id), &e);
                 Status::internal("서비스 설정 권한을 확인할 수 없습니다.")
             })?
             .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
@@ -77,6 +78,7 @@ impl ServiceRegistry for RegistryHandler {
         &self,
         request: Request<GetServiceConfigurationRequest>,
     ) -> Result<Response<GetServiceConfigurationResponse>, Status> {
+        let request_id = crate::telemetry::request_id(request.metadata());
         // get_ref()로 ID만 빌려 읽으면 같은 요청에서 metadata()도 읽을 수 있다.
         let service_id = request.get_ref().service_id;
 
@@ -86,6 +88,7 @@ impl ServiceRegistry for RegistryHandler {
             request.metadata(),
             service_id,
             ConfigurationAction::Read,
+            request_id,
         )
         .await?;
 
@@ -95,7 +98,7 @@ impl ServiceRegistry for RegistryHandler {
             .await
             .map_err(|err| {
                 // DB 오류는 서버에 기록하고 클라이언트에는 gRPC 오류를 반환한다.
-                eprintln!("서비스 설정 조회 실패 (service_id={service_id}): {err}");
+                crate::telemetry::log_db_error("configuration.read", Some(service_id), Some(request_id), &err);
                 Status::internal("서비스 설정을 조회할 수 없습니다.")
             })?;
 
@@ -123,6 +126,7 @@ impl ServiceRegistry for RegistryHandler {
         &self,
         request: Request<UpdateServiceConfigurationRequest>,
     ) -> Result<Response<UpdateServiceConfigurationResponse>, Status> {
+        let request_id = crate::telemetry::request_id(request.metadata());
         let service_id = request.get_ref().service_id;
 
         // 수정에는 같은 서비스의 write 권한이 필요하다.
@@ -132,6 +136,7 @@ impl ServiceRegistry for RegistryHandler {
                 request.metadata(),
                 service_id,
                 ConfigurationAction::Write,
+                request_id,
             )
             .await?;
 
@@ -184,7 +189,7 @@ impl ServiceRegistry for RegistryHandler {
                     ))
                 }
                 ConfigUpdateError::Database(e) => {
-                    tracing::error!(service_id, error = %e, "서비스 설정 저장 실패");
+                    crate::telemetry::log_db_error("configuration.write", Some(service_id), Some(request_id), &e);
                     Status::internal("서비스 설정을 저장할 수 없습니다.")
                 }
             })?;
