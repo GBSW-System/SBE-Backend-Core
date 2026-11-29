@@ -1,6 +1,11 @@
 use super::{ConfigUpdateError, Database, ReadQuery, ReadResult};
 use serde_json::json;
 use sqlx::PgPool;
+use tonic::{Code, Request};
+use log::error;
+use crate::registry::GetServiceConfigurationAtRevisionRequest;
+use crate::registry::service_registry_server::ServiceRegistry;
+use crate::registry_handler::RegistryHandler;
 
 // SQLx가 테스트용 DB를 준비하고 마이그레이션을 적용한 뒤 풀을 넘겨준다.
 #[sqlx::test(migrations = "./migrations")]
@@ -79,4 +84,63 @@ async fn stale_revision_cannot_overwrite_configuration(pool: PgPool) -> anyhow::
     assert_eq!(old.configuration, row.configuration);
 
     Ok(())
+}
+
+// 두 테스트가 같은 로그인 세션으로 이력 조회 요청을 만든다
+fn history_request(
+    service_id: i64,
+    revision: i64,
+) -> Request<GetServiceConfigurationAtRevisionRequest> {
+    let mut request = Request::new(GetServiceConfigurationAtRevisionRequest {
+        service_id,
+        revision
+    });
+
+    request.metadata_mut().insert(
+        "authorization",
+        "Bearer history-test-session".parse().unwrap(),
+    );
+
+    request
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn history_returns_requested_revision(pool: PgPool) -> anyhow::Result<()> {
+    let handler = RegistryHandler::new(Database {pool});
+
+    // 서비스 101에 대해 리비전 번호만 바꿔 가며 같은 RPC를 호출한다.
+    let read = |rev| {
+        handler.get_service_configuration_at_revision(history_request(101, rev))
+    };
+
+    // 현재 설정을 비웠어도, 리비전 1을 요청하면 당시 값 true가 돌아와야한다.
+    let old = read(1).await?.into_inner();
+    assert_eq!(old.configuration_revision, 1);
+    assert_eq!(old.configuration_json.as_deref(), Some("true"));
+
+    // 리비전 2는 실제로 존재한다. 따라서 성공 응답에 JSON 필드만 비어야한다.
+    let cleared = read(2).await?.into_inner();
+    assert_eq!(cleared.configuration_revision, 2);
+    assert_eq!(cleared.configuration_json, None);
+
+    // 3은 아직 저장되지 않았고, 0은 이력 번호로 사용할 수 없다.
+    assert_eq!(read(3).await.unwrap_err().code(), Code::NotFound);
+    assert_eq!(read(0).await.unwrap_err().code(), Code::InvalidArgument);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn history_requires_read_access_to_target_service(pool: PgPool) {
+    let handler = RegistryHandler::new(Database { pool });
+
+    // 102의 리비전 1은 존재하고 2는 없다.
+    // 읽기 권한이 없는 유저는 두 경우 모두 같은 오류를 받아야한다.
+    for revision in [1, 2] {
+        let e = handler
+            .get_service_configuration_at_revision(history_request(102, revision))
+            .await
+            .unwrap_err();
+
+        assert_eq!(e.code(), Code::PermissionDenied);
+    }
 }
