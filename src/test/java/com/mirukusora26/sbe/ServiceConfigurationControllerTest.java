@@ -36,11 +36,11 @@ public class ServiceConfigurationControllerTest {
     void missingExpectedRevisionReturns400() throws Exception {
         // configuration은 유효하고 expectedRevision만 빠진 요청이다.
         mvc.perform(put(URL)
-                .header(HttpHeaders.AUTHORIZATION, AUTH)
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("""
-                        {"configuration": {"enabled": true}}
-                        """))
+                        .header(HttpHeaders.AUTHORIZATION, AUTH)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"configuration": {"enabled": true}}
+                                """))
                 .andExpect(status().isBadRequest());
 
         // 입력 검증에서 끝나야하므로 저장 요청도 한 번도 발생하지 않아야 한다.
@@ -75,8 +75,15 @@ public class ServiceConfigurationControllerTest {
                         .header(HttpHeaders.AUTHORIZATION, AUTH)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                            {"expectedRevision":3,"configuration":{"enabled":true}}
-                            """))
-                .andExpect(status().isConflict());
+                                {"expectedRevision":3,"configuration":{"enabled":true}}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("REVISION_CONFLICT"))
+                .andExpect(result -> {
+                    String id = result.getResponse().getHeader("X-Request-Id");
+                    org.junit.jupiter.api.Assertions.assertNotNull(id);
+                    org.junit.jupiter.api.Assertions.assertFalse(id.isBlank());
+                    jsonPath("$.requestId").value(id).match(result);
+                });
     }
 }
