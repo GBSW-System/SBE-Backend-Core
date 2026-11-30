@@ -28,9 +28,10 @@ public class WebSecurityConfig {
                 paths.matcher(HttpMethod.PUT, permission), paths.matcher(HttpMethod.DELETE, permission)
         };
 
-        var writes = Stream.of(apiWrites, SchoolServiceController.writeMatchers())
+        var writes = Stream.of(apiWrites, SchoolServiceController.writeMatchers(), AcademicController.writeMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
-        var reads = SchoolServiceController.readMatchers();
+        var reads = Stream.of(SchoolServiceController.readMatchers(), AcademicController.readMatchers())
+                .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         return http
                 // 로그인은 토큰을 응답 본문에만 발급한다. 이후 API는 Bearer 헤더로 인증한다.
                 .csrf(csrf -> csrf.ignoringRequestMatchers(writes))

@@ -1,3 +1,4 @@
+mod academics;
 mod access_admin;
 mod authentication;
 mod database;
@@ -19,6 +20,9 @@ mod security_rpc {
 
 mod services_rpc {
     tonic::include_proto!("sbe.services.v1");
+}
+mod academics_rpc {
+    tonic::include_proto!("sbe.academics.v1");
 }
 
 use access_admin::AccessAdminHandler;
@@ -86,8 +90,12 @@ async fn main() -> Result<()> {
     let school_service =
         services_rpc::school_services_server::SchoolServicesServer::with_interceptor(
             school_services::SchoolServices::new(db.clone()),
-            gateway_auth,
+            gateway_auth.clone(),
         );
+    let academic_service = academics_rpc::academics_server::AcademicsServer::with_interceptor(
+        academics::Academics::new(db.clone()),
+        gateway_auth,
+    );
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
     #[cfg(unix)]
@@ -169,6 +177,7 @@ async fn main() -> Result<()> {
         .add_service(authentication_service)
         .add_service(access_service)
         .add_service(school_service)
+        .add_service(academic_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     let grace_expired = async {

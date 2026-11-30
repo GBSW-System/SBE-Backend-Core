@@ -1,0 +1,293 @@
+use crate::{
+    academics_rpc::{academics_server::Academics as AcademicRpc, *},
+    database::Database,
+    security_support::{bearer_hash, global_actor, require_global},
+};
+use chrono::NaiveDate;
+use sqlx::{Postgres, Transaction};
+use tonic::{Request, Response, Status, metadata::MetadataMap};
+
+mod placements;
+#[cfg(test)]
+mod tests;
+
+const MANAGE: &str = "core.academics.manage";
+
+pub(crate) struct Academics {
+    db: Database,
+}
+
+fn db_error(error: sqlx::Error) -> Status {
+    let code = error.as_database_error().and_then(|e| e.code());
+    match code.as_deref() {
+        Some("23505") => Status::already_exists("이미 사용 중인 학사 식별자입니다."),
+        Some("23503") => Status::failed_precondition("참조하는 학사 데이터가 존재하지 않습니다."),
+        _ => {
+            crate::telemetry::log_db_error("academics", None, None, &error);
+            Status::internal("학사 데이터를 처리할 수 없습니다.")
+        }
+    }
+}
+
+fn required_text(value: &str, max: usize) -> Result<&str, Status> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > max || value.chars().any(char::is_control) {
+        return Err(Status::invalid_argument(
+            "문자열 길이 또는 형식이 잘못되었습니다.",
+        ));
+    }
+    Ok(value)
+}
+
+fn date(s: &str) -> Result<NaiveDate, Status> {
+    if s.len() != 10 {
+        return Err(Status::invalid_argument("날짜는 YYYY-MM-DD 형식입니다."));
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| Status::invalid_argument("잘못된 날짜입니다."))
+}
+
+fn period(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Status> {
+    let (start, end) = (date(start)?, date(end)?);
+    if start >= end {
+        return Err(Status::invalid_argument("종료일은 시작일 이후여야 합니다."));
+    }
+    Ok((start, end))
+}
+
+impl Academics {
+    pub(crate) fn new(db: Database) -> Self {
+        Self { db }
+    }
+
+    async fn managed(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<(Transaction<'_, Postgres>, i64), Status> {
+        let hash = bearer_hash(metadata)?;
+        let mut tx = self.db.pool().begin().await.map_err(db_error)?;
+        let actor = require_global(&mut tx, &hash, MANAGE).await?;
+        Ok((tx, actor))
+    }
+
+    async fn reader(
+        &self,
+        metadata: &MetadataMap,
+        target: i64,
+    ) -> Result<Transaction<'_, Postgres>, Status> {
+        let hash = bearer_hash(metadata)?;
+        let mut tx = self.db.pool().begin().await.map_err(db_error)?;
+        let (actor, manager) = global_actor(&mut tx, &hash, MANAGE).await?;
+        if actor != target && !manager {
+            return Err(Status::permission_denied(
+                "본인 또는 학사 관리자만 조회할 수 있습니다.",
+            ));
+        }
+        Ok(tx)
+    }
+}
+
+#[tonic::async_trait]
+impl AcademicRpc for Academics {
+    async fn create_user(
+        &self,
+        request: Request<CreateUserRequest>,
+    ) -> Result<Response<AcademicId>, Status> {
+        let (mut tx, actor) = self.managed(request.metadata()).await?;
+        let data = request.into_inner();
+        let name = required_text(&data.name, 100)?;
+        let number = required_text(&data.profile_number, 32)?;
+        let insert_profile = match data.account_type.as_str() {
+            "STUDENT" => "INSERT INTO student_profiles (user_id, student_id) VALUES ($1,$2)",
+            "TEACHER" => "INSERT INTO teacher_profiles (user_id, employee_number) VALUES ($1,$2)",
+            _ => {
+                return Err(Status::invalid_argument(
+                    "학생 또는 교사 계정 유형을 지정하세요.",
+                ));
+            }
+        };
+        // 학사 프로필만 등록한다. 세션 발급은 기존 인증 경로의 자격 증명이 필요하다.
+        let id = sqlx::query_scalar("INSERT INTO users (name, account_type, status) VALUES ($1,$2::users_account_type,'ACTIVE') RETURNING id")
+            .bind(name).bind(&data.account_type).fetch_one(&mut *tx).await.map_err(db_error)?;
+        sqlx::query(insert_profile)
+            .bind(id)
+            .bind(number)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        sqlx::query(
+            "INSERT INTO user_history (user_id,actor_user_id,event_type) VALUES ($1,$2,'CREATED')",
+        )
+        .bind(id)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(AcademicId { id }))
+    }
+
+    async fn get_profile(
+        &self,
+        request: Request<ProfileRequest>,
+    ) -> Result<Response<AcademicProfile>, Status> {
+        let id = request.get_ref().user_id;
+        let mut tx = self.reader(request.metadata(), id).await?;
+        let (name, account_type, status, version, profile_number): (
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT u.name,u.account_type::text,u.status::text,u.version,
+                     COALESCE(s.student_id,t.employee_number)
+                FROM users u LEFT JOIN student_profiles s ON s.user_id=u.id
+                LEFT JOIN teacher_profiles t ON t.user_id=u.id WHERE u.id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::not_found("사용자를 찾을 수 없습니다."))?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(AcademicProfile {
+            id,
+            name,
+            account_type,
+            profile_number,
+            version,
+            status,
+        }))
+    }
+
+    async fn create_year(
+        &self,
+        request: Request<CreateYearRequest>,
+    ) -> Result<Response<AcademicId>, Status> {
+        let (mut tx, _) = self.managed(request.metadata()).await?;
+        let r = request.into_inner();
+        if !(1..=9999).contains(&r.year) {
+            return Err(Status::invalid_argument("잘못된 학년도입니다."));
+        }
+        let (start, end) = period(&r.start_date, &r.end_date)?;
+        sqlx::query("INSERT INTO academic_years (year,start_date,end_date) VALUES ($1,$2,$3)")
+            .bind(r.year)
+            .bind(start)
+            .bind(end)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(AcademicId {
+            id: i64::from(r.year),
+        }))
+    }
+
+    async fn create_semester(
+        &self,
+        request: Request<CreateSemesterRequest>,
+    ) -> Result<Response<AcademicId>, Status> {
+        let (mut tx, _) = self.managed(request.metadata()).await?;
+        let r = request.into_inner();
+        if !(1..=2).contains(&r.number) {
+            return Err(Status::invalid_argument("학기는 1 또는 2입니다."));
+        }
+        let (start, end) = period(&r.start_date, &r.end_date)?;
+        // 학년도 행을 잠가 같은 시점에 등록한 두 학기의 날짜가 겹치지 않게 한다.
+        let (year_start, year_end): (NaiveDate, NaiveDate) = sqlx::query_as(
+            "SELECT start_date,end_date FROM academic_years WHERE year=$1 FOR UPDATE",
+        )
+        .bind(r.year)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::not_found("학년도를 찾을 수 없습니다."))?;
+        if start < year_start || end > year_end {
+            return Err(Status::invalid_argument("학기 기간이 학년도를 벗어납니다."));
+        }
+        let conflicts: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM semesters WHERE academic_year=$1 AND
+                  (semester_number=$2 OR (semester_number<$2 AND end_date >= $3)
+                   OR (semester_number>$2 AND start_date <= $4)))",
+        )
+        .bind(r.year)
+        .bind(r.number as i16)
+        .bind(start)
+        .bind(end)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if conflicts {
+            return Err(Status::already_exists(
+                "기존 학기의 기간 또는 순서와 충돌합니다.",
+            ));
+        }
+        let id = sqlx::query_scalar("INSERT INTO semesters (academic_year,semester_number,start_date,end_date) VALUES ($1,$2,$3,$4) RETURNING id")
+            .bind(r.year).bind(r.number as i16).bind(start).bind(end).fetch_one(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(AcademicId { id }))
+    }
+
+    async fn create_class(
+        &self,
+        request: Request<CreateClassRequest>,
+    ) -> Result<Response<AcademicId>, Status> {
+        let (mut tx, _) = self.managed(request.metadata()).await?;
+        let r = request.into_inner();
+        if !(1..=3).contains(&r.grade) || !(1..=65535).contains(&r.number) {
+            return Err(Status::invalid_argument(
+                "학년 또는 반 번호 범위가 잘못되었습니다.",
+            ));
+        }
+        let name = r
+            .name
+            .as_deref()
+            .map(|s| required_text(s, 100))
+            .transpose()?;
+        if let Some(teacher) = r.homeroom_teacher_id {
+            sqlx::query("SELECT t.user_id FROM teacher_profiles t JOIN users u ON u.id=t.user_id
+                         WHERE u.id=$1 AND u.status='ACTIVE' AND u.account_type='TEACHER' FOR SHARE OF u,t")
+                .bind(teacher).fetch_optional(&mut *tx).await.map_err(db_error)?
+                .ok_or_else(|| Status::failed_precondition("활성 교사만 담임으로 지정할 수 있습니다."))?;
+        }
+        let id = sqlx::query_scalar("INSERT INTO school_classes (academic_year,grade,class_number,name,homeroom_teacher_id) VALUES ($1,$2,$3,$4,$5) RETURNING id")
+            .bind(r.year).bind(r.grade as i16).bind(r.number).bind(name).bind(r.homeroom_teacher_id)
+            .fetch_one(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(AcademicId { id }))
+    }
+
+    async fn set_placement(
+        &self,
+        request: Request<SetPlacementRequest>,
+    ) -> Result<Response<PlacementResult>, Status> {
+        let (mut tx, actor) = self.managed(request.metadata()).await?;
+        let result = placements::place(&mut tx, actor, request.into_inner()).await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(result))
+    }
+
+    async fn set_enrollment_status(
+        &self,
+        request: Request<SetEnrollmentStatusRequest>,
+    ) -> Result<Response<PlacementResult>, Status> {
+        let (mut tx, actor) = self.managed(request.metadata()).await?;
+        let result = placements::change_status(&mut tx, actor, request.into_inner()).await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(result))
+    }
+
+    async fn list_placements(
+        &self,
+        request: Request<ListPlacementsRequest>,
+    ) -> Result<Response<PlacementPage>, Status> {
+        let mut tx = self
+            .reader(request.metadata(), request.get_ref().student_id)
+            .await?;
+        let result = placements::page(&mut tx, request.into_inner()).await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(result))
+    }
+}

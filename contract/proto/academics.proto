@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package sbe.academics.v1;
+option java_package = "com.mirukusora26.sbe.grpc.academics.v1";
+option java_multiple_files = true;
+
+service Academics {
+  rpc CreateUser(CreateUserRequest) returns (AcademicId);
+  rpc GetProfile(ProfileRequest) returns (AcademicProfile);
+  rpc CreateYear(CreateYearRequest) returns (AcademicId);
+  rpc CreateSemester(CreateSemesterRequest) returns (AcademicId);
+  rpc CreateClass(CreateClassRequest) returns (AcademicId);
+  rpc SetPlacement(SetPlacementRequest) returns (PlacementResult);
+  rpc SetEnrollmentStatus(SetEnrollmentStatusRequest) returns (PlacementResult);
+  rpc ListPlacements(ListPlacementsRequest) returns (PlacementPage);
+}
+message AcademicId { int64 id = 1; }
+message CreateUserRequest { string name = 1; string account_type = 2; string profile_number = 3; }
+message ProfileRequest { int64 user_id = 1; }
+message AcademicProfile {
+  int64 id = 1;
+  string name = 2;
+  string account_type = 3;
+  optional string profile_number = 4;
+  int64 version = 5;
+  string status = 6;
+}
+message CreateYearRequest { int32 year = 1; string start_date = 2; string end_date = 3; }
+message CreateSemesterRequest { int32 year = 1; int32 number = 2; string start_date = 3; string end_date = 4; }
+message CreateClassRequest {
+  int32 year = 1; int32 grade = 2; int32 number = 3;
+  optional string name = 4; optional int64 homeroom_teacher_id = 5;
+}
+message SetPlacementRequest {
+  int64 student_id = 1; int32 year = 2; int64 class_id = 3;
+  optional int64 expected_revision = 4; string effective_date = 5; optional int32 student_number = 6;
+}
+message PlacementResult { int64 enrollment_id = 1; int64 revision = 2; }
+message ListPlacementsRequest { int64 student_id = 1; int32 year = 2; optional int64 before_revision = 3; }
+message PlacementRecord {
+  int64 revision = 1; optional int64 class_id = 2; optional int32 student_number = 3;
+  optional string effective_date = 4; string recorded_at = 5; string status = 6;
+}
+message PlacementPage { repeated PlacementRecord placements = 1; optional int64 next_before_revision = 2; }
+
+message SetEnrollmentStatusRequest {
+  int64 student_id = 1; int32 year = 2; string status = 3;
+  optional int64 expected_revision = 4; string effective_date = 5;
+}
