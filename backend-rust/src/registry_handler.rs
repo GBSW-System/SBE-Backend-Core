@@ -1,18 +1,16 @@
-use crate::database::ConfigUpdateError;
+use crate::database::{ConfigRestoreError, ConfigUpdateError};
 use crate::database::ConfigurationAction;
 use crate::database::{Database, ReadQuery, ReadResult};
-use crate::registry::{
-    GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest,
-    GetServiceConfigurationResponse, ListServiceConfigurationRevisionsRequest,
-    ListServiceConfigurationRevisionsResponse, service_registry_server::ServiceRegistry,
-};
+use crate::registry::{RestoreServiceConfigurationRequest, GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest, GetServiceConfigurationResponse, ListServiceConfigurationRevisionsRequest, ListServiceConfigurationRevisionsResponse, RestoreServiceConfigurationResponse};
 use crate::registry::{
     UpdateServiceConfigurationRequest, UpdateServiceConfigurationResponse,
     update_service_configuration_request::Change,
 };
 use std::collections::HashSet;
+use std::fmt::format;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
+use crate::registry::service_registry_server::ServiceRegistry;
 
 // 현재 파일에 남아 있는 타입이다.
 // 사용자와 권한을 조회하므로, 이 구조체를 참조하지 않는다.
@@ -197,6 +195,65 @@ impl ServiceRegistry for RegistryHandler {
         Ok(Response::new(ListServiceConfigurationRevisionsResponse {
             revisions: page.revisions,
             next_before_revision: page.next_before_revision,
+        }))
+    }
+
+    async fn restore_service_configuration(
+        &self,
+        request: Request<RestoreServiceConfigurationRequest>,
+    ) -> Result<Response<RestoreServiceConfigurationResponse>, Status> {
+        let req_id = crate::telemetry::request_id(request.metadata());
+        let input = request.get_ref();
+        let service_id = input.service_id;
+
+        // 쓰기 권한을 확인하고, 인증된 세션의 사용자 ID를 작업자로 받는다.
+        let actor = self
+            .require_configuration_access(
+                request.metadata(),
+                service_id,
+                ConfigurationAction::Write,
+                req_id,
+            )
+            .await?;
+
+        let expected = input.expected_revision
+            .filter(|r| *r >= 0)
+            .ok_or_else(|| {
+                Status::invalid_argument("expected_revision은 필수이며 0 이상이어야 합니다.")
+            })?;
+
+        if input.source_revision <= 0 {
+            return Err(Status::invalid_argument("source_revision은 1 이상이어야 합니다."));
+        }
+
+        let revision = self.db
+            .restore_service_configuration(service_id, expected, input.source_revision, actor)
+            .await
+            .map_err(|e| match e {
+                ConfigRestoreError::ServiceNotFound(_) => {
+                    Status::not_found("서비스를 찾을 수 없습니다.")
+                }
+
+                ConfigRestoreError::SourceRevisionNotFound { .. } => {
+                    Status::not_found("복원할 원본 리비전을 찾을 수 없습니다.")
+                }
+
+                ConfigRestoreError::RevisionConflict { expected, current } => {
+                    Status::aborted(format!("요청 리비전 {expected}, 현재 리비전 {current}"))
+                }
+
+                ConfigRestoreError::Database(err) => {
+                    // DB 오류는 같은 요청 ID로 서버 로그에서 추적할 수 있다.
+                    crate::telemetry::log_db_error(
+                        "configuration.restore", Some(service_id), Some(req_id), &err,
+                    );
+
+                    Status::internal("서비스 설정을 복원할 수 없습니다.")
+                }
+            })?;
+
+        Ok(Response::new(RestoreServiceConfigurationResponse {
+            configuration_revision: revision,
         }))
     }
 

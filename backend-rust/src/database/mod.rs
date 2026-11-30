@@ -57,6 +57,22 @@ pub enum ConfigUpdateError {
     Database(#[from] sqlx::Error),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigRestoreError {
+    #[error("서비스 {0}을 찾을 수 없습니다.")]
+    ServiceNotFound(i64),
+
+    #[error("리비전 충돌 (요청 {expected}, 현재 {current})")]
+    RevisionConflict { expected: i64, current: i64 },
+
+    #[error("서비스 {service_id}의 리비전 {revision}을 찾을 수 없습니다.")]
+    SourceRevisionNotFound { service_id: i64, revision: i64 },
+
+    // SQLx가 반환한 연결·쿼리·제약 조건 오류를 ?로 전달한다.
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
 const CONFIGURATION_HISTORY_PAGE_SIZE: usize = 20;
 
 pub struct ConfigurationRevisionPage {
@@ -237,6 +253,51 @@ impl Database {
             }),
             None => Err(ConfigUpdateError::NotFound(service_id)),
         }
+    }
+
+    pub async fn restore_service_configuration(
+        &self,
+        service_id: i64,
+        expected_revision: i64,
+        source_revision: i64,
+        changed_by: i64,
+    ) -> Result<i64, ConfigRestoreError> {
+        let mut tx = self.pool.begin().await?;
+
+        // 이 서비스의 현재 리비전을 읽고, 트랜잭션이 끝날 때까지 행을 잠근다.
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT configuration_revision FROM services WHERE id = $1 FOR NO KEY UPDATE",
+        )
+            .bind(service_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ConfigRestoreError::ServiceNotFound(service_id))?;
+
+        // 호출자가 설정을 본 뒤에 다른 사람이 수정했다면 복원을 중단한다.
+        if current != expected_revision {
+            return Err(ConfigRestoreError::RevisionConflict {
+                expected: expected_revision,
+                current,
+            });
+        }
+
+        // 같은 트랜잭션에서 실행한다. 여기서 0행이면 복사할 원본 이력이 없다.
+        let revision = sqlx::query_scalar::<_, i64>(
+            include_str!("restore_service_configuration.sql"),
+        )
+            .bind(service_id)         // $1: 대상 서비스
+            .bind(expected_revision)  // $2: 호출자가 확인한 현재 리비전
+            .bind(source_revision)    // $3: 복원할 과거 리비전
+            .bind(changed_by)         // $4: 인증된 작업자의 사용자 ID
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ConfigRestoreError::SourceRevisionNotFound {
+                service_id,
+                revision: source_revision,
+            })?;
+
+        tx.commit().await?;
+        Ok(revision)
     }
 
     // action에 따라 설정 조회(Read) 또는 수정(Write) 권한을 검사한다.
