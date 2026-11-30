@@ -230,3 +230,49 @@ async fn audit_cursor_excludes_other_event_types(pool: PgPool) -> anyhow::Result
     assert!(end.next_before_id.is_none());
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn audit_keeps_usable_legacy_changes_and_skips_malformed_rows(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    // 구버전 데이터도 작업자, 요청, 대상 식별자가 정상인 변경은 계속 조회한다.
+    sqlx::query(
+        r#"INSERT INTO audit_logs (actor_type, event_type, action, result, resource_type,
+                actor_user_id, request_id, resource_id, data)
+           SELECT 'USER', 'ADMINISTRATIVE', 'role.granted', 'SUCCESS', 'role',
+                  actor, CASE WHEN has_request THEN 'a86cef73-43d5-4290-ace0-c471e2992c71' END,
+                  resource, data::jsonb FROM (VALUES
+              (21, true,  '90', '{"user_id":"22"}'),
+              (21, true,  '91', '{}'),
+              (21, true,  '91', '{"user_id":"unknown"}'),
+              (21, true,  '91', '{"user_id":9223372036854775808}'),
+              (21, true,  'old-role', '{"user_id":22}'),
+              (21, true,  '9223372036854775808', '{"user_id":22}'),
+              (NULL, true, '91', '{"user_id":22}'),
+              (21, false, '91', '{"user_id":22}')
+           ) AS legacy(actor, has_request, resource, data)"#,
+    )
+    .execute(&pool)
+    .await?;
+    let api = AccessAdminHandler::new(Database::from_pool(pool));
+    api.set_user_role(role(21, true)).await?;
+    for user_filter in [None, Some(22)] {
+        let page = api
+            .list_access_audit(audit(23, user_filter, None))
+            .await?
+            .into_inner();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|e| e.resource_id)
+                .collect::<Vec<_>>(),
+            [91, 90]
+        );
+        assert_eq!(
+            page.entries[1].request_id,
+            "a86cef73-43d5-4290-ace0-c471e2992c71"
+        );
+        assert!(page.next_before_id.is_none());
+    }
+    Ok(())
+}
