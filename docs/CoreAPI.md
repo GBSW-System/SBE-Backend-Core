@@ -61,7 +61,7 @@ class ServiceConfig {
 | 애플리케이션 시작 | Spring Boot `main`이 스캔하는 설정에 `SubBackend` 빈을 등록합니다. `serviceCode()`는 등록 코드, `apiPrefix()`는 공개 경로를 반환합니다. |
 | 사용자 대신 실행하는 API | 주입받은 `CoreDelegationClient.requireUser(authorization, "meals.manage")`로 요청 헤더를 검증한 뒤 업무를 실행합니다. scope는 각 핸들러에 고정합니다. 반환값은 코어가 확인한 사용자 ID(`long`)입니다. |
 | 학생 본인의 주간 시간표 | `requireTimetableWeek(authorization, monday)`가 돌려준 날짜별 학급으로 데이터를 조회합니다. 주중 반 이동이 있으면 해당 날짜의 학급을 사용합니다. |
-| 포트 보고 | 서비스 토큰에 `ports.report`를 부여하면 Starter가 실제로 열린 포트를 자동 보고하고 30초마다 갱신합니다. 마지막 보고 후 90초가 지나면 코어 목록에서 빠집니다. |
+| 포트 보고 | 서비스 토큰에 `ports.report`를 부여하면 Starter가 실제로 열린 포트를 자동 보고하고 기본 30초마다 갱신합니다. 보고 주기(`SBE_PORT_REPORT_INTERVAL`)는 90초보다 짧게 설정합니다. 마지막 보고 후 90초가 지나면 코어 목록에서 빠집니다. |
 
 `SBE_API_URL`에는 코어 주소, `SBE_SERVICE_ID`와 `SBE_SERVICE_TOKEN`에는 해당 서비스에 발급한 값을 넣습니다. 원격 코어는 HTTPS를 사용합니다. 컨테이너 내부 수신 포트와 공개 포트가 다르면 `SBE_PUBLISHED_HTTP_PORT`에 외부 포트를 설정하세요. [서비스 등록·실행 가이드](HowToContain.md)
 

@@ -33,21 +33,18 @@ class ServicePortReporterTests {
     private final LinkedBlockingQueue<Call> requests = new LinkedBlockingQueue<>();
     private HttpServer core;
 
-    /** 연결·응답 대기 시간과 보고 간격의 합이 갱신 한도에 정확히 맞을 때와 초과할 때를 확인한다. */
+    /** 보고 주기가 90초 임대 기간보다 짧아야 다음 보고로 갱신할 수 있다. */
     @Test
-    void acceptsTheRenewalBudgetLimitAndRejectsExcessiveDurations() {
+    void schedulesRenewalBeforeTheLeaseExpires() {
         var connect = Duration.ofSeconds(2);
         var read = Duration.ofSeconds(4);
-        var interval = Duration.ofSeconds(54);
+        var interval = Duration.ofMillis(89_999);
         var settings = new SubBackendAutoConfiguration.CoreSettings("http://localhost", 7, "", null,
                 connect, read, interval);
         assertThat(settings.reportInterval()).isEqualTo(interval);
         assertThatThrownBy(() -> new SubBackendAutoConfiguration.CoreSettings("http://localhost", 7, "", null,
-                connect, read, interval.plusMillis(1))).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("60초");
-        assertThatThrownBy(() -> new SubBackendAutoConfiguration.CoreSettings("http://localhost", 7, "", null,
-                Duration.ofSeconds(Long.MAX_VALUE), read, interval)).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("60초");
+                connect, read, Duration.ofSeconds(90))).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("90초");
     }
 
     /**

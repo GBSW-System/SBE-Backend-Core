@@ -90,16 +90,13 @@ public final class SubBackendAutoConfiguration {
                         Duration connectTimeout, Duration readTimeout, Duration reportInterval) {
         /** 밀리초 단위로 동작하는 HTTP 클라이언트와 예약 작업에 유효한 시간만 전달한다. */
         CoreSettings {
-            // 코어는 보고 후 90초에 포트를 만료시킨다. 지연과 재연결을 위해 30초를 남겨 둔다.
-            Duration remaining = Duration.ofSeconds(60);
             for (Duration duration : new Duration[]{connectTimeout, readTimeout, reportInterval}) {
                 if (duration == null || duration.compareTo(Duration.ofMillis(1)) < 0) {
                     throw new IllegalArgumentException("코어 연결·응답 제한 시간과 포트 보고 주기는 각각 1ms 이상이어야 합니다.");
                 }
-                if (duration.compareTo(remaining) > 0) {
-                    throw new IllegalArgumentException("코어 연결·응답 제한 시간과 포트 보고 주기의 합은 60초 이하여야 합니다.");
-                }
-                remaining = remaining.minus(duration);
+            }
+            if (reportInterval.compareTo(Duration.ofSeconds(90)) >= 0) {
+                throw new IllegalArgumentException("포트 보고 주기는 코어의 포트 만료 시간인 90초보다 짧아야 합니다.");
             }
         }
     }
