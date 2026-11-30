@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package sbe.security.v1;
+
+import "google/protobuf/empty.proto";
+
+option java_package = "com.mirukusora26.sbe.grpc.security.v1";
+option java_multiple_files = true;
+
+service Authentication {
+  rpc Login(LoginRequest) returns (LoginResponse);
+  // 로그아웃할 세션은 authorization 메타데이터로 식별한다.
+  rpc Logout(LogoutRequest) returns (google.protobuf.Empty);
+}
+
+message LoginRequest {
+  string login_id = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  string access_token = 1;
+  int64 expires_at_unix_seconds = 2;
+}
+
+message LogoutRequest {}
+
+service AccessAdministration {
+  rpc SetUserRole(SetUserRoleRequest) returns (google.protobuf.Empty);
+  rpc SetUserPermission(SetUserPermissionRequest) returns (google.protobuf.Empty);
+  rpc ListAccessAudit(ListAccessAuditRequest) returns (ListAccessAuditResponse);
+}
+
+// user_id는 변경 대상이다. 작업자는 인증된 세션에서 결정한다.
+message SetUserRoleRequest {
+  int64 user_id = 1;
+  int64 role_id = 2;
+  optional bool assigned = 3;
+}
+
+enum PermissionOverride {
+  PERMISSION_OVERRIDE_UNSPECIFIED = 0;
+  PERMISSION_OVERRIDE_ALLOW = 1;
+  PERMISSION_OVERRIDE_DENY = 2;
+  // 직접 부여한 예외를 지우고 역할을 통한 판정으로 돌아간다.
+  PERMISSION_OVERRIDE_CLEAR = 3;
+}
+
+message SetUserPermissionRequest {
+  int64 user_id = 1;
+  int64 permission_id = 2;
+  PermissionOverride effect = 3;
+}
+
+message ListAccessAuditRequest {
+  optional int64 before_id = 1;
+  optional int64 user_id = 2;
+}
+
+message AccessAuditEntry {
+  int64 id = 1;
+  int64 actor_user_id = 2;
+  int64 user_id = 3;
+  string action = 4;
+  string resource_type = 5;
+  int64 resource_id = 6;
+  string request_id = 7;
+  int64 occurred_at_unix_seconds = 8;
+}
+
+message ListAccessAuditResponse {
+  repeated AccessAuditEntry entries = 1;
+  optional int64 next_before_id = 2;
+}
