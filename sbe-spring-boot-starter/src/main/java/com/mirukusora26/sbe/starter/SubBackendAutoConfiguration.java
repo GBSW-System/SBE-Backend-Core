@@ -88,7 +88,7 @@ public final class SubBackendAutoConfiguration {
     @ConfigurationProperties("sbe.core")
     record CoreSettings(String baseUrl, long serviceId, String instanceId, Integer publishedHttpPort,
                         Duration connectTimeout, Duration readTimeout, Duration reportInterval) {
-        /** 밀리초 단위로 동작하는 HTTP 클라이언트와 예약 작업에 유효한 시간만 전달한다. */
+        /** 통신 및 예약 실행기가 사용할 시간은 1ms 이상이어야 하고, 다음 포트 보고 주기는 코어의 90초 만료 시간보다 짧아야 한다. */
         CoreSettings {
             for (Duration duration : new Duration[]{connectTimeout, readTimeout, reportInterval}) {
                 if (duration == null || duration.compareTo(Duration.ofMillis(1)) < 0) {

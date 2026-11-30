@@ -21,16 +21,23 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+/** 계정 디렉터리의 초대·복구, 개인정보 수정, 서비스별 권한 조회에 적용되는 HTTP 계약을 검증한다. */
 @WebMvcTest(AccountDirectoryController.class)
 @Import(WebSecurityConfig.class)
 class AccountDirectoryControllerTest {
+    /** 인증이 필요한 요청과 RPC 대역의 인자를 일치시키는 테스트용 Bearer 헤더다. */
     private static final String SESSION = "Bearer directory-test";
+    /** 서블릿 컨테이너 없이 보안 필터와 컨트롤러에 HTTP 요청을 전달한다. */
     @Autowired MockMvc mvc;
+    /** 실제 gRPC 연결을 열지 않고 스텁을 구성하기 위한 채널 대역이다. */
     @MockitoBean ManagedChannel channel;
+    /** 호출자의 인증 헤더에 맞는 RPC 스텁을 돌려주는 게이트웨이 대역이다. */
     @MockitoBean GatewayRpc gateway;
+    /** 계정 디렉터리 RPC의 응답과 오류를 재현하고 전달된 요청을 확인하는 대역이다. */
     private final AccountDirectoryGrpc.AccountDirectoryBlockingStub directory =
             mock(AccountDirectoryGrpc.AccountDirectoryBlockingStub.class);
 
+    /** 로그인 전 게이트웨이 호출과 사용자 세션을 붙인 호출이 같은 디렉터리 대역에 연결되도록 설정한다. */
     @BeforeEach
     void connect() {
         doReturn(directory)
@@ -42,6 +49,11 @@ class AccountDirectoryControllerTest {
                 .forGateway(any(AccountDirectoryGrpc.AccountDirectoryBlockingStub.class));
     }
 
+    /**
+     * 익명 재설정 요청에 빈 202 응답을 보내고 잘못된 티켓으로 재설정을 완료하려 하면 401을 보내는지 확인한다.
+     *
+     * @throws Exception 테스트 요청을 MVC 필터와 컨트롤러에서 처리하는 중 예외가 발생한 경우
+     */
     @Test
     void anonymousResetCreatesNoTokenAndInvalidTicketIsUnauthorized() throws Exception {
         when(directory.requestPasswordReset(any())).thenReturn(Empty.getDefaultInstance());
@@ -63,6 +75,11 @@ class AccountDirectoryControllerTest {
                 .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
     }
 
+    /**
+     * 관리자가 발급한 초대 토큰을 생성 응답으로 반환하고 해당 응답의 캐싱을 금지하는지 확인한다.
+     *
+     * @throws Exception 테스트 요청을 MVC 필터와 컨트롤러에서 처리하는 중 예외가 발생한 경우
+     */
     @Test
     void administratorIssuesUncacheableOneTimeInvitation() throws Exception {
         var expected =
@@ -87,6 +104,11 @@ class AccountDirectoryControllerTest {
                 .andExpect(jsonPath("$.token").value("test-only-ticket"));
     }
 
+    /**
+     * 본인 개인정보 수정에서 대상 사용자를 세션으로 결정하고 명시적으로 비운 필드만 삭제하는지 확인한다.
+     *
+     * @throws Exception 테스트 요청을 MVC 필터와 컨트롤러에서 처리하는 중 예외가 발생한 경우
+     */
     @Test
     void selfProfileCannotSupplyAnotherUserAndNullClearsOnlyOneField() throws Exception {
         var q = PrivateChange.newBuilder().setExpectedRevision(0).setPhoneNumber("").build();
@@ -103,6 +125,11 @@ class AccountDirectoryControllerTest {
         verify(directory).updatePrivateProfile(q);
     }
 
+    /**
+     * 역할에서 권한을 회수할 때 리비전이 달라지면 409를 반환하고, 역할 목록 조회는 별도 RPC로 전달하는지 확인한다.
+     *
+     * @throws Exception 테스트 요청을 MVC 필터와 컨트롤러에서 처리하는 중 예외가 발생한 경우
+     */
     @Test
     void bindingAndRevisionConflictsReachCorrectRoutes() throws Exception {
         var change =
@@ -134,6 +161,11 @@ class AccountDirectoryControllerTest {
                 .andExpect(jsonPath("$.items[0].id").value(4));
     }
 
+    /**
+     * 서비스 ID와 페이지 커서를 RPC에 전달하고 비활성 권한도 응답 목록에 남기는지 확인한다.
+     *
+     * @throws Exception 테스트 요청을 MVC 필터와 컨트롤러에서 처리하는 중 예외가 발생한 경우
+     */
     @Test
     void listsServicePermissionsWithCursorAndRetainsInactiveEntries() throws Exception {
         var q = ServicePermissionsQuery.newBuilder().setServiceId(12).setAfterId(40).build();
@@ -154,6 +186,11 @@ class AccountDirectoryControllerTest {
                 .andExpect(jsonPath("$.nextAfterId").value(67));
     }
 
+    /**
+     * 서비스의 등록 권한이 없을 때 빈 목록을 반환하고 다음 페이지 커서를 생략하는지 확인한다.
+     *
+     * @throws Exception 테스트 요청을 MVC 필터와 컨트롤러에서 처리하는 중 예외가 발생한 경우
+     */
     @Test
     void returnsEmptyPageForServiceWithNoRegisteredPermissions() throws Exception {
         var q = ServicePermissionsQuery.newBuilder().setServiceId(12).build();
@@ -164,6 +201,11 @@ class AccountDirectoryControllerTest {
                 .andExpect(jsonPath("$.nextAfterId").doesNotExist());
     }
 
+    /**
+     * 권한 목록에서 세션 누락, 잘못된 커서, 권한 부족, 대상 서비스 부재를 각각 구분하는지 확인한다.
+     *
+     * @throws Exception 테스트 요청을 MVC 필터와 컨트롤러에서 처리하는 중 예외가 발생한 경우
+     */
     @Test
     void servicePermissionLookupRequiresAnAuthorizedSessionAndExistingService() throws Exception {
         doCallRealMethod().when(gateway).forSession(

@@ -28,6 +28,7 @@ mod schedule;
 #[path = "school_app/submissions.rs"]
 mod submissions;
 
+/// 각 요청에서 공유할 서비스 전용 DB 풀, 코어 HTTP 클라이언트, 위임 확인 주소와 서비스 계정 토큰이다.
 #[derive(Clone)]
 struct App {
     db: PgPool,
@@ -35,6 +36,7 @@ struct App {
     resolve: Url,
     service_token: String,
 }
+/// 코어가 위임 토큰에서 확인한 사용자 ID와 시간표 조회용 날짜별 학급 정보다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Subject {
@@ -42,6 +44,7 @@ struct Subject {
     #[serde(default)]
     days: Vec<DayClass>,
 }
+/// 한 날짜에 허용된 학급 배정이다. 배정이 없는 날짜에는 학급 ID가 비어 있다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DayClass {
@@ -49,14 +52,18 @@ struct DayClass {
     class_id: Option<i64>,
 }
 
+/// HTTP 상태와 호출자에게 공개할 짧은 오류 코드를 함께 담는다.
 struct ApiError(StatusCode, &'static str);
+/// 성공 시 JSON 본문을, 실패 시 서비스 오류를 돌려주는 라우트의 공통 결과형이다.
 type Reply = Result<Json<Value>, ApiError>;
 impl IntoResponse for ApiError {
+    /// 오류 상태를 사용하고 JSON 본문의 code 필드에 공개용 코드만 담는다.
     fn into_response(self) -> Response {
         (self.0, Json(json!({"code":self.1}))).into_response()
     }
 }
 impl From<sqlx::Error> for ApiError {
+    /// DB 고유 제약 위반은 충돌로 변환하고 그 밖의 SQLx 오류는 내부 저장 오류로 처리한다.
     fn from(error: sqlx::Error) -> Self {
         if error
             .as_database_error()
@@ -67,18 +74,23 @@ impl From<sqlx::Error> for ApiError {
         ApiError(StatusCode::INTERNAL_SERVER_ERROR, "STORAGE_ERROR")
     }
 }
+/// 날짜·식별자·본문 등 입력 검사가 실패했을 때 HTTP 400을 만든다.
 fn invalid() -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT")
 }
+/// 기대 리비전이나 상태가 맞지 않을 때 호출자에게 HTTP 409를 반환한다.
 fn conflict() -> ApiError {
     ApiError(StatusCode::CONFLICT, "REVISION_OR_STATE_CONFLICT")
 }
+/// 찾을 수 없는 리소스를 HTTP 404로 표현한다.
 fn missing() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "NOT_FOUND")
 }
+/// 표시용 문자열의 최대 문자 수와 제어 문자 여부를 검증하고 공백뿐인 값을 배제한다.
 fn clean(s: &str, n: usize) -> bool {
     !s.trim().is_empty() && s.chars().count() <= n && !s.chars().any(char::is_control)
 }
+/// 멱등 요청 헤더에서 UUID를 읽는다. 헤더가 없거나 UUID로 해석할 수 없으면 입력 오류를 반환한다.
 fn request_key(headers: &HeaderMap) -> Result<Uuid, ApiError> {
     headers
         .get("idempotency-key")
@@ -87,9 +99,11 @@ fn request_key(headers: &HeaderMap) -> Result<Uuid, ApiError> {
         .ok_or_else(invalid)
 }
 impl App {
+    /// 주간 학급 정보 없이도 처리할 수 있는 요청에서 지정한 scope의 위임 사용자를 확인한다.
     async fn actor(&self, headers: &HeaderMap, scope: &str) -> Result<Subject, ApiError> {
         self.resolve_subject(headers, scope, None).await
     }
+    /// 사용자 위임 토큰과 요청 범위, 선택한 주를 본문에 넣고 서비스 계정 자격으로 코어에 검증을 요청한다.
     async fn resolve_subject(
         &self,
         headers: &HeaderMap,
@@ -134,12 +148,14 @@ impl App {
         }
     }
 }
+/// ID 오름차순 목록에서 직전 항목을 가리키는 after 커서를 읽는다. 생략하면 0이다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Page {
     #[serde(default)]
     after: i64,
 }
+/// 0 이상인 목록 시작 커서를 반환하고 음수 경계를 거부한다.
 fn cursor(p: &Page) -> Result<i64, ApiError> {
     if p.after >= 0 {
         Ok(p.after)
@@ -147,11 +163,13 @@ fn cursor(p: &Page) -> Result<i64, ApiError> {
         Err(invalid())
     }
 }
+/// 조회 결과를 최대 50개로 자르고 마지막 ID와 다음 페이지 존재 여부를 JSON에 담는다.
 fn listing(mut items: Vec<Value>) -> Json<Value> {
     let more = items.len() > 50;
     items.truncate(50);
     Json(json!({"nextCursor":items.last().map(|o|&o["id"]),"hasMore":more,"items":items}))
 }
+/// 환경설정에서 서비스 종류를 골라 전용 DB에 마이그레이션을 적용하고 해당 API 라우터를 실행한다.
 #[tokio::main]
 async fn main() -> Result<()> {
     let kind = env::var("SCHOOL_APP").context("SCHOOL_APP 설정이 필요합니다.")?;

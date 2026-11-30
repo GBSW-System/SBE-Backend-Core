@@ -1,9 +1,12 @@
+//! 사용자 세션과 서브 백엔드를 연결하는 단기 위임 토큰의 발급 조건과 사용 시점의 재검증을 담당한다.
+
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+/// 지원하는 작업인지 확인한다. 학급 명단 위임에는 양수 학급 ID가 필요하고 나머지 작업에는 학급 값을 받지 않는다.
 fn check_scope(scope: &str, class: Option<i64>) -> Result<(), Status> {
     match (scope, class) {
         ("roster.delegated", Some(id)) if id > 0 => Ok(()),
@@ -18,6 +21,7 @@ fn check_scope(scope: &str, class: Option<i64>) -> Result<(), Status> {
     }
 }
 
+/// 관리 작업이면 사용자 세션에 해당 업무의 `school.*.manage` 전역 권한이 있는지 확인한다.
 async fn check_business_admin(
     db: &mut PgConnection,
     session_hash: &[u8; 32],
@@ -30,6 +34,7 @@ async fn check_business_admin(
     Ok(())
 }
 
+/// 사용자가 해당 학급의 담임이며 서비스에도 그 학급의 명단 열람이 승인됐는지 검사한다.
 async fn class_access(
     db: &mut PgConnection,
     user: i64,
@@ -44,6 +49,8 @@ async fn class_access(
     })
 }
 
+/// 활성 세션·서비스와 위임 범위를 확인한 뒤 임의 토큰을 발급하고 검증용 해시를 저장한다.
+/// 위임은 최대 5분 동안 유효하며 원래 세션이 더 일찍 만료되면 그 시각에 함께 만료된다.
 pub(super) async fn issue(
     db: &mut PgConnection,
     hash: &[u8; 32],
@@ -93,6 +100,8 @@ pub(super) async fn issue(
     })
 }
 
+/// 서비스의 권한과 원래 세션, 위임 대상, 현재 업무·학급 권한을 다시 확인한다.
+/// 본인 시간표 요청에는 현재 학급과 요청한 주의 날짜별 학급 배정을 포함할 수 있다.
 pub(super) async fn resolve(
     db: &mut PgConnection,
     hash: &[u8; 32],
@@ -108,6 +117,7 @@ pub(super) async fn resolve(
         return Err(Status::unauthenticated("유효한 위임 토큰이 필요합니다."));
     }
     let digest = Sha256::digest(r.token.as_bytes());
+    // 학급 승인이 바뀌면 발급 시점의 버전이 달라져, 만료 전이라도 기존 학급 위임을 사용할 수 없다.
     let (user,session_hash):(i64,Vec<u8>)=sqlx::query_as("SELECT s.user_id,s.token_hash FROM user_delegations d JOIN user_sessions s ON s.id=d.session_id JOIN users u ON u.id=s.user_id
         JOIN services svc ON svc.id=d.service_id WHERE d.token_hash=$1 AND d.service_id=$2 AND d.scope=$3
         AND d.class_id IS NOT DISTINCT FROM $4 AND (d.class_id IS NULL OR d.scope_revision=svc.roster_scope_revision)

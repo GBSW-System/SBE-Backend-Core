@@ -1,9 +1,12 @@
+//! 실제 DB에서 서비스 의존 관계, 자격 증명의 소유 범위·회수, 감사 실패 시 롤백을 검증한다.
+
 use super::*;
 use sqlx::PgPool;
 use tonic::Code;
 
 const ADMIN: &str = "registry-admin-test";
 
+/// 테스트 메시지에 지정한 세션 또는 서비스 토큰을 넣어 gRPC 요청을 만든다.
 fn request<T>(message: T, token: &str) -> Request<T> {
     let mut req = Request::new(message);
     req.metadata_mut()
@@ -11,6 +14,7 @@ fn request<T>(message: T, token: &str) -> Request<T> {
     req
 }
 
+/// 테스트 관리자 토큰으로 지정한 코드와 필수 의존 서비스의 등록 요청을 만든다.
 fn register(code: &str, dependencies: Vec<i64>) -> Request<RegisterServiceRequest> {
     request(
         RegisterServiceRequest {
@@ -22,6 +26,7 @@ fn register(code: &str, dependencies: Vec<i64>) -> Request<RegisterServiceReques
     )
 }
 
+/// 서비스 ID, 활성화 여부, 예상 버전을 담은 관리자 상태 변경 요청을 만든다.
 fn status(id: i64, active: bool, expected: i64) -> Request<SetServiceStatusRequest> {
     request(
         SetServiceStatusRequest {
@@ -33,6 +38,7 @@ fn status(id: i64, active: bool, expected: i64) -> Request<SetServiceStatusReque
     )
 }
 
+/// 지정한 서비스와 권한 범위로 계정을 발급하는 관리자 요청을 만든다.
 fn issue(id: i64, scopes: &[&str]) -> Request<IssueServiceAccountRequest> {
     request(
         IssueServiceAccountRequest {
@@ -44,6 +50,7 @@ fn issue(id: i64, scopes: &[&str]) -> Request<IssueServiceAccountRequest> {
     )
 }
 
+/// 필수 의존 서비스의 상태와 생명주기 버전이 충돌하는 상태 변경을 막는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("registry"))]
 async fn dependencies_and_revision_guard_competing_changes(pool: PgPool) -> anyhow::Result<()> {
     let service = SchoolServices::new(Database::from_pool(pool.clone()));
@@ -109,6 +116,7 @@ async fn dependencies_and_revision_guard_competing_changes(pool: PgPool) -> anyh
     Ok(())
 }
 
+/// 서비스 토큰이 소유 서비스에만 접근하며 자격 증명 회수 후 기존 요청이 거절되는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("registry"))]
 async fn issued_tokens_see_only_owner_and_lose_access_on_revocation(
     pool: PgPool,
@@ -234,6 +242,7 @@ async fn issued_tokens_see_only_owner_and_lose_access_on_revocation(
     Ok(())
 }
 
+/// 관리 권한이 없거나 감사 기록 저장에 실패한 등록 요청이 서비스 데이터를 남기지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("registry"))]
 async fn missing_management_grant_and_failed_audit_leave_no_service(
     pool: PgPool,

@@ -1,18 +1,22 @@
+//! 업무 RPC에 붙는 Tonic 인터셉터. Java 게이트웨이의 서비스 자격 증명을 확인한 후 도메인 핸들러로 요청을 넘긴다.
+
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tonic::{Request, Status, service::Interceptor};
 
-// Java가 넣은 이름과 완전히 (정확히) 같아야한다.
+/// Java 게이트웨이가 서비스 자격 증명을 전달하는 gRPC 메타데이터 키다.
 const GATEWAY_HEADER: &str = "x-sbe-gateway-token";
 
+/// 서버 시작 시 계산한 게이트웨이 토큰의 SHA-256 해시를 보관한다. 각 RPC에 복제되는 인터셉터는 요청마다 같은 기준으로 발신자를 확인한다.
 #[derive(Clone)]
 pub(crate) struct GatewayAuth {
-    // 서버가 기대하는 토큰의 SHA-256 해시, 항상 32 바이트이다.
+    /// 설정한 토큰의 SHA-256 해시. 요청의 해시와 같은 32바이트 길이로 비교한다.
     token_hash: [u8; 32],
 }
 
 impl GatewayAuth {
+    /// 환경 설정에서 읽은 토큰이 공백 없는 출력 가능한 ASCII인지 검사하고 비교용 해시를 만든다. 비어 있거나 사용할 수 없는 문자가 있으면 서버 시작 단계에서 오류를 반환한다.
     pub(crate) fn new(token: &str) -> Result<Self> {
         // 서버 시작 시 한 번 검증한다.
         ensure!(
@@ -26,6 +30,7 @@ impl GatewayAuth {
 }
 
 impl Interceptor for GatewayAuth {
+    /// 요청 메타데이터에 게이트웨이 헤더가 정확히 하나 있고 그 해시가 일치하면 요청을 그대로 반환한다. 누락·중복·불일치는 같은 인증 오류로 처리한다.
     fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
         // 같은 이름의 헤더가 여러 번 올 수도 있으므로 전부 가져온다.
         let values = request.metadata().get_all(GATEWAY_HEADER);
@@ -51,6 +56,7 @@ mod tests {
     use super::*;
     use tonic::Code;
 
+    /// 올바른 값 한 개만 허용하고, 값이 없거나 틀리거나 같은 헤더가 두 번 온 요청은 거절하는지 확인한다.
     #[test]
     fn requires_one_matching_gateway_token() {
         let mut auth = GatewayAuth::new("test-token").unwrap();
@@ -73,6 +79,7 @@ mod tests {
         }
     }
 
+    /// 빈 문자열, 공백, 줄바꿈, 비ASCII 문자를 포함하는 토큰으로는 인터셉터를 만들 수 없는지 확인한다.
     #[test]
     fn rejects_unusable_configured_tokens() {
         for token in ["", " ", "test\ntoken", "토큰"] {

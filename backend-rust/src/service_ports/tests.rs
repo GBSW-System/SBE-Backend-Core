@@ -1,8 +1,11 @@
+//! 실제 PostgreSQL에서 포트 보고의 계정 소유권, 만료, 페이지 순서와 인증 정책을 검증한다.
+
 use super::*;
 use sqlx::PgPool;
 use tonic::Code;
 use tonic::transport::server::TcpConnectInfo;
 
+/// RPC 본문에 테스트용 호출자 인증 정보와 서버 수신 주소를 설정한다.
 fn request<T>(body: T, token: &str) -> Request<T> {
     let mut request = Request::new(body);
     request
@@ -15,6 +18,7 @@ fn request<T>(body: T, token: &str) -> Request<T> {
     request
 }
 
+/// 프로토콜 이름과 포트 번호로 검증에 사용할 엔드포인트를 만든다.
 fn port(protocol: &str, port: i32) -> ServicePort {
     ServicePort {
         protocol: protocol.into(),
@@ -22,6 +26,7 @@ fn port(protocol: &str, port: i32) -> ServicePort {
     }
 }
 
+/// 지정한 인스턴스의 포트 목록을 보고하는 RPC 요청 본문을 구성한다.
 fn report(instance: &str, ports: Vec<ServicePort>, token: &str) -> Request<ReportPortsRequest> {
     request(
         ReportPortsRequest {
@@ -32,6 +37,7 @@ fn report(instance: &str, ports: Vec<ServicePort>, token: &str) -> Request<Repor
     )
 }
 
+/// 호출자 종류와 커서를 담은 포트 인벤토리 조회 요청을 만든다.
 fn list(service_caller: bool, after_id: Option<i64>, token: &str) -> Request<ListPortsRequest> {
     request(
         ListPortsRequest {
@@ -42,6 +48,7 @@ fn list(service_caller: bool, after_id: Option<i64>, token: &str) -> Request<Lis
     )
 }
 
+/// 테스트 DB에 포트 보고용 서비스·계정과 권한 데이터를 준비한다.
 async fn setup(pool: &PgPool) -> anyhow::Result<PortRegistry> {
     sqlx::raw_sql(include_str!("../operations/fixtures/ops.sql"))
         .execute(pool)
@@ -59,6 +66,7 @@ async fn setup(pool: &PgPool) -> anyhow::Result<PortRegistry> {
     Ok(PortRegistry::new(Database::from_pool(pool.clone())))
 }
 
+/// 호출자별 조회 권한과 코어가 노출하는 실제 gRPC 및 PostgreSQL 포트를 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn permissions_and_current_core_ports(pool: PgPool) -> anyhow::Result<()> {
     let api = setup(&pool).await?;
@@ -125,6 +133,7 @@ async fn permissions_and_current_core_ports(pool: PgPool) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// 동시에 같은 인스턴스를 보고해도 한 계정이 소유하며, 갱신·철회에 소유권 검사가 적용되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn replace_withdraw_and_enforce_owner_under_race(pool: PgPool) -> anyhow::Result<()> {
     let api = setup(&pool).await?;
@@ -208,6 +217,7 @@ async fn replace_withdraw_and_enforce_owner_under_race(pool: PgPool) -> anyhow::
     Ok(())
 }
 
+/// 기한이 지났거나 서비스·계정이 비활성화되거나 자격이 취소된 임대가 목록에서 사라지는지 검증한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn hide_expired_inactive_and_revoked_leases(pool: PgPool) -> anyhow::Result<()> {
     let api = setup(&pool).await?;
@@ -253,6 +263,7 @@ async fn hide_expired_inactive_and_revoked_leases(pool: PgPool) -> anyhow::Resul
     Ok(())
 }
 
+/// 기존 임대를 갱신해도 인스턴스의 페이지 위치가 달라져 조회 항목이 중복되지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn pagination_preserves_order_on_renewal(pool: PgPool) -> anyhow::Result<()> {
     let api = setup(&pool).await?;

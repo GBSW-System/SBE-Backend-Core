@@ -1,3 +1,5 @@
+//! 초대·비밀번호 재설정 티켓을 발급하고 한 번만 사용한다. 자격 증명 변경 시 기존 접근 수단도 함께 폐기한다.
+
 use super::*;
 use crate::authentication::verify;
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
@@ -6,6 +8,7 @@ use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+/// 티켓 목적을 DB에 저장하는 초대·재설정 코드로 바꾸고 다른 값은 거부한다.
 fn purpose(v: i32) -> Result<&'static str, Status> {
     match TicketPurpose::try_from(v) {
         Ok(TicketPurpose::Invite) => Ok("INVITE"),
@@ -13,9 +16,11 @@ fn purpose(v: i32) -> Result<&'static str, Status> {
         _ => Err(invalid()),
     }
 }
+/// 만료·재사용·목적 불일치 등을 구별하기 어려운 공통 티켓 인증 오류를 반환한다.
 fn invalid_ticket() -> Status {
     Status::unauthenticated("초대 또는 재설정 토큰이 유효하지 않습니다.")
 }
+/// 새 비밀번호의 최소 글자 수, 최대 바이트 수와 널 문자 포함 여부를 검사한다.
 fn password(s: &str) -> Result<(), Status> {
     if s.chars().count() < 12 || s.len() > 1024 || s.contains('\0') {
         Err(invalid())
@@ -23,6 +28,7 @@ fn password(s: &str) -> Result<(), Status> {
         Ok(())
     }
 }
+/// 운영체제 난수원에서 고정 길이 바이트를 읽고 사용 후 지울 수 있는 버퍼로 감싼다.
 fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, Status> {
     let mut buf = Zeroizing::new([0u8; N]);
     SysRng
@@ -30,6 +36,7 @@ fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, Status> {
         .map_err(|_| Status::internal("인증 키 생성 실패"))?;
     Ok(buf)
 }
+/// 공유 작업 슬롯을 확보해 블로킹 스레드에서 새 비밀번호를 해시한다. 현재 비밀번호와 해시가 전달된 경우 먼저 일치 여부를 검사한다.
 async fn hash_password(
     hash_slots: &Arc<Semaphore>,
     new: Zeroizing<String>,
@@ -59,6 +66,7 @@ async fn hash_password(
     .await
     .map_err(|_| Status::internal("인증 처리 실패"))?
 }
+/// 계정 관리자 권한과 대상의 계정 상태를 확인하고 15분간 유효한 일회용 티켓을 발급한다. 재발급하면 이전 해시를 교체한다.
 pub(super) async fn issue_ticket(
     d: &AccountDirectory,
     req: Request<IssueTicketRequest>,
@@ -121,6 +129,7 @@ pub(super) async fn issue_ticket(
     .await?;
     s.finish(IssuedTicket { token, expires_at }).await
 }
+/// 활성 계정의 로그인 ID에 맞는 요청만 저장하고 중복 요청은 한 건으로 합친다. 호출 응답에는 계정 존재 여부가 드러나지 않는다.
 pub(super) async fn request_password_reset(
     d: &AccountDirectory,
     req: Request<ResetRequest>,
@@ -134,6 +143,7 @@ pub(super) async fn request_password_reset(
         WHERE c.login_id=$1 AND u.status='ACTIVE' ON CONFLICT(user_id) DO NOTHING").bind(login).execute(d.db.pool()).await.map_err(db_err)?;
     Ok(Response::new(()))
 }
+/// 티켓과 새 비밀번호를 확인한 뒤 발급자의 현재 권한을 다시 검사한다. 티켓 소비와 비밀번호 반영을 같은 트랜잭션으로 처리한다.
 pub(super) async fn redeem_ticket(
     d: &AccountDirectory,
     req: Request<RedeemTicketRequest>,
@@ -164,6 +174,7 @@ pub(super) async fn redeem_ticket(
             .await
             .map_err(db_err)?
             .ok_or_else(invalid_ticket)?;
+    // 티켓 삭제와 비밀번호 저장을 같은 트랜잭션에서 처리해 성공한 티켓은 한 번만 쓰게 한다.
     let (login,issuer):(String,Option<i64>)=sqlx::query_as("DELETE FROM account_tickets WHERE user_id=$1 AND token_hash=$2 AND purpose=$3 AND expires_at>statement_timestamp() RETURNING login_id,issued_by")
         .bind(target).bind(&hash[..]).bind(kind).fetch_optional(&mut *tx).await.map_err(db_err)?.ok_or_else(invalid_ticket)?;
     let issuer = issuer.ok_or_else(invalid_ticket)?;
@@ -216,6 +227,7 @@ pub(super) async fn redeem_ticket(
     tx.commit().await.map_err(db_err)?;
     Ok(Response::new(()))
 }
+/// 사용자의 잠금·재설정 요청·남은 티켓을 지우고 폐기되지 않은 기존 로그인 세션에 폐기 시각을 기록한다.
 async fn clear_access(conn: &mut PgConnection, target: i64) -> Result<(), Status> {
     sqlx::query("DELETE FROM user_password_locks WHERE user_id=$1")
         .bind(target)
@@ -235,6 +247,7 @@ async fn clear_access(conn: &mut PgConnection, target: i64) -> Result<(), Status
     sqlx::query("UPDATE user_sessions SET revoked_at=statement_timestamp() WHERE user_id=$1 AND revoked_at IS NULL").bind(target).execute(conn).await.map_err(db_err)?;
     Ok(())
 }
+/// 현재 비밀번호와 세션으로 본인을 확인한 뒤 이전 해시가 동일할 때만 교체한다. 보안 이력과 세션 회수도 함께 커밋한다.
 pub(super) async fn change_password(
     d: &AccountDirectory,
     req: Request<PasswordChange>,

@@ -1,3 +1,5 @@
+//! 관리자가 사용자에게 역할·직접 권한을 부여하거나 회수하고, 실제 변경을 감사 기록으로 남기는 gRPC 서비스다.
+
 use crate::database::Database;
 use crate::rpc::security::{
     AccessAuditEntry, ListAccessAuditRequest, ListAccessAuditResponse, PermissionOverride,
@@ -14,10 +16,12 @@ const MANAGE: &str = "core.access.manage";
 const AUDIT_READ: &str = "core.access.audit.read";
 const PAGE_SIZE: usize = 20;
 
+/// 권한을 변경하는 트랜잭션과 감사 목록 조회에 사용할 DB 핸들을 보관한다.
 pub(crate) struct AccessAdminHandler {
     db: Database,
 }
 
+/// 역할의 부여·회수와 직접 권한의 허용·거부·해제를 구분해 처리할 변경 요청이다.
 #[derive(Clone, Copy)]
 enum Change {
     Role { id: i64, assigned: bool },
@@ -25,6 +29,7 @@ enum Change {
 }
 
 impl Change {
+    /// 변경 내용을 감사 이벤트 이름, 대상 자원 종류, 대상 ID로 바꾼다.
     fn audit_fields(self) -> Result<(&'static str, &'static str, i64), Status> {
         match self {
             Self::Role { id, assigned } => Ok((
@@ -50,11 +55,13 @@ impl Change {
 }
 
 impl AccessAdminHandler {
+    /// 역할·권한 변경과 감사 조회에 공통으로 사용할 연결 풀을 받는다.
     pub(crate) fn new(db: Database) -> Self {
         Self { db }
     }
 
     // 관리 권한 회수와 다른 관리자의 변경 요청이 경합하면, 잠금을 얻은 뒤 권한을 다시 읽는다.
+    /// 관리 권한의 변경과 경합하는 요청을 잠금으로 조정한 뒤 세션과 요청한 권한을 확인해 트랜잭션 및 작업자 ID를 반환한다.
     async fn authorized_transaction(
         &self,
         hash: &[u8; 32],
@@ -87,6 +94,7 @@ impl AccessAdminHandler {
         Ok((tx, actor))
     }
 
+    /// 대상 사용자와 역할·권한, 만료 시각을 검증하고 실제 변경분과 감사 로그를 함께 커밋한다.
     async fn apply(
         &self,
         hash: &[u8; 32],
@@ -175,6 +183,7 @@ impl AccessAdminHandler {
     }
 }
 
+/// DB 제약에 어긋나는 만료 시각을 입력 오류로 돌려주고 예기치 않은 DB 실패에는 요청 ID를 남긴다.
 fn db_status(e: sqlx::Error, request_id: Uuid) -> Status {
     if e.as_database_error().is_some_and(|error| {
         error.code().as_deref() == Some("23514")
@@ -189,6 +198,7 @@ fn db_status(e: sqlx::Error, request_id: Uuid) -> Status {
     Status::internal("권한 관리 요청을 처리할 수 없습니다.")
 }
 
+/// 역할을 추가·연장·회수한다. 실제로 행이 바뀌었는지 반환해 재시도가 감사 기록을 중복 생성하지 않게 한다.
 async fn set_role(
     db: &mut PgConnection,
     user: i64,
@@ -214,6 +224,7 @@ async fn set_role(
     Ok(result.rows_affected() > 0)
 }
 
+/// 직접 권한을 허용·거부·해제하고 실제 변경 여부를 반환한다. 직접 지정을 해제하면 역할에서 상속한 권한이 다시 판정에 쓰인다.
 async fn set_permission(
     db: &mut PgConnection,
     user: i64,
@@ -248,6 +259,7 @@ async fn set_permission(
 
 #[tonic::async_trait]
 impl AccessAdministration for AccessAdminHandler {
+    /// 관리자 세션을 확인할 수 있는 해시와 요청 ID를 추출해 대상 사용자의 역할 배정을 변경한다.
     async fn set_user_role(
         &self,
         request: Request<SetUserRoleRequest>,
@@ -271,6 +283,7 @@ impl AccessAdministration for AccessAdminHandler {
         .await
     }
 
+    /// 요청의 권한 효과를 확인하고 대상 사용자에게 직접 부여된 권한을 갱신한다.
     async fn set_user_permission(
         &self,
         request: Request<SetUserPermissionRequest>,
@@ -293,6 +306,7 @@ impl AccessAdministration for AccessAdminHandler {
         .await
     }
 
+    /// 감사 조회 권한을 확인하고 선택한 사용자와 이전 행 커서 조건에 맞는 역할·권한 변경 기록을 조회한다.
     async fn list_access_audit(
         &self,
         request: Request<ListAccessAuditRequest>,

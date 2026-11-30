@@ -1,3 +1,5 @@
+//! PostgreSQL에서 서비스 설정의 권한, 페이지 커서, 낙관적 잠금과 복원 이력을 검증한다.
+
 use super::{ConfigRestoreError, ConfigUpdateError, Database, ReadMode, ReadQuery, ReadResult};
 use crate::rpc::registry::service_registry_server::ServiceRegistry;
 use crate::rpc::registry::{
@@ -9,6 +11,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use tonic::{Code, Request};
 
+/// 서로 다른 결과형의 SELECT를 섞어 실행해도 순차 및 병렬 모드 모두 요청한 순서를 보존하는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn batched_selects_keep_input_order_in_both_modes(pool: PgPool) -> anyhow::Result<()> {
     let db = Database { pool };
@@ -39,7 +42,7 @@ async fn batched_selects_keep_input_order_in_both_modes(pool: PgPool) -> anyhow:
     Ok(())
 }
 
-// SQLx가 테스트용 DB를 준비하고 마이그레이션을 적용한 뒤 풀을 넘겨준다.
+/// 먼저 성공한 갱신을 오래된 리비전의 두 번째 요청이 덮어쓸 수 없는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn stale_revision_cannot_overwrite_configuration(pool: PgPool) -> anyhow::Result<()> {
     // 새 서비스의 configuration_revision 기본값은 0이다.
@@ -121,7 +124,7 @@ async fn stale_revision_cannot_overwrite_configuration(pool: PgPool) -> anyhow::
     Ok(())
 }
 
-// 두 테스트가 같은 로그인 세션으로 이력 조회 요청을 만든다
+/// 서비스 ID와 리비전에 테스트용 인증 헤더를 붙여 과거 설정 조회 RPC를 구성한다.
 fn history_request(
     service_id: i64,
     revision: i64,
@@ -139,6 +142,7 @@ fn history_request(
     request
 }
 
+/// 서비스별 이력을 분리하고 요청한 리비전의 설정값을 읽는지 검증한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn history_returns_requested_revision(pool: PgPool) -> anyhow::Result<()> {
     let handler = RegistryHandler::new(Database { pool });
@@ -162,6 +166,7 @@ async fn history_returns_requested_revision(pool: PgPool) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// 다른 서비스의 읽기 권한만으로 대상 서비스의 과거 설정이 공개되지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn history_requires_read_access_to_target_service(pool: PgPool) {
     let handler = RegistryHandler::new(Database { pool });
@@ -178,6 +183,7 @@ async fn history_requires_read_access_to_target_service(pool: PgPool) {
     }
 }
 
+/// 다음 커서로 조회한 페이지가 이전 페이지와 겹치지 않고 마지막 페이지에서 끝나는지 검증한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn lists_configuration_revisions_by_page(pool: PgPool) -> anyhow::Result<()> {
     let db = Database { pool };
@@ -215,6 +221,7 @@ async fn lists_configuration_revisions_by_page(pool: PgPool) -> anyhow::Result<(
     Ok(())
 }
 
+/// 인증 헤더와 선택적인 리비전 커서가 담긴 목록 조회 요청을 만든다.
 fn list_request(
     service_id: i64,
     before_revision: Option<i64>,
@@ -233,6 +240,7 @@ fn list_request(
     request
 }
 
+/// RPC 응답이 DB의 리비전 정렬과 다음 페이지 커서를 그대로 전달하는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn list_rpc_returns_pages(pool: PgPool) -> anyhow::Result<()> {
     let db = Database { pool };
@@ -262,6 +270,7 @@ async fn list_rpc_returns_pages(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 이력 목록 조회가 세션 권한과 커서 범위를 검사하는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn list_rpc_checks_access_and_cursor(pool: PgPool) {
     let handler = RegistryHandler::new(Database { pool });
@@ -291,6 +300,7 @@ async fn list_rpc_checks_access_and_cursor(pool: PgPool) {
     assert_eq!(error.code(), Code::Unauthenticated);
 }
 
+/// 복원한 설정값과 함께 복원의 원본 리비전 및 변경자 ID가 이력에 남는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn restore_records_value_source_and_actor(pool: PgPool) -> anyhow::Result<()> {
     let db = Database { pool: pool.clone() };
@@ -327,6 +337,7 @@ async fn restore_records_value_source_and_actor(pool: PgPool) -> anyhow::Result<
     Ok(())
 }
 
+/// 복원 실패 뒤 현재 값과 리비전 이력이 부분적으로 변경되지 않았는지 검증한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn restore_errors_leave_state_unchanged(pool: PgPool) -> anyhow::Result<()> {
     let db = Database { pool };
@@ -369,6 +380,7 @@ async fn restore_errors_leave_state_unchanged(pool: PgPool) -> anyhow::Result<()
     Ok(())
 }
 
+/// 같은 기대 리비전을 사용한 동시 복원이 한 번만 새 이력 행을 생성하는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn concurrent_restores_create_one_revision(pool: PgPool) -> anyhow::Result<()> {
     let db = Database { pool };
@@ -397,6 +409,7 @@ async fn concurrent_restores_create_one_revision(pool: PgPool) -> anyhow::Result
     Ok(())
 }
 
+/// 인증 헤더, 대상 서비스와 원본·기대 리비전을 담아 복원 RPC 요청을 만든다.
 fn restore_request(
     service_id: i64,
     expected_revision: Option<i64>,
@@ -418,6 +431,7 @@ fn restore_request(
     request
 }
 
+/// 쓰기 권한으로 복원한 뒤 이전 기대 번호를 재사용하면 충돌로 응답하는지 확인한다.
 #[sqlx::test(
     migrations = "./migrations",
     fixtures("configuration_history", "restore_writer")
@@ -447,6 +461,7 @@ async fn restore_rpc_writer_and_rejects_retry(pool: PgPool) -> anyhow::Result<()
     Ok(())
 }
 
+/// 복원 요청의 권한과 리비전 입력을 검사해 잘못된 변경을 차단하는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history", "restore_writer"))]
 async fn restore_rpc_checks_access_and_input(pool: PgPool) {
     let handler = RegistryHandler::new(Database { pool });

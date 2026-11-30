@@ -1,3 +1,5 @@
+//! 서비스 계정의 포트 임대를 갱신·철회하고 유효한 인스턴스와 코어 포트를 조회한다.
+
 use crate::database::Database;
 use crate::rpc::ports::{
     InstancePorts, ListPortsRequest, PortInventory, PortLease, ReportPortsRequest, ServicePort,
@@ -12,21 +14,25 @@ use tonic::{Request, Response, Status};
 const PAGE_SIZE: usize = 20;
 const LEASE_SECONDS: i32 = 90;
 
+/// 호출자 인증과 포트 임대 관리를 같은 DB 트랜잭션 안에서 처리하는 gRPC 서비스다.
 pub(crate) struct PortRegistry {
     db: Database,
 }
 
 impl PortRegistry {
+    /// 포트 임대와 서비스 자격을 조회할 공유 DB 핸들을 연결한다.
     pub(crate) fn new(db: Database) -> Self {
         Self { db }
     }
 }
 
+/// 서버 로그에 DB 오류를 분류해 기록하고 클라이언트에는 공통 내부 오류를 반환한다.
 fn db_error(error: sqlx::Error) -> Status {
     crate::telemetry::log_db_error("service.ports", None, None, &error);
     Status::internal("서비스 포트를 처리할 수 없습니다.")
 }
 
+/// 인스턴스 이름과 최대 16개의 포트 항목을 확인한다. 지원하지 않는 프로토콜, 범위 밖 번호, 중복 조합은 거부한다.
 fn validate(input: &ReportPortsRequest) -> Result<(), Status> {
     let id = input.instance_id.as_bytes();
     if id.len() > 64
@@ -55,6 +61,7 @@ fn validate(input: &ReportPortsRequest) -> Result<(), Status> {
     Ok(())
 }
 
+/// 임대 행을 잠그고 철회한 뒤 만료 시각 0을 반환한다. 다른 계정의 살아 있는 임대는 철회할 수 없다.
 async fn withdraw(
     db: &mut PgConnection,
     actor: &ServiceCredential,
@@ -83,10 +90,12 @@ async fn withdraw(
     Ok(PortLease { expires_at: 0 })
 }
 
+/// 다른 서비스 계정이 해당 인스턴스를 사용 중일 때 보낼 충돌 상태를 만든다.
 fn occupied() -> Status {
     Status::already_exists("다른 서비스 계정이 이 인스턴스 ID를 사용 중입니다.")
 }
 
+/// 같은 계정이 보고했거나 이전 임대가 만료됐을 때만 인스턴스의 포트 목록을 교체하고 새 만료 시각을 반환한다.
 async fn renew(
     db: &mut PgConnection,
     actor: &ServiceCredential,
@@ -115,6 +124,7 @@ async fn renew(
     .await
     .map_err(db_error)?
     .ok_or_else(occupied)?;
+    // 이번 보고가 포트 전체 목록이므로 기존 항목을 지우고 같은 트랜잭션에서 새 항목으로 교체한다.
     sqlx::query("DELETE FROM service_instance_ports WHERE lease_id=$1")
         .bind(id)
         .execute(&mut *db)
@@ -138,6 +148,7 @@ async fn renew(
     Ok(PortLease { expires_at })
 }
 
+/// 목록 쿼리가 반환한 인스턴스 정보와 같은 순서로 집계한 프로토콜·포트 배열이다.
 #[derive(FromRow)]
 struct InstanceRow {
     id: i64,
@@ -150,6 +161,7 @@ struct InstanceRow {
 }
 
 impl From<InstanceRow> for InstancePorts {
+    /// 쿼리 결과의 두 배열을 항목별로 짝지어 gRPC 인스턴스 응답을 만든다.
     fn from(row: InstanceRow) -> Self {
         let ports = row
             .protocols
@@ -169,6 +181,7 @@ impl From<InstanceRow> for InstancePorts {
 
 #[tonic::async_trait]
 impl ServicePorts for PortRegistry {
+    /// 서비스 계정의 ports.report 권한을 확인한 후 임대를 90초 갱신한다. 빈 목록이면 해당 인스턴스의 임대를 철회한다.
     async fn report_ports(
         &self,
         request: Request<ReportPortsRequest>,
@@ -197,6 +210,7 @@ impl ServicePorts for PortRegistry {
         Ok(Response::new(lease))
     }
 
+    /// 호출자가 서비스 계정인지 관리자인지에 맞춰 권한을 검사한 뒤 실제 gRPC·DB 포트와 한 페이지의 유효한 임대를 반환한다.
     async fn list_ports(
         &self,
         request: Request<ListPortsRequest>,

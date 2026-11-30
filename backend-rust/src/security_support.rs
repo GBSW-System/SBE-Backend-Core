@@ -1,7 +1,10 @@
+//! 호출자의 Bearer 헤더에서 세션을 찾고, 업무 트랜잭션에서 코어 전역 권한을 확인할 때 공유하는 함수들이다.
+
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use tonic::{Status, metadata::MetadataMap};
 
+/// 단 하나의 authorization 헤더에서 Bearer 토큰을 읽어 DB 조회용 SHA-256 해시를 반환한다. 중복 헤더, 빈 토큰 또는 잘못된 형식은 인증 오류다.
 pub(crate) fn bearer_hash(metadata: &MetadataMap) -> Result<[u8; 32], Status> {
     let values = metadata.get_all("authorization");
     let mut values = values.iter();
@@ -16,8 +19,9 @@ pub(crate) fn bearer_hash(metadata: &MetadataMap) -> Result<[u8; 32], Status> {
     }
 }
 
-// 호출자의 세션과 권한을 업무 트랜잭션 안에서 검사한다. 관리자가 동시에 권한을
-// 회수하면 먼저 잠금을 얻은 변경이 끝난 뒤 현재 권한으로 판정한다.
+/// 업무 트랜잭션의 연결에서 세션의 사용자 ID와 전역 권한의 최종 허용 여부를 함께 읽는다.
+/// 관리자가 동시에 권한을 회수하면 먼저 잠금을 얻은 변경이 끝난 뒤 현재 권한으로 판정한다.
+/// 세션이 무효하면 인증 오류를 반환한다.
 pub(crate) async fn global_actor(
     db: &mut PgConnection,
     hash: &[u8; 32],
@@ -38,6 +42,7 @@ pub(crate) async fn global_actor(
         .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))
 }
 
+/// 세션이 유효하고 지정한 전역 권한도 허용될 때만 작업자 ID를 반환한다. 로그인했더라도 해당 권한이 없으면 PermissionDenied가 된다.
 pub(crate) async fn require_global(
     db: &mut PgConnection,
     hash: &[u8; 32],

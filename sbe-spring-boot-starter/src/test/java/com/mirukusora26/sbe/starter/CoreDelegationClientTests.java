@@ -23,14 +23,22 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 
 /** 코어의 위임 확인 요청과 응답을 재현해 사용자 권한 및 날짜별 학급 검증을 시험한다. */
 class CoreDelegationClientTests {
+    /** 코어가 발급하는 위임 토큰의 길이와 접두사를 재현한 테스트용 문자열이다. */
     private static final String TOKEN = "sbe_dlg_" + "a".repeat(43);
+    /** 테스트 위임 토큰을 사용자가 서브 서비스로 보낼 Authorization 헤더 형태로 감싼 값이다. */
     private static final String BEARER = "Bearer " + TOKEN;
+    /** 실제 네트워크 연결 없이 코어 요청의 URL을 대조할 기준 주소다. */
     private static final String BASE = "http://localhost/api/sbe";
+    /** 스타터가 사용자 위임을 확인할 때 호출해야 하는 코어 엔드포인트다. */
     private static final String RESOLVE = BASE + "/service-account/delegations/resolve";
+    /** 모의 서버와 검증 대상 클라이언트가 같은 요청 설정을 사용하게 하는 REST 빌더다. */
     private final RestClient.Builder builder = RestClient.builder().baseUrl(BASE)
             .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer fixture-service");
+    /** 위임 확인 요청의 경로·본문을 검사하고 각 테스트의 코어 응답을 제공한다. */
     private final MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+    /** 인증된 서비스용 REST 클라이언트를 모의 서버에 연결하는 대역이다. */
     private final CoreApiClient core = mock(CoreApiClient.class);
+    /** 코어가 반환한 서비스 ID를 테스트 서비스 7과 비교하는 위임 검증기다. */
     private final CoreDelegationClient client = new CoreDelegationClient(Optional.of(core), 7);
 
     /** 실제 코어 대신 요청과 응답을 검증할 모의 서버를 클라이언트에 연결한다. */
@@ -101,6 +109,7 @@ class CoreDelegationClientTests {
         verifyNoInteractions(core);
     }
 
+    /** 월요일부터 일요일까지 날짜별 학급 배정을 검증할 테스트 주의 시작일이다. */
     private static final LocalDate MONDAY = LocalDate.of(2026, 11, 30);
 
     /** 일주일 중 배정이 있는 날에만 학급 식별자가 채워지는지 검증한다. */

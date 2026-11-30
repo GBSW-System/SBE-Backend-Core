@@ -1,6 +1,9 @@
+//! 특정 날짜의 학급과 명단을 복원하고, 원본 변경 이력을 유지하면서 정정 리비전을 덧붙인다.
+
 use super::*;
 use serde::Deserialize;
 
+/// 조회 기준일을 정한다. 생략하면 서울 시간으로 오늘을 쓰고, 미래 날짜는 거부한다.
 async fn as_of(db: &mut PgConnection, raw: Option<&str>) -> Result<NaiveDate, Status> {
     let today: NaiveDate =
         sqlx::query_scalar("SELECT (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date")
@@ -14,6 +17,7 @@ async fn as_of(db: &mut PgConnection, raw: Option<&str>) -> Result<NaiveDate, St
     Ok(date)
 }
 
+/// 본인 또는 관리자가 지정한 학생의 기준일 당시 배정과 현재 리비전을 함께 읽는다.
 pub(super) async fn get(
     db: &mut PgConnection,
     (actor, manager): Actor,
@@ -34,6 +38,7 @@ pub(super) async fn get(
         WHERE e.student_id=$1 AND $2 BETWEEN y.start_date AND y.end_date ORDER BY y.start_date DESC,e.id DESC LIMIT 1")
         .bind(student).bind(day).fetch_optional(db).await.map_err(error)?.ok_or_else(missing)
 }
+/// 기준일에 그 학급에 재학 중인 학생을 ID 순서로 반환한다. 일반 세션은 활성 담임 교사일 때만 해당 명단을 읽는다.
 pub(super) async fn roster(
     db: &mut PgConnection,
     (actor, manager): Actor,
@@ -73,6 +78,7 @@ pub(super) async fn roster(
     result["classId"] = json!(r.class_id);
     Ok(result)
 }
+/// 정정할 과거 리비전, 현재 기대 리비전, 사유와 효력일을 담는다. 학급·출석 번호 필드는 생략과 명시적 null을 구분한다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Correction {
@@ -85,6 +91,7 @@ pub(super) struct Correction {
     #[serde(default, deserialize_with = "present")]
     student_number: Option<Option<i32>>,
 }
+/// 키가 있으면 안쪽 옵션에 역직렬화해 null과 실제 값을 구분한다. 키가 없을 때는 serde의 기본값이 바깥쪽 None이 된다.
 fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -92,6 +99,8 @@ where
 {
     Option::<T>::deserialize(deserializer).map(Some)
 }
+/// 재학 행을 잠그고 기대 리비전, 앞뒤 효력일, 같은 학년도의 학급을 확인한 뒤 새 정정 이력을 남긴다.
+/// 최신 배정을 고친 경우에는 현재 학급·출석 번호에도 정정을 반영한다.
 pub(super) async fn correct(
     db: &mut PgConnection,
     actor: i64,

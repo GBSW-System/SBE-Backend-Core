@@ -16,12 +16,17 @@ import org.springframework.web.client.RestClientException;
 
 /** 웹 서버가 할당받은 HTTP 포트를 코어에 주기적으로 보고해 현재 인스턴스의 접속 정보를 갱신한다. */
 final class ServicePortReporter {
+    /** 포트 보고가 거부되거나 통신에 실패했을 때 다음 갱신 시도 전 원인을 분류해 기록한다. */
     private static final Logger log = LoggerFactory.getLogger(ServicePortReporter.class);
+    /** 서비스 계정의 인증 헤더를 붙여 임대를 갱신하는 코어 클라이언트다. */
     private final CoreApiClient core;
+    /** 같은 서비스에서 여러 프로세스가 실행될 때 각 포트 임대를 구분하는 식별자다. */
     private final String instanceId;
+    /** 컨테이너 외부에 공개한 포트다. 생략하면 서블릿 서버가 실제로 할당받은 포트를 보고한다. */
     private final Integer publishedPort;
+    /** 이전 보고가 완료된 후부터 다음 갱신을 전송할 때까지의 대기 시간이다. */
     private final Duration reportInterval;
-    // 중복 예약을 확인하고 종료 시점에 작업을 취소할 수 있도록 실행기를 보관한다.
+    /** 중복 예약을 확인하고 종료 시점에 작업을 취소할 수 있도록 실행기를 보관한다. */
     private ScheduledExecutorService heartbeat;
 
     /**

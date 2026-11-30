@@ -28,9 +28,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** 임시 웹 서버와 모의 코어를 사용해 포트 보고, 인증 헤더 처리 및 설정 우선순위를 검증한다. */
 class ServicePortReporterTests {
+    /** 포트 보고를 받을 테스트 서버에서 Authorization 헤더를 확인할 때 사용하는 값이다. */
     private static final String TOKEN = "test-service-token";
-    // 예약 작업이 보낸 요청을 테스트 스레드가 도착 순서대로 검사하기 위한 큐다.
+    /** 예약 작업이 보낸 요청을 테스트 스레드가 도착 순서대로 검사하기 위한 큐다. */
     private final LinkedBlockingQueue<Call> requests = new LinkedBlockingQueue<>();
+    /** 포트 보고를 실제 HTTP로 수신하고 테스트가 끝날 때 종료하는 로컬 서버다. */
     private HttpServer core;
 
     /** 보고 주기가 90초 임대 기간보다 짧아야 다음 보고로 갱신할 수 있다. */

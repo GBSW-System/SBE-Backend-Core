@@ -10,7 +10,14 @@ import io.grpc.stub.MetadataUtils;
 
 import java.util.concurrent.TimeUnit;
 
+/** 로컬 Rust의 서비스 설정 조회와 기대 리비전을 사용한 수정 과정을 시연한다. */
 public class RustRegistryClient {
+    /**
+     * 서비스 ID로 현재 설정을 조회하고 두 번째 인자가 {@code --update}이면 읽은 리비전으로 수정한다.
+     *
+     * @param args 첫 번째는 서비스 ID, 선택적인 두 번째 값 --update는 조회 후 수정도 실행
+     * @throws InterruptedException 채널이 종료되기를 기다리는 동안 현재 스레드가 중단된 경우
+     */
     public static void main(String[] args) throws InterruptedException {
         // 인자 없이 실행하면 0을 보내므로, Rust의 ID 검증 경로를 확인할 수 있다.
         long serviceId = args.length == 0 ? 0L : Long.parseLong(args[0]);

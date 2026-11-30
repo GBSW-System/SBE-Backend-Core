@@ -1,8 +1,11 @@
+//! 역할·직접 권한의 실제 접근 효과와 만료, 재시도, 감사 기록 롤백을 PostgreSQL에서 검증한다.
+
 use super::*;
 use crate::database::ConfigurationAction;
 use sqlx::PgPool;
 use tonic::Code;
 
+/// 작업자 세션과 요청 본문을 권한 관리 핸들러에 전달할 gRPC 요청으로 만든다.
 fn request<T>(user: i64, body: T) -> Request<T> {
     let mut req = Request::new(body);
     req.metadata_mut().insert(
@@ -16,6 +19,7 @@ fn request<T>(user: i64, body: T) -> Request<T> {
     req
 }
 
+/// 테스트 사용자의 역할 부여 여부를 바꿀 요청을 만든다.
 fn role(actor: i64, assigned: bool) -> Request<SetUserRoleRequest> {
     request(
         actor,
@@ -28,6 +32,7 @@ fn role(actor: i64, assigned: bool) -> Request<SetUserRoleRequest> {
     )
 }
 
+/// 직접 권한의 허용·거부·해제를 선택한 사용자의 요청으로 만든다.
 fn permission(actor: i64, effect: PermissionOverride) -> Request<SetUserPermissionRequest> {
     request(
         actor,
@@ -40,6 +45,7 @@ fn permission(actor: i64, effect: PermissionOverride) -> Request<SetUserPermissi
     )
 }
 
+/// 지정한 감사 조회 세션으로 권한 변경 기록 페이지를 요청한다.
 fn audit(
     actor: i64,
     user_id: Option<i64>,
@@ -48,6 +54,7 @@ fn audit(
     request(actor, ListAccessAuditRequest { user_id, before_id })
 }
 
+/// 테스트 사용자의 서비스 설정 읽기 권한을 DB에서 실제로 판정한다.
 async fn can_read(db: &Database) -> anyhow::Result<bool> {
     let hash = bearer_hash(request(22, ()).metadata())?;
     Ok(db
@@ -57,6 +64,7 @@ async fn can_read(db: &Database) -> anyhow::Result<bool> {
         .1)
 }
 
+/// 역할과 직접 권한 변경이 후속 접근 판정에 적용되고 감사 기록에 실제 작업자가 남는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("access"))]
 async fn changes_affect_live_permissions_and_record_actor(pool: PgPool) -> anyhow::Result<()> {
     let db = Database::from_pool(pool);
@@ -105,6 +113,7 @@ async fn changes_affect_live_permissions_and_record_actor(pool: PgPool) -> anyho
     Ok(())
 }
 
+/// 권한 변경과 감사 열람에 각기 다른 권한이 필요하고 한쪽 권한만 가진 사용자의 접근이 제한되는지 검증한다.
 #[sqlx::test(migrations = "./migrations", fixtures("access"))]
 async fn manager_and_auditor_capabilities_are_independent(pool: PgPool) -> anyhow::Result<()> {
     let api = AccessAdminHandler::new(Database::from_pool(pool.clone()));
@@ -154,6 +163,7 @@ async fn manager_and_auditor_capabilities_are_independent(pool: PgPool) -> anyho
     Ok(())
 }
 
+/// 같은 권한 부여가 동시에 재전송될 때와 만료된 부여를 갱신할 때 실제 변경 및 감사 건수를 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("access"))]
 async fn concurrent_replays_and_expired_grants(pool: PgPool) -> anyhow::Result<()> {
     let db = Database::from_pool(pool.clone());
@@ -192,6 +202,7 @@ async fn concurrent_replays_and_expired_grants(pool: PgPool) -> anyhow::Result<(
     Ok(())
 }
 
+/// 감사 로그 저장에 실패하면 같은 트랜잭션의 권한 부여도 되돌려지는지 검증한다.
 #[sqlx::test(migrations = "./migrations", fixtures("access"))]
 async fn audit_failure_rolls_back_the_grant(pool: PgPool) -> anyhow::Result<()> {
     let db = Database::from_pool(pool.clone());
@@ -207,6 +218,7 @@ async fn audit_failure_rolls_back_the_grant(pool: PgPool) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// 커서 페이지에서 권한 감사 대상이 아닌 유형의 이벤트가 결과에 섞이지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("access"))]
 async fn audit_cursor_excludes_other_event_types(pool: PgPool) -> anyhow::Result<()> {
     let api = AccessAdminHandler::new(Database::from_pool(pool.clone()));
@@ -234,6 +246,7 @@ async fn audit_cursor_excludes_other_event_types(pool: PgPool) -> anyhow::Result
     Ok(())
 }
 
+/// 이전 형식의 유효한 감사 행은 돌려주고 해석할 수 없는 행은 건너뛰는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("access"))]
 async fn audit_keeps_usable_legacy_changes_and_skips_malformed_rows(
     pool: PgPool,
@@ -280,6 +293,7 @@ async fn audit_keeps_usable_legacy_changes_and_skips_malformed_rows(
     Ok(())
 }
 
+/// 역할과 직접 권한의 만료 시각을 지정하거나 연장할 수 있고 같은 요청을 다시 보내도 만료가 밀리지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("access"))]
 async fn role_and_override_can_set_and_extend_expiry_without_replay_drift(
     pool: PgPool,

@@ -1,3 +1,5 @@
+//! 학교 코어의 실행 진입점. PostgreSQL 연결과 마이그레이션을 마친 뒤 gRPC 서버, 상태 점검, 이벤트 디스패처를 같은 종료 신호로 관리한다.
+
 mod academic_directory;
 mod academics;
 mod access_admin;
@@ -29,10 +31,14 @@ use std::{env, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tonic_health::{ServingStatus, server::health_reporter};
 
-// 종료 신호가 들어온 뒤, 진행 중인 RPC가 끝나기를 기다릴 최대 시간
+/// 종료가 시작된 뒤 진행 중인 RPC와 디스패처가 끝날 때까지 기다리는 최대 시간이다.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-// Tokio 런타임에서 실행한다.
+/// 공유 DB 풀과 게이트웨이 인증을 각 업무 RPC에 연결하고 DB 준비 상태를 표준 gRPC Health 서비스로 제공한다.
+/// 종료 신호를 받으면 새 호출 수락을 중단하고 진행 중인 RPC와 이벤트 디스패처를 기다린다.
+///
+/// # Errors
+/// 시작에 필요한 설정·DB 연결·포트 바인딩이 실패하거나 종료 유예 시간이 지나면 오류를 반환한다.
 #[tokio::main]
 async fn main() -> Result<()> {
     // 로컬 .env를 읽는다.
@@ -70,6 +76,7 @@ async fn main() -> Result<()> {
         RegistryHandler::new(db.clone()),
         gateway_auth.clone(),
     );
+    // 로그인과 계정 관리가 같은 해싱 슬롯을 공유해야 두 RPC의 동시 실행량을 함께 제한할 수 있다.
     let hash_slots = authentication::password_hash_slots();
     let authentication_service = AuthenticationServer::with_interceptor(
         AuthenticationHandler::new(db.clone(), hash_slots.clone()),

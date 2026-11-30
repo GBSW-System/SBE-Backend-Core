@@ -1,9 +1,11 @@
+//! 서버 로그를 JSON으로 출력하고, DB 오류를 게이트웨이의 요청 ID와 연결할 수 있는 필드로 기록한다.
+
 use tonic::metadata::MetadataMap;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
-// 서버 시작 시 한 번 호출한다.
-// 이후 tracing 로그는 한 줄에 JSON 하나로 출력된다.
+/// 서버 시작 시 한 번 호출해 로그 한 건을 한 줄의 JSON으로 기록하도록 설정한다.
+/// 필터는 `RUST_LOG`에서 읽고, 없거나 해석할 수 없으면 `sbe_backend=info`를 사용한다.
 pub(crate) fn init() {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("sbe_backend=info"));
@@ -14,7 +16,7 @@ pub(crate) fn init() {
         .init();
 }
 
-// Java가 보낸 UUID를 읽는다. ID가 없는 기존 gRPC 호출에도 새 ID를 부여한다.
+/// 게이트웨이가 보낸 x-request-id가 UUID면 이어서 사용하고, 누락되거나 형식이 다르면 새 UUID v4를 발급한다.
 pub(crate) fn request_id(metadata: &MetadataMap) -> Uuid {
     metadata
         .get("x-request-id")
@@ -23,6 +25,7 @@ pub(crate) fn request_id(metadata: &MetadataMap) -> Uuid {
         .unwrap_or_else(Uuid::new_v4)
 }
 
+/// DB 실패를 종류와 SQLSTATE로 분류한다. 업무 이름과 사용 가능한 서비스·요청 ID만 함께 기록해 SQL 본문이나 자격 증명 없이 추적할 수 있다.
 pub(crate) fn log_db_error(
     operation: &str,
     service_id: Option<i64>,
@@ -55,6 +58,7 @@ pub(crate) fn log_db_error(
 mod tests {
     use super::*;
 
+    /// 게이트웨이가 부여한 유효한 UUID가 Rust 로그에서도 같은 값으로 사용되는지 확인한다.
     #[test]
     fn keeps_request_id_from_gateway() {
         let id = "550e8400-e29b-41d4-a716-446655440000";
@@ -65,6 +69,7 @@ mod tests {
         assert_eq!(request_id(&metadata).to_string(), id);
     }
 
+    /// 추적 헤더가 빠졌을 때와 유효하지 않을 때 각각 새로운 UUID v4가 생성되는지 확인한다.
     #[test]
     fn generates_request_id_for_missing_invalid_metadata() {
         let mut metadata = MetadataMap::new();

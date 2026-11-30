@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use std::{env, time::Duration};
 use uuid::Uuid;
 
+/// 코어에서 수령한 작업 ID, 리스 토큰과 처리할 이벤트 버전·본문이다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Delivery {
@@ -22,6 +23,7 @@ struct Delivery {
     payload: serde_json::Value,
 }
 
+/// 시간표 서비스가 반 배정 갱신에 사용하는 학생, 학년도, 학급 및 리비전이다.
 #[derive(Deserialize)]
 struct Placement {
     student_id: i64,
@@ -30,6 +32,7 @@ struct Placement {
     revision: i64,
 }
 
+/// 지원하는 반 이동 이벤트인지 검사하고 이벤트 ID와 학급 배정을 같은 트랜잭션에 쓴다. 중복 이벤트와 더 오래된 배정은 건너뛴다.
 async fn apply(pool: &PgPool, delivery: &Delivery) -> Result<()> {
     ensure!(
         delivery.event_type == "academic.student.class_changed" && delivery.event_version == 1,
@@ -64,6 +67,7 @@ async fn apply(pool: &PgPool, delivery: &Delivery) -> Result<()> {
     Ok(())
 }
 
+/// 작업을 한 건 수령해 로컬 반영 결과에 따라 ack 또는 nack를 보낸다. 코어에 받을 작업이 없으면 false를 반환한다.
 async fn process_one(client: &Client, base: &Url, token: &str, pool: &PgPool) -> Result<bool> {
     let response = client
         .post(base.join("service-account/jobs/claim")?)
@@ -99,6 +103,7 @@ async fn process_one(client: &Client, base: &Url, token: &str, pool: &PgPool) ->
     Ok(true)
 }
 
+/// 시간표 DB의 마이그레이션을 적용한 뒤 코어에서 이벤트를 수령한다. 단발 옵션에서는 한 번 확인하고 종료한다.
 #[tokio::main]
 async fn main() -> Result<()> {
     let once = match env::args().nth(1).as_deref() {
@@ -131,6 +136,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// 지정한 리비전과 학급 ID가 담긴 버전 1 학급 변경 작업을 테스트용으로 만든다.
     fn event(revision: i64, class_id: i64) -> Delivery {
         Delivery {
             job_id: 1,
@@ -142,6 +148,7 @@ mod tests {
         }
     }
 
+    /// 같은 이벤트를 다시 받거나 낮은 리비전의 반 이동이 나중에 도착해도 현재 반 배정이 유지되는지 확인한다.
     #[sqlx::test(migrations = "./examples/timetable_migrations")]
     async fn replay_and_late_delivery_preserve_current_class(pool: PgPool) -> Result<()> {
         let newer = event(2, 12);

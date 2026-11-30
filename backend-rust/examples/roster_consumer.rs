@@ -12,6 +12,7 @@ use sqlx::{PgConnection, PgPool};
 use std::{env, time::Duration};
 use uuid::Uuid;
 
+/// 코어가 발급한 명단 스냅샷 식별자, 이후 변경을 읽을 시작 커서와 사용 기한이다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
@@ -19,6 +20,7 @@ struct Snapshot {
     change_cursor: i64,
     expires_at: DateTime<Utc>,
 }
+/// 학적 행과 다음 커서, 뒤에 더 읽을 페이지가 있는지를 나타내는 응답이다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
@@ -26,6 +28,7 @@ struct Page {
     next_cursor: i64,
     has_more: bool,
 }
+/// 등록 이력 한 건의 처리 방식과 리비전, 현재 공개가 허용된 학생·배정 필드다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
@@ -38,12 +41,14 @@ struct Entry {
     student_number: Option<i32>,
     status: Option<String>,
 }
+/// 명단에 추가·변경할 행과 기존 공개 목록에서 제거할 행을 구분한다.
 #[derive(Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum Operation {
     Upsert,
     Remove,
 }
+/// 스냅샷 ID·진행 커서·공개 여부·만료 여부를 읽어 중단된 동기화를 재개하기 위한 상태다.
 #[derive(sqlx::FromRow)]
 struct Checkpoint {
     snapshot_id: Option<Uuid>,
@@ -51,17 +56,20 @@ struct Checkpoint {
     published: bool,
     expired: bool,
 }
+/// 정상 응답, 접근 권한 거부, 스냅샷을 다시 발급해야 하는 상황을 구분한다.
 enum Remote<T> {
     Ok(T),
     Denied(StatusCode),
     Reset,
 }
+/// 코어의 기본 URL, 서비스 계정 토큰과 HTTP 클라이언트를 함께 가진 명단 조회 클라이언트다.
 struct Feed {
     base: Url,
     token: String,
     client: Client,
 }
 impl Feed {
+    /// 코어에 서비스 인증을 붙여 요청하고 정상 본문을 지정한 타입으로 읽는다. 권한 거부와 만료된 페이지는 서로 다른 복구 결과로 구분한다.
     async fn request<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -97,6 +105,7 @@ impl Feed {
         }
     }
 }
+/// 작업용·공개 명단을 비우고 체크포인트를 초기화해 이전 권한 범위의 자료가 남지 않도록 한다.
 async fn clear(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("DELETE FROM timetable_roster_stage")
         .execute(&mut *tx)
@@ -107,6 +116,7 @@ async fn clear(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("UPDATE timetable_roster_checkpoint SET snapshot_id=NULL,snapshot_expires_at=NULL,watermark=0,page_cursor=0,published=false WHERE singleton").execute(tx).await?;
     Ok(())
 }
+/// 동기화 루프에 다음 페이지 진행, 현재까지 완료, 스냅샷 재발급 또는 권한 거부를 알린다.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     More,
@@ -114,6 +124,7 @@ enum Step {
     Reset,
     Denied(StatusCode),
 }
+/// 스냅샷은 검증한 행을 작업 테이블에 쌓고 변경분은 더 높은 리비전만 적용한다. 삭제 표식에도 리비전을 남겨 오래된 행의 재등장을 막는다.
 async fn apply_entries(tx: &mut PgConnection, snapshot: bool, entries: Vec<Entry>) -> Result<()> {
     let sql = if snapshot {
         "INSERT INTO timetable_roster_stage(enrollment_id,revision,student_id,academic_year,class_id,student_number,status)
@@ -158,6 +169,7 @@ async fn apply_entries(tx: &mut PgConnection, snapshot: bool, entries: Vec<Entry
     }
     Ok(())
 }
+/// 체크포인트를 잠근 채 스냅샷 발급 또는 한 페이지 처리를 진행한다. 마지막 스냅샷 페이지에서만 명단을 공개하며 커서를 같은 트랜잭션에 저장한다.
 async fn step(pool: &PgPool, feed: &Feed) -> Result<Step> {
     let mut tx = pool.begin().await?;
     // 한 페이지를 가져오는 동안만 잠가서 병렬 소비자가 같은 커서를 앞질러 기록하지 않게 한다.
@@ -254,6 +266,7 @@ async fn step(pool: &PgPool, feed: &Feed) -> Result<Step> {
     tx.commit().await?;
     Ok(outcome)
 }
+/// 코어 주소와 시간표 DB 설정을 읽어 명단 동기화를 시작한다. 단발 모드에서는 남은 페이지까지 읽고, 상시 모드에서는 새 변경을 기다린다.
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -314,10 +327,12 @@ mod tests {
         matchers::{header, method, path, query_param},
     };
 
+    /// 삽입·갱신 이벤트를 모의할 학적 ID와 리비전, 학생 배정 정보가 있는 JSON 행을 만든다.
     fn row(id: i64, rev: i64) -> Value {
         json!({"operation":"UPSERT","enrollmentId":id,"revision":rev,"studentId":id+100,"academicYear":2026,
             "classId":7,"studentNumber":4,"status":"ENROLLED"})
     }
+    /// 기본 주소에 프록시 경로가 있거나 코어 경로가 이미 붙어 있어도 같은 서비스 계정 URL로 결합되는지 확인한다.
     #[test]
     fn core_urls_keep_the_api_namespace_and_proxy_prefix() -> Result<()> {
         for base in [
@@ -335,6 +350,7 @@ mod tests {
         Ok(())
     }
 
+    /// 격리된 모의 HTTP 서버를 대상으로 동작할 명단 클라이언트를 구성한다.
     fn mock_feed(server: &MockServer) -> Feed {
         Feed {
             base: core_url::core_api_base(&server.uri()).unwrap(),
@@ -343,6 +359,7 @@ mod tests {
         }
     }
     const START: &str = "/api/sbe/service-account/roster/snapshots";
+    /// 서비스 인증과 요청 커서를 검사하는 모의 페이지 응답을 지정 경로에 등록한다.
     async fn mount_page(server: &MockServer, url: &str, after: i64, response: ResponseTemplate) {
         Mock::given(method("GET"))
             .and(path(url))
@@ -353,10 +370,12 @@ mod tests {
             .mount(server)
             .await;
     }
+    /// 테스트할 학적 행, 다음 커서와 마지막 페이지 여부를 코어 응답 형태로 만든다.
     fn page(rows: Vec<Value>, cursor: i64, more: bool) -> ResponseTemplate {
         ResponseTemplate::new(200)
             .set_body_json(json!({"entries":rows,"nextCursor":cursor,"hasMore":more}))
     }
+    /// 동기화가 공개한 명단의 행 수를 읽어 중간 페이지가 노출되는지 확인할 수 있게 한다.
     async fn count(pool: &PgPool) -> Result<i64> {
         Ok(
             sqlx::query_scalar("SELECT count(*) FROM timetable_roster_live")
@@ -364,6 +383,7 @@ mod tests {
                 .await?,
         )
     }
+    /// 페이지를 모두 받은 뒤에만 스냅샷을 공개하고 저장한 커서에서 변경을 이어받으며 범위가 바뀌면 명단을 폐기하는지 확인한다.
     #[sqlx::test(migrations = "./examples/timetable_migrations")]
     async fn pages_publish_atomically_resume_and_purge_on_scope_change(pool: PgPool) -> Result<()> {
         let server = MockServer::start().await;
@@ -427,6 +447,7 @@ mod tests {
         );
         Ok(())
     }
+    /// 일시적 페이지 실패는 커서를 보존하지만 권한 거부 응답은 공개 명단까지 비우는지 검증한다.
     #[sqlx::test(migrations = "./examples/timetable_migrations")]
     async fn failed_page_keeps_cursor_and_denial_clears_all_data(pool: PgPool) -> Result<()> {
         let server = MockServer::start().await;
