@@ -2,6 +2,7 @@ use super::{ConfigRestoreError, ConfigUpdateError, Database, ReadQuery, ReadResu
 use crate::registry::service_registry_server::ServiceRegistry;
 use crate::registry::{
     GetServiceConfigurationAtRevisionRequest, ListServiceConfigurationRevisionsRequest,
+    RestoreServiceConfigurationRequest,
 };
 use crate::registry_handler::RegistryHandler;
 use serde_json::json;
@@ -308,10 +309,16 @@ async fn restore_errors_leave_state_unchanged(pool: PgPool) -> anyhow::Result<()
     // 리비전 2는 101에만 있다. 서비스 102에서는 원본을 찾을 수 없어야한다.
     assert!(matches!(
         db.restore_service_configuration(102, 1, 2, 1).await,
-        Err(ConfigRestoreError::SourceRevisionNotFound { service_id: i32, revision: 2 })
+        Err(ConfigRestoreError::SourceRevisionNotFound {
+            service_id: i32,
+            revision: 2
+        })
     ));
 
-    let error = db.restore_service_configuration(101, 2, 1, 999).await.unwrap_err();
+    let error = db
+        .restore_service_configuration(101, 2, 1, 999)
+        .await
+        .unwrap_err();
     let ConfigRestoreError::Database(sqlx::Error::Database(pg)) = error else {
         anyhow::bail!("PostgreSQL 외래 키 오류를 기대했습니다 : {error:?}");
     };
@@ -322,7 +329,10 @@ async fn restore_errors_leave_state_unchanged(pool: PgPool) -> anyhow::Result<()
     else {
         anyhow::bail!("현재 설정을 찾을 수 없습니다.");
     };
-    assert_eq!((current.configuration_revision, current.configuration), (2, None));
+    assert_eq!(
+        (current.configuration_revision, current.configuration),
+        (2, None)
+    );
 
     let page = db.list_configuration_revisions(101, None).await?;
     assert_eq!(page.revisions, vec![2, 1]);
@@ -346,11 +356,85 @@ async fn concurrent_restores_create_one_revision(pool: PgPool) -> anyhow::Result
     };
     assert!(matches!(
         conflict,
-        ConfigRestoreError::RevisionConflict { expected: 2, current: 3 }
+        ConfigRestoreError::RevisionConflict {
+            expected: 2,
+            current: 3
+        }
     ));
 
     let page = db.list_configuration_revisions(101, None).await?;
     assert_eq!(page.revisions, vec![3, 2, 1]);
     Ok(())
+}
 
+fn restore_request(
+    service_id: i64,
+    expected_revision: Option<i64>,
+    source_revision: i64,
+    authorization: Option<&'static str>,
+) -> Request<RestoreServiceConfigurationRequest> {
+    let mut request = Request::new(RestoreServiceConfigurationRequest {
+        service_id,
+        expected_revision,
+        source_revision,
+    });
+
+    if let Some(value) = authorization {
+        request
+            .metadata_mut()
+            .insert("authorization", value.parse().unwrap());
+    }
+
+    request
+}
+
+#[sqlx::test(
+    migrations = "./migrations",
+    fixtures("configuration_history", "restore_writer")
+)]
+async fn restore_rpc_writer_and_rejects_retry(pool: PgPool) -> anyhow::Result<()> {
+    let handler = RegistryHandler::new(Database { pool: pool.clone() });
+    let request = || restore_request(101, Some(2), 1, Some("Bearer restore-test-session"));
+
+    let saved = handler
+        .restore_service_configuration(request())
+        .await?
+        .into_inner();
+    assert_eq!(saved.configuration_revision, 3);
+
+    // 원본 작성자는 1번이지만, 새 이력의 작업자는 복원을 요청한 2번이어야한다.
+    let row = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+        "SELECT changed_by, restored_from_revision FROM service_configuration_versions
+             WHERE service_id = 101 AND revision = 3",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(row, (Some(2), Some(1)));
+
+    // 현재 번호가 3이 됐으므로, expected_revision=2를 다시 보내면 충돌한다.
+    let retry = handler.restore_service_configuration(request()).await.unwrap_err();
+    assert_eq!(retry.code(), Code::Aborted);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history", "restore_writer"))]
+async fn restore_rpc_checks_access_and_input(pool: PgPool) {
+    let handler = RegistryHandler::new(Database { pool });
+    let writer = Some("Bearer restore-test-session");
+    let reader = Some("Bearer history-test-session");
+
+    // 서비스, 기대 리비전, 원본 리비전, 세션, 기대하는 gRPC 상태
+    for (id, expected, source, auth, code) in [
+        (101, Some(2), 1, None,   Code::Unauthenticated),
+        (101, Some(2), 1, reader, Code::PermissionDenied),
+        (102, Some(1), 1, writer, Code::PermissionDenied),
+        (101, None,    1, writer, Code::InvalidArgument),
+        (101, Some(2), 0, writer, Code::InvalidArgument),
+        (101, Some(0), 1, writer, Code::Aborted),
+        (101, Some(2), 9, writer, Code::NotFound),
+    ] {
+        let req = restore_request(id, expected, source, auth);
+        let error = handler.restore_service_configuration(req).await.unwrap_err();
+        assert_eq!(error.code(), code, "service={id}, expected={expected:?}, source={source}");
+    }
 }
