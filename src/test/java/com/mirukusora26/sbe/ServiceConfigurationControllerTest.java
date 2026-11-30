@@ -3,6 +3,9 @@ package com.mirukusora26.sbe;
 import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationResponse;
 import com.mirukusora26.sbe.grpc.registry.v1.ListServiceConfigurationRevisionsResponse;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -14,6 +17,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -25,6 +29,7 @@ import io.grpc.Status;
 public class ServiceConfigurationControllerTest {
 
     private static final String URL = "/services/7/configuration";
+    private static final String RESTORE_URL = URL + "/revisions/1/restore";
     private static final String AUTH = "Bearer test-session";
 
     // MockMvc로 HTTP 요청을 보내면 실제 보안 필터와 컨트롤러를 거친다.
@@ -165,5 +170,59 @@ public class ServiceConfigurationControllerTest {
                         .header(HttpHeaders.AUTHORIZATION, AUTH))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("PERMISSION_DENIED"));
+    }
+
+    @Test
+    void restoresSourceRevisionAsANewRevision() throws Exception {
+        // 경로의 원본은 1, 클라이언트가 확인한 현재 리비전은 2다.
+        when(client.restoreConfiguration(7L, 2L, 1L, AUTH)).thenReturn(3L);
+
+        mvc.perform(post(RESTORE_URL).header(HttpHeaders.AUTHORIZATION, AUTH)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedRevision\":2}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.configurationRevision").value(3));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "UNAUTHENTICATED, 401, AUTHENTICATION_REQUIRED",
+            "PERMISSION_DENIED, 403, PERMISSION_DENIED",
+            "NOT_FOUND, 404, RESTORE_TARGET_NOT_FOUND",
+            "ABORTED, 409, REVISION_CONFLICT"
+    })
+    void mapsRestoreRpcErrors(Status.Code reason, int httpStatus, String apiCode) throws Exception {
+        when(client.restoreConfiguration(7L, 2L, 1L, AUTH))
+                .thenThrow(Status.fromCode(reason).asRuntimeException());
+
+        mvc.perform(post(RESTORE_URL).header(HttpHeaders.AUTHORIZATION, AUTH)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedRevision\":2}"))
+                .andExpect(status().is(httpStatus))
+                .andExpect(jsonPath("$.code").value(apiCode));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{}", "{\"expectedRevision\":null}", "{\"expectedRevision\":-1}",
+            "{\"expectedRevision\":\"2\"}", "{\"expectedRevision\":2.5}",
+            "{\"expectedRevision\":9223372036854775808}"
+    })
+    void invalidRestoreRevisionStopsBeforeRpc(String body) throws Exception {
+        mvc.perform(post(RESTORE_URL).header(HttpHeaders.AUTHORIZATION, AUTH)
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_EXPECTED_REVISION"));
+        verifyNoInteractions(client);
+    }
+
+    @Test
+    void postingToARevisionWithoutRestoreStillRequiresCsrf() throws Exception {
+        // 복원과 경로가 다르면 Bearer 헤더가 있어도 POST의 CSRF 검사가 적용된다.
+        mvc.perform(post(URL + "/revisions/1").header(HttpHeaders.AUTHORIZATION, AUTH)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedRevision\":2}"))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(client);
     }
 }

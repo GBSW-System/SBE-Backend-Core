@@ -1,0 +1,317 @@
+use crate::database::Database;
+use crate::security_rpc::{
+    AccessAuditEntry, ListAccessAuditRequest, ListAccessAuditResponse, PermissionOverride,
+    SetUserPermissionRequest, SetUserRoleRequest,
+    access_administration_server::AccessAdministration,
+};
+use crate::{security_support::bearer_hash, telemetry};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
+
+const MANAGE: &str = "core.access.manage";
+const AUDIT_READ: &str = "core.access.audit.read";
+const PAGE_SIZE: usize = 20;
+
+pub(crate) struct AccessAdminHandler {
+    db: Database,
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Role { id: i64, assigned: bool },
+    Permission { id: i64, effect: PermissionOverride },
+}
+
+impl Change {
+    fn audit_fields(self) -> Result<(&'static str, &'static str, i64), Status> {
+        match self {
+            Self::Role { id, assigned } => Ok((
+                if assigned {
+                    "role.granted"
+                } else {
+                    "role.revoked"
+                },
+                "role",
+                id,
+            )),
+            Self::Permission { id, effect } => {
+                let action = match effect {
+                    PermissionOverride::Allow => "permission.allowed",
+                    PermissionOverride::Deny => "permission.denied",
+                    PermissionOverride::Clear => "permission.cleared",
+                    _ => return Err(Status::invalid_argument("권한 효과를 지정하세요.")),
+                };
+                Ok((action, "permission", id))
+            }
+        }
+    }
+}
+
+impl AccessAdminHandler {
+    pub(crate) fn new(db: Database) -> Self {
+        Self { db }
+    }
+
+    // 관리 권한 회수와 다른 관리자의 변경 요청이 경합하면, 잠금을 얻은 뒤 권한을 다시 읽는다.
+    async fn authorized_transaction(
+        &self,
+        hash: &[u8; 32],
+        capability: &str,
+        request_id: Uuid,
+    ) -> Result<(Transaction<'_, Postgres>, i64), Status> {
+        let db_error = |e| db_status(e, request_id);
+        let mut tx = self.db.pool().begin().await.map_err(db_error)?;
+        let lock = if capability == MANAGE {
+            "SELECT id FROM permissions WHERE code = 'core.access.manage' AND service_id IS NULL AND is_system FOR NO KEY UPDATE"
+        } else {
+            "SELECT id FROM permissions WHERE code = 'core.access.manage' AND service_id IS NULL AND is_system FOR SHARE"
+        };
+        sqlx::query(lock)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let (actor, allowed): (i64, bool) = sqlx::query_as(include_str!("access_admin/actor.sql"))
+            .bind(hash.as_slice())
+            .bind(capability)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
+        if !allowed {
+            return Err(Status::permission_denied(
+                "권한 관리 또는 감사 조회 권한이 없습니다.",
+            ));
+        }
+        Ok((tx, actor))
+    }
+
+    async fn apply(
+        &self,
+        hash: &[u8; 32],
+        request_id: Uuid,
+        user_id: i64,
+        change: Change,
+    ) -> Result<Response<()>, Status> {
+        let (action, resource_type, resource_id) = change.audit_fields()?;
+        if user_id <= 0 || resource_id <= 0 {
+            return Err(Status::invalid_argument("대상 ID는 양수여야 합니다."));
+        }
+
+        let db_error = |e| db_status(e, request_id);
+        let (mut tx, actor) = self
+            .authorized_transaction(hash, MANAGE, request_id)
+            .await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| Status::not_found("사용자를 찾을 수 없습니다."))?;
+        let (lookup, granting) = match change {
+            Change::Role { assigned, .. } => (
+                "SELECT is_active FROM roles WHERE id = $1 FOR SHARE",
+                assigned,
+            ),
+            Change::Permission { effect, .. } => (
+                "SELECT is_active FROM permissions WHERE id = $1 FOR SHARE",
+                effect != PermissionOverride::Clear,
+            ),
+        };
+        let active: bool = sqlx::query_scalar(lookup)
+            .bind(resource_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| Status::not_found("역할 또는 권한을 찾을 수 없습니다."))?;
+        if granting && !active {
+            return Err(Status::failed_precondition("비활성 역할 또는 권한입니다."));
+        }
+
+        let changed = match change {
+            Change::Role { id, assigned } => set_role(&mut tx, user_id, id, actor, assigned).await,
+            Change::Permission { id, effect } => {
+                set_permission(&mut tx, user_id, id, actor, effect).await
+            }
+        }
+        .map_err(db_error)?;
+
+        // 같은 요청을 다시 보내도 실질적 변경 한 건에 감사 행 한 개만 생긴다.
+        if changed {
+            sqlx::query(
+                "INSERT INTO audit_logs (request_id, actor_type, actor_user_id, event_type, action,
+                            resource_type, resource_id, result, data)
+                 VALUES ($1, 'USER', $2, 'ADMINISTRATIVE', $3, $4, $5, 'SUCCESS',
+                         jsonb_build_object('user_id', $6::bigint))",
+            )
+            .bind(request_id.to_string())
+            .bind(actor)
+            .bind(action)
+            .bind(resource_type)
+            .bind(resource_id.to_string())
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(()))
+    }
+}
+
+fn db_status(e: sqlx::Error, request_id: Uuid) -> Status {
+    telemetry::log_db_error("access.administration", None, Some(request_id), &e);
+    Status::internal("권한 관리 요청을 처리할 수 없습니다.")
+}
+
+async fn set_role(
+    db: &mut PgConnection,
+    user: i64,
+    role: i64,
+    actor: i64,
+    assigned: bool,
+) -> Result<bool, sqlx::Error> {
+    let result = if assigned {
+        // 이미 유효한 역할은 기존 부여 시각과 만료일을 보존한다.
+        sqlx::query("INSERT INTO user_roles (user_id, role_id, assigned_by) VALUES ($1,$2,$3)
+            ON CONFLICT (user_id, role_id) DO UPDATE SET assigned_by = EXCLUDED.assigned_by,
+                assigned_at = EXCLUDED.assigned_at, expires_at = NULL
+            WHERE user_roles.expires_at <= statement_timestamp() OR user_roles.assigned_at > statement_timestamp()")
+            .bind(user).bind(role).bind(actor).execute(db).await?
+    } else {
+        sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2")
+            .bind(user)
+            .bind(role)
+            .execute(db)
+            .await?
+    };
+    Ok(result.rows_affected() > 0)
+}
+
+async fn set_permission(
+    db: &mut PgConnection,
+    user: i64,
+    permission: i64,
+    actor: i64,
+    effect: PermissionOverride,
+) -> Result<bool, sqlx::Error> {
+    let result = if effect == PermissionOverride::Clear {
+        // CLEAR는 직접 지정을 제거하므로 역할로 받은 권한이 다시 적용될 수 있다.
+        sqlx::query("DELETE FROM user_permissions WHERE user_id = $1 AND permission_id = $2")
+            .bind(user)
+            .bind(permission)
+            .execute(db)
+            .await?
+    } else {
+        let effect = if effect == PermissionOverride::Allow {
+            "ALLOW"
+        } else {
+            "DENY"
+        };
+        sqlx::query("INSERT INTO user_permissions (user_id, permission_id, assigned_by, effect)
+            VALUES ($1,$2,$3,$4::user_permissions_effect_type)
+            ON CONFLICT (user_id, permission_id) DO UPDATE SET effect = EXCLUDED.effect,
+                assigned_by = EXCLUDED.assigned_by, assigned_at = EXCLUDED.assigned_at, expires_at = NULL
+            WHERE user_permissions.effect <> EXCLUDED.effect OR user_permissions.expires_at <= statement_timestamp()
+               OR user_permissions.assigned_at > statement_timestamp()")
+            .bind(user).bind(permission).bind(actor).bind(effect).execute(db).await?
+    };
+    Ok(result.rows_affected() > 0)
+}
+
+#[tonic::async_trait]
+impl AccessAdministration for AccessAdminHandler {
+    async fn set_user_role(
+        &self,
+        request: Request<SetUserRoleRequest>,
+    ) -> Result<Response<()>, Status> {
+        let hash = bearer_hash(request.metadata())?;
+        let request_id = telemetry::request_id(request.metadata());
+        let input = request.into_inner();
+        let assigned = input
+            .assigned
+            .ok_or_else(|| Status::invalid_argument("assigned가 필요합니다."))?;
+        self.apply(
+            &hash,
+            request_id,
+            input.user_id,
+            Change::Role {
+                id: input.role_id,
+                assigned,
+            },
+        )
+        .await
+    }
+
+    async fn set_user_permission(
+        &self,
+        request: Request<SetUserPermissionRequest>,
+    ) -> Result<Response<()>, Status> {
+        let hash = bearer_hash(request.metadata())?;
+        let request_id = telemetry::request_id(request.metadata());
+        let input = request.into_inner();
+        let effect = PermissionOverride::try_from(input.effect)
+            .map_err(|_| Status::invalid_argument("권한 효과가 유효하지 않습니다."))?;
+        self.apply(
+            &hash,
+            request_id,
+            input.user_id,
+            Change::Permission {
+                id: input.permission_id,
+                effect,
+            },
+        )
+        .await
+    }
+
+    async fn list_access_audit(
+        &self,
+        request: Request<ListAccessAuditRequest>,
+    ) -> Result<Response<ListAccessAuditResponse>, Status> {
+        let hash = bearer_hash(request.metadata())?;
+        let request_id = telemetry::request_id(request.metadata());
+        let input = request.into_inner();
+        if input.before_id.is_some_and(|id| id <= 0) || input.user_id.is_some_and(|id| id <= 0) {
+            return Err(Status::invalid_argument(
+                "감사 커서와 사용자 ID는 양수여야 합니다.",
+            ));
+        }
+        let db_error = |e| db_status(e, request_id);
+        let (mut tx, _) = self
+            .authorized_transaction(&hash, AUDIT_READ, request_id)
+            .await?;
+        let mut entries = sqlx::query(include_str!("access_admin/list_audit.sql"))
+            .bind(input.before_id)
+            .bind(input.user_id)
+            .bind((PAGE_SIZE + 1) as i64)
+            .try_map(|r: sqlx::postgres::PgRow| {
+                Ok(AccessAuditEntry {
+                    id: r.try_get("id")?,
+                    actor_user_id: r.try_get("actor_user_id")?,
+                    user_id: r.try_get("user_id")?,
+                    action: r.try_get("action")?,
+                    resource_type: r.try_get("resource_type")?,
+                    resource_id: r.try_get("resource_id")?,
+                    request_id: r.try_get("request_id")?,
+                    occurred_at_unix_seconds: r.try_get("occurred_at")?,
+                })
+            })
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        let next_before_id = if entries.len() > PAGE_SIZE {
+            entries.truncate(PAGE_SIZE);
+            entries.last().map(|entry| entry.id)
+        } else {
+            None
+        };
+        Ok(Response::new(ListAccessAuditResponse {
+            entries,
+            next_before_id,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

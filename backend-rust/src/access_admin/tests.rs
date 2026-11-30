@@ -1,0 +1,278 @@
+use super::*;
+use crate::database::ConfigurationAction;
+use sqlx::PgPool;
+use tonic::Code;
+
+fn request<T>(user: i64, body: T) -> Request<T> {
+    let mut req = Request::new(body);
+    req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer access-test-{user}").parse().unwrap(),
+    );
+    req.metadata_mut().insert(
+        "x-request-id",
+        "550e8400-e29b-41d4-a716-446655440000".parse().unwrap(),
+    );
+    req
+}
+
+fn role(actor: i64, assigned: bool) -> Request<SetUserRoleRequest> {
+    request(
+        actor,
+        SetUserRoleRequest {
+            user_id: 22,
+            role_id: 91,
+            assigned: Some(assigned),
+        },
+    )
+}
+
+fn permission(actor: i64, effect: PermissionOverride) -> Request<SetUserPermissionRequest> {
+    request(
+        actor,
+        SetUserPermissionRequest {
+            user_id: 22,
+            permission_id: 81,
+            effect: effect as i32,
+        },
+    )
+}
+
+fn audit(
+    actor: i64,
+    user_id: Option<i64>,
+    before_id: Option<i64>,
+) -> Request<ListAccessAuditRequest> {
+    request(actor, ListAccessAuditRequest { user_id, before_id })
+}
+
+async fn can_read(db: &Database) -> anyhow::Result<bool> {
+    let hash = bearer_hash(request(22, ()).metadata())?;
+    Ok(db
+        .configuration_access(&hash, 51, ConfigurationAction::Read)
+        .await?
+        .unwrap()
+        .1)
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn changes_affect_live_permissions_and_record_actor(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database::from_pool(pool);
+    let api = AccessAdminHandler::new(db.clone());
+    assert!(!can_read(&db).await?);
+    api.set_user_role(role(21, true)).await?;
+    assert!(can_read(&db).await?);
+    api.set_user_permission(permission(21, PermissionOverride::Deny))
+        .await?;
+    assert!(!can_read(&db).await?);
+    api.set_user_permission(permission(21, PermissionOverride::Clear))
+        .await?;
+    assert!(can_read(&db).await?);
+    api.set_user_role(role(21, false)).await?;
+    assert!(!can_read(&db).await?);
+
+    let entries = api
+        .list_access_audit(audit(23, Some(22), None))
+        .await?
+        .into_inner()
+        .entries;
+    let actions: Vec<_> = entries
+        .iter()
+        .map(|e| (e.action.as_str(), e.resource_id))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("role.revoked", 91),
+            ("permission.cleared", 81),
+            ("permission.denied", 81),
+            ("role.granted", 91)
+        ]
+    );
+    for entry in entries {
+        assert_eq!((entry.actor_user_id, entry.user_id), (21, 22));
+        assert_eq!(entry.request_id, "550e8400-e29b-41d4-a716-446655440000");
+    }
+    assert!(
+        api.list_access_audit(audit(23, Some(21), None))
+            .await?
+            .into_inner()
+            .entries
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn manager_and_auditor_capabilities_are_independent(pool: PgPool) -> anyhow::Result<()> {
+    let api = AccessAdminHandler::new(Database::from_pool(pool.clone()));
+    assert_eq!(
+        api.set_user_role(role(23, true)).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        api.list_access_audit(audit(21, None, None))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        api.set_user_role(role(99, true)).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+
+    // 관리자 권한을 역할로 위임해도, 활성 직접 거부가 우선한다.
+    sqlx::query("INSERT INTO role_permissions (role_id, permission_id) SELECT 91,id FROM permissions WHERE code='core.access.manage'")
+        .execute(&pool).await?;
+    api.set_user_role(role(21, true)).await?;
+    api.set_user_permission(permission(22, PermissionOverride::Allow))
+        .await?;
+    let manage: i64 =
+        sqlx::query_scalar("SELECT id FROM permissions WHERE code='core.access.manage'")
+            .fetch_one(&pool)
+            .await?;
+    api.set_user_permission(request(
+        21,
+        SetUserPermissionRequest {
+            user_id: 22,
+            permission_id: manage,
+            effect: PermissionOverride::Deny as i32,
+        },
+    ))
+    .await?;
+    assert_eq!(
+        api.set_user_permission(permission(22, PermissionOverride::Clear))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn concurrent_replays_and_expired_grants(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database::from_pool(pool.clone());
+    let api = AccessAdminHandler::new(db.clone());
+    let (left, right) = tokio::join!(
+        api.set_user_role(role(21, true)),
+        api.set_user_role(role(21, true))
+    );
+    left?;
+    right?;
+    api.set_user_permission(permission(21, PermissionOverride::Allow))
+        .await?;
+    api.set_user_permission(permission(21, PermissionOverride::Allow))
+        .await?;
+    let entries = api
+        .list_access_audit(audit(23, None, None))
+        .await?
+        .into_inner()
+        .entries;
+    assert_eq!(entries.len(), 2);
+
+    // 만료된 지정은 같은 ALLOW라도 다시 부여해야 효력이 생긴다.
+    sqlx::query("UPDATE user_permissions SET assigned_at=now()-interval '2 days', expires_at=now()-interval '1 day' WHERE user_id=22")
+        .execute(&pool).await?;
+    api.set_user_role(role(21, false)).await?;
+    assert!(!can_read(&db).await?);
+    api.set_user_permission(permission(21, PermissionOverride::Allow))
+        .await?;
+    assert!(can_read(&db).await?);
+    let entries = api
+        .list_access_audit(audit(23, None, None))
+        .await?
+        .into_inner()
+        .entries;
+    assert_eq!(entries.len(), 4);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn audit_failure_rolls_back_the_grant(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database::from_pool(pool.clone());
+    sqlx::query("ALTER TABLE audit_logs ADD CHECK (action <> 'role.granted')")
+        .execute(&pool)
+        .await?;
+    let api = AccessAdminHandler::new(db.clone());
+    assert_eq!(
+        api.set_user_role(role(21, true)).await.unwrap_err().code(),
+        Code::Internal
+    );
+    assert!(!can_read(&db).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn audit_cursor_excludes_other_event_types(pool: PgPool) -> anyhow::Result<()> {
+    let api = AccessAdminHandler::new(Database::from_pool(pool.clone()));
+    for index in 0..21 {
+        api.set_user_role(role(21, index % 2 == 0)).await?;
+    }
+    sqlx::query("INSERT INTO audit_logs (actor_type,event_type,action,result) VALUES ('SYSTEM','SECURITY','test','SUCCESS')")
+        .execute(&pool).await?;
+    let first = api
+        .list_access_audit(audit(23, None, None))
+        .await?
+        .into_inner();
+    assert_eq!(first.entries.len(), 20);
+    assert_eq!(
+        first.next_before_id,
+        first.entries.last().map(|entry| entry.id)
+    );
+    let end = api
+        .list_access_audit(audit(23, None, first.next_before_id))
+        .await?
+        .into_inner();
+    assert_eq!(end.entries.len(), 1);
+    assert!(end.entries[0].id < first.next_before_id.unwrap());
+    assert!(end.next_before_id.is_none());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn audit_keeps_usable_legacy_changes_and_skips_malformed_rows(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    // 구버전 데이터도 작업자, 요청, 대상 식별자가 정상인 변경은 계속 조회한다.
+    sqlx::query(
+        r#"INSERT INTO audit_logs (actor_type, event_type, action, result, resource_type,
+                actor_user_id, request_id, resource_id, data)
+           SELECT 'USER', 'ADMINISTRATIVE', 'role.granted', 'SUCCESS', 'role',
+                  actor, CASE WHEN has_request THEN 'a86cef73-43d5-4290-ace0-c471e2992c71' END,
+                  resource, data::jsonb FROM (VALUES
+              (21, true,  '90', '{"user_id":"22"}'),
+              (21, true,  '91', '{}'),
+              (21, true,  '91', '{"user_id":"unknown"}'),
+              (21, true,  '91', '{"user_id":9223372036854775808}'),
+              (21, true,  'old-role', '{"user_id":22}'),
+              (21, true,  '9223372036854775808', '{"user_id":22}'),
+              (NULL, true, '91', '{"user_id":22}'),
+              (21, false, '91', '{"user_id":22}')
+           ) AS legacy(actor, has_request, resource, data)"#,
+    )
+    .execute(&pool)
+    .await?;
+    let api = AccessAdminHandler::new(Database::from_pool(pool));
+    api.set_user_role(role(21, true)).await?;
+    for user_filter in [None, Some(22)] {
+        let page = api
+            .list_access_audit(audit(23, user_filter, None))
+            .await?
+            .into_inner();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|e| e.resource_id)
+                .collect::<Vec<_>>(),
+            [91, 90]
+        );
+        assert_eq!(
+            page.entries[1].request_id,
+            "a86cef73-43d5-4290-ace0-c471e2992c71"
+        );
+        assert!(page.next_before_id.is_none());
+    }
+    Ok(())
+}

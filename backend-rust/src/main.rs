@@ -1,20 +1,31 @@
+mod access_admin;
+mod authentication;
 mod database;
 mod gateway_auth;
 mod registry_handler;
+mod security_support;
 mod telemetry;
+mod transport;
 
 mod registry {
     // build.rs가 생성한 요청/응답 타입과 ServiceRegistry 트레이트를 가져온다.
     tonic::include_proto!("sbe.registry.v1");
 }
 
+mod security_rpc {
+    tonic::include_proto!("sbe.security.v1");
+}
+
+use access_admin::AccessAdminHandler;
 use anyhow::{Context, Result};
+use authentication::AuthenticationHandler;
 use database::Database;
 use gateway_auth::GatewayAuth;
 use registry::service_registry_server::ServiceRegistryServer;
 use registry_handler::RegistryHandler;
+use security_rpc::access_administration_server::AccessAdministrationServer;
+use security_rpc::authentication_server::AuthenticationServer;
 use std::{env, time::Duration};
-use tonic::transport::Server;
 use tonic_health::{ServingStatus, server::health_reporter};
 use tokio_util::sync::CancellationToken;
 
@@ -41,7 +52,8 @@ async fn main() -> Result<()> {
         anyhow::anyhow!("PostgreSQL 초기화 실패")
     })?;
 
-    let addr = env::var("GPRC_ADDR")
+    let addr = env::var("GRPC_ADDR")
+        .or_else(|_| env::var("GPRC_ADDR"))
         .unwrap_or_else(|_| "127.0.0.1:50051".into())
         .parse()?;
 
@@ -54,8 +66,16 @@ async fn main() -> Result<()> {
 
     // 빈 서비스의 이름 ""은 서버 전체 상태를 나타낸다.
     // 첫 DB 점검이 끝나기 전까지는 준비되지 않았다고 보고한다.
-    let registry_service =
-        ServiceRegistryServer::with_interceptor(RegistryHandler::new(db.clone()), gateway_auth);
+    let registry_service = ServiceRegistryServer::with_interceptor(
+        RegistryHandler::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let authentication_service = AuthenticationServer::with_interceptor(
+        AuthenticationHandler::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let access_service =
+        AccessAdministrationServer::with_interceptor(AccessAdminHandler::new(db.clone()), gateway_auth);
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
     #[cfg(unix)]
@@ -125,9 +145,11 @@ async fn main() -> Result<()> {
 
     tracing::info!(event = "server.starting", %addr, "gRPC 서버 시작 시도");
 
-    let server = Server::builder()
+    let server = transport::server()?
         .add_service(health_service)
         .add_service(registry_service)
+        .add_service(authentication_service)
+        .add_service(access_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     let grace_expired = async {

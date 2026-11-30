@@ -9,6 +9,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.*;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -91,23 +92,44 @@ public class ServiceConfigurationController {
 
     @ExceptionHandler(StatusRuntimeException.class)
     public ResponseEntity<ApiError> handleGrpcError(StatusRuntimeException e) {
-        // HTTP 상태는 기존 규칙을 유지하고, 클라이언트가 분기할 수 있는 코드를 붙인다.
-        return switch (e.getStatus().getCode()) {
-            case UNAUTHENTICATED -> ApiError.response(HttpStatus.UNAUTHORIZED, "AUTHENTICATION_REQUIRED");
-            case PERMISSION_DENIED -> ApiError.response(HttpStatus.FORBIDDEN, "PERMISSION_DENIED");
-            case INVALID_ARGUMENT -> ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT");
-            case NOT_FOUND -> ApiError.response(HttpStatus.NOT_FOUND, "SERVICE_NOT_FOUND");
-            case ABORTED -> ApiError.response(HttpStatus.CONFLICT, "REVISION_CONFLICT");
-            case UNAVAILABLE -> ApiError.response(HttpStatus.SERVICE_UNAVAILABLE, "UPSTREAM_UNAVAILABLE");
-            case DEADLINE_EXCEEDED -> ApiError.response(HttpStatus.GATEWAY_TIMEOUT, "UPSTREAM_TIMEOUT");
-            default -> ApiError.response(HttpStatus.BAD_GATEWAY, "UPSTREAM_ERROR");
-        };
+        return ApiError.fromGrpc(e, "SERVICE_NOT_FOUND", "REVISION_CONFLICT");
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ApiError> handleUnreadableBody() {
-        // JSON이 깨지면 PUT 메서드에 진입하기 전에 여기로 온다.
+        // JSON을 읽을 수 없으면 컨트롤러 메서드에 진입하기 전에 여기로 온다.
         return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_REQUEST_BODY");
+    }
+
+    // expectedRevision은 호출자가 마지막으로 본 현재 리비전이며, 최초 값 0도 유효하다.
+    private static boolean isValidExpectedRevision(JsonNode value) {
+        return value != null && value.isIntegralNumber()
+                && value.canConvertToLong() && value.longValue() >= 0;
+    }
+
+    @PostMapping(value = "/services/{id}/configuration/revisions/{revision}/restore",
+            consumes = "application/json")
+    public ResponseEntity<?> restoreConfiguration(
+            @PathVariable("id") long serviceId,
+            @PathVariable("revision") long sourceRevision,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @RequestBody ObjectNode body) {
+        var expected = body.get("expectedRevision");
+        if (!isValidExpectedRevision(expected)) {
+            return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_EXPECTED_REVISION");
+        }
+
+        try {
+            long saved = client.restoreConfiguration(
+                    serviceId, expected.longValue(), sourceRevision, authorization);
+            return ResponseEntity.ok(json.createObjectNode().put("configurationRevision", saved));
+        } catch (StatusRuntimeException e) {
+            // Rust는 서비스 또는 원본 리비전을 찾지 못한 경우 모두 NOT_FOUND를 반환한다.
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                return ApiError.response(HttpStatus.NOT_FOUND, "RESTORE_TARGET_NOT_FOUND");
+            }
+            throw e;
+        }
     }
 
     @PutMapping(value = "/services/{id}/configuration", consumes = "application/json")
@@ -117,10 +139,8 @@ public class ServiceConfigurationController {
             String authorization,
             @RequestBody ObjectNode body) {
 
-        // 클라이언트가 마지막으로 읽은 리비전으로, 최조 리비전인 0도 유효하다.
         var revision = body.get("expectedRevision");
-        if (revision == null || !revision.isIntegralNumber() ||
-                !revision.canConvertToLong() || revision.longValue() < 0) {
+        if (!isValidExpectedRevision(revision)) {
             return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_EXPECTED_REVISION");
         }
 

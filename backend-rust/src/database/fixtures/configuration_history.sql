@@ -16,8 +16,8 @@ VALUES (101, 1, 'true'::jsonb, 1),
        (102, 1, 'false'::jsonb, 1);
 
 -- 교사에게 OJ(101)의 설정 읽기 권한만 준다.
-INSERT INTO permissions (id, service_id, code, name)
-VALUES (1, 101, 'service.101.configuration.read', 'OJ 설정 읽기');
+INSERT INTO permissions (service_id, code, name)
+VALUES (101, 'service.101.configuration.read', 'OJ 설정 읽기');
 
 INSERT INTO user_permissions (user_id, permission_id, effect)
-VALUES (1, 1, 'ALLOW');
+SELECT 1, id, 'ALLOW' FROM permissions WHERE code = 'service.101.configuration.read';
