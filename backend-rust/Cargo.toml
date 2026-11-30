@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 anyhow = "1.0.105"
 argon2 = "0.5"
 async-trait = "0.1.92"

@@ -43,8 +43,9 @@ async fn current_placement(
     .ok_or_else(|| Status::not_found("활성 학생을 찾을 수 없습니다."))?;
     let current: Option<Current> = sqlx::query_as(
         "SELECT e.id,e.class_id,e.student_number,e.placement_revision AS revision,e.status::text,
-                h.effective_date FROM enrollments e LEFT JOIN enrollment_placement_history h
-                 ON h.enrollment_id=e.id AND h.revision=e.placement_revision
+                h.effective_date FROM enrollments e LEFT JOIN LATERAL
+                (SELECT p.effective_date FROM academic_effective_placements p WHERE p.enrollment_id=e.id
+                 ORDER BY p.slot DESC LIMIT 1) h ON true
          WHERE e.student_id=$1 AND e.academic_year=$2 FOR UPDATE OF e",
     )
     .bind(student)
@@ -95,7 +96,7 @@ async fn snapshot(
     Ok(())
 }
 
-pub(super) async fn place(
+pub(crate) async fn place(
     db: &mut PgConnection,
     actor: i64,
     r: SetPlacementRequest,
@@ -142,18 +143,40 @@ pub(super) async fn place(
             .fetch_one(&mut *db).await.map_err(db_error)?
     };
     snapshot(db, id, actor, effective).await?;
-    // 최초 배정과 실제 반 이동만 발행한다. 다른 서비스에는 이름이나 출석 번호가 필요 없다.
-    if previous_class != Some(r.class_id) {
-        let payload = json!({"student_id":r.student_id,"academic_year":r.year,"previous_class_id":previous_class,
-                             "class_id":r.class_id,"revision":revision});
-        sqlx::query("INSERT INTO event_outbox (event_id,event_type,event_version,aggregate_type,aggregate_id,payload)
-                     VALUES ($1,'academic.student.class_changed',1,'enrollment',$2,$3)")
-            .bind(Uuid::new_v4().to_string()).bind(id.to_string()).bind(payload).execute(db).await.map_err(db_error)?;
-    }
+    emit_class_change(
+        db,
+        id,
+        r.student_id,
+        r.year,
+        previous_class,
+        r.class_id,
+        revision,
+    )
+    .await?;
     Ok(PlacementResult {
         enrollment_id: id,
         revision,
     })
+}
+
+// 기존 소비자가 처리하는 v1 이벤트에는 새로 배정된 학급만 전달한다.
+pub(crate) async fn emit_class_change(
+    db: &mut PgConnection,
+    id: i64,
+    student: i64,
+    year: i32,
+    previous: Option<i64>,
+    class: i64,
+    revision: i64,
+) -> Result<(), Status> {
+    if previous != Some(class) {
+        let payload = json!({"student_id":student,"academic_year":year,"previous_class_id":previous,
+            "class_id":class,"revision":revision});
+        sqlx::query("INSERT INTO event_outbox (event_id,event_type,event_version,aggregate_type,aggregate_id,payload)
+                     VALUES ($1,'academic.student.class_changed',1,'enrollment',$2,$3)")
+            .bind(Uuid::new_v4().to_string()).bind(id.to_string()).bind(payload).execute(db).await.map_err(db_error)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn change_status(
@@ -196,6 +219,7 @@ pub(super) async fn change_status(
 
 #[derive(sqlx::FromRow)]
 struct History {
+    corrects_revision: Option<i64>,
     revision: i64,
     class_id: Option<i64>,
     student_number: Option<i32>,
@@ -216,7 +240,7 @@ pub(super) async fn page(
             "학생 ID, 학년도 또는 이력 커서가 잘못되었습니다.",
         ));
     }
-    let history: Vec<History> = sqlx::query_as("SELECT h.revision,h.class_id,h.student_number,h.status::text,h.effective_date,h.recorded_at
+    let history: Vec<History> = sqlx::query_as("SELECT h.corrects_revision,h.revision,h.class_id,h.student_number,h.status::text,h.effective_date,h.recorded_at
         FROM enrollment_placement_history h JOIN enrollments e ON e.id=h.enrollment_id
         WHERE e.student_id=$1 AND e.academic_year=$2 AND ($3::bigint IS NULL OR h.revision<$3)
         ORDER BY h.revision DESC LIMIT 21")
@@ -230,6 +254,7 @@ pub(super) async fn page(
         .into_iter()
         .take(20)
         .map(|row| PlacementRecord {
+            corrects_revision: row.corrects_revision,
             revision: row.revision,
             class_id: row.class_id,
             student_number: row.student_number,

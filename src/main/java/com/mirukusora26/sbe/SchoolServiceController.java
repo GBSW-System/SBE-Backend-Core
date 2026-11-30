@@ -95,7 +95,7 @@ class SchoolServiceController {
         var name = body.get("name");
         var scopes = body.get("scopes");
         if (name == null || !name.isString() || scopes == null || !scopes.isArray()
-                || scopes.isEmpty() || scopes.size() > 3) return invalid();
+                || scopes.isEmpty() || scopes.size() > 64) return invalid();
         var request = IssueServiceAccountRequest.newBuilder().setServiceId(id).setName(name.stringValue());
         for (var scope : scopes) {
             if (!scope.isString()) return invalid();

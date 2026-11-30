@@ -39,7 +39,7 @@ message PlacementResult { int64 enrollment_id = 1; int64 revision = 2; }
 message ListPlacementsRequest { int64 student_id = 1; int32 year = 2; optional int64 before_revision = 3; }
 message PlacementRecord {
   int64 revision = 1; optional int64 class_id = 2; optional int32 student_number = 3;
-  optional string effective_date = 4; string recorded_at = 5; string status = 6;
+  optional string effective_date = 4; string recorded_at = 5; string status = 6; optional int64 corrects_revision = 7;
 }
 message PlacementPage { repeated PlacementRecord placements = 1; optional int64 next_before_revision = 2; }
 

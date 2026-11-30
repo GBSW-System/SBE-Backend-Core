@@ -237,6 +237,7 @@ impl ServiceRegistry for RegistryHandler {
                     Status::aborted(format!("요청 리비전 {expected}, 현재 리비전 {current}"))
                 }
 
+                ConfigRestoreError::Database(err) if err.as_database_error().and_then(|error| error.constraint()) == Some("chk_service_config_schema") => Status::invalid_argument("서비스 설정 스키마와 일치하지 않습니다."),
                 ConfigRestoreError::Database(err) => {
                     // DB 오류는 같은 요청 ID로 서버 로그에서 추적할 수 있다.
                     crate::telemetry::log_db_error(
@@ -318,6 +319,7 @@ impl ServiceRegistry for RegistryHandler {
                         "설정이 이미 변경되었습니다. 요청 리비전 {expected}, 현재 리비전 {current}"
                     ))
                 }
+                ConfigUpdateError::Database(e) if e.as_database_error().and_then(|error| error.constraint()) == Some("chk_service_config_schema") => Status::invalid_argument("서비스 설정 스키마와 일치하지 않습니다."),
                 ConfigUpdateError::Database(e) => {
                     crate::telemetry::log_db_error(
                         "configuration.write",

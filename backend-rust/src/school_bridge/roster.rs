@@ -1,0 +1,215 @@
+use super::*;
+
+pub(super) async fn grant_revision(
+    db: &mut PgConnection,
+    id: i64,
+    write: bool,
+) -> Result<i64, Status> {
+    let sql = if write {
+        "SELECT roster_scope_revision FROM services WHERE id=$1 FOR UPDATE"
+    } else {
+        "SELECT roster_scope_revision FROM services WHERE id=$1 FOR SHARE"
+    };
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::not_found("서비스를 찾을 수 없습니다."))
+}
+pub(super) async fn edit_scope(db: &mut PgConnection, r: &RosterScope) -> Result<i64, Status> {
+    let expected = r
+        .expected_revision
+        .filter(|v| *v >= 0)
+        .ok_or_else(|| Status::invalid_argument("expectedRevision이 필요합니다."))?;
+    let v = grant_revision(db, r.service_id, true).await?;
+    if v != expected {
+        return Err(Status::aborted("학급 승인 범위가 변경됐습니다."));
+    }
+    let exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM school_classes WHERE id=$1)")
+            .bind(r.class_id)
+            .fetch_one(&mut *db)
+            .await
+            .map_err(db_error)?;
+    if !exists {
+        return Err(Status::not_found("학급을 찾을 수 없습니다."));
+    }
+    let sql = if r.granted {
+        "INSERT INTO service_roster_scopes VALUES($1,$2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM service_roster_scopes WHERE service_id=$1 AND class_id=$2"
+    };
+    let changed = sqlx::query(sql)
+        .bind(r.service_id)
+        .bind(r.class_id)
+        .execute(&mut *db)
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+    if changed == 0 {
+        return Ok(v);
+    }
+    sqlx::query("DELETE FROM roster_snapshots WHERE service_id=$1")
+        .bind(r.service_id)
+        .execute(&mut *db)
+        .await
+        .map_err(db_error)?;
+    sqlx::query_scalar("UPDATE services SET roster_scope_revision=roster_scope_revision+1 WHERE id=$1 RETURNING roster_scope_revision")
+        .bind(r.service_id).fetch_one(db).await.map_err(db_error)
+}
+
+pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<Snapshot, Status> {
+    let approved: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM service_roster_scopes WHERE service_id=$1)")
+            .bind(service)
+            .fetch_one(&mut *db)
+            .await
+            .map_err(db_error)?;
+    if !approved {
+        return Err(Status::permission_denied("승인된 학급이 없습니다."));
+    }
+    // 같은 서비스의 중복 요청은 같은 시점에 같은 스냅샷을 받는다.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('roster_snapshot:'||$1::bigint::text,0))",
+    )
+    .bind(service)
+    .execute(&mut *db)
+    .await
+    .map_err(db_error)?;
+    let watermark = sqlx::query_scalar::<_, i64>(
+        "SELECT cursor_value FROM roster_stream_clock WHERE singleton FOR SHARE",
+    )
+    .fetch_one(&mut *db)
+    .await
+    .map_err(db_error)?;
+    sqlx::query("DELETE FROM roster_snapshots WHERE expires_at<=statement_timestamp()")
+        .execute(&mut *db)
+        .await
+        .map_err(db_error)?;
+    // 만료 전에 발급된 모든 커서를 재개할 수 있는 기간 동안 변경분을 보존한다.
+    sqlx::query("DELETE FROM roster_changes WHERE recorded_at < statement_timestamp()-interval '8 days' AND cursor_value <= COALESCE((SELECT min(watermark) FROM roster_snapshots),$1)")
+        .bind(watermark).execute(&mut *db).await.map_err(db_error)?;
+    let existing:Option<(Uuid,DateTime<Utc>)>=sqlx::query_as("SELECT id,expires_at FROM roster_snapshots WHERE service_id=$1 AND watermark=$2 AND expires_at>statement_timestamp()+interval '1 hour' ORDER BY expires_at DESC LIMIT 1")
+        .bind(service).bind(watermark).fetch_optional(&mut *db).await.map_err(db_error)?;
+    let (id, expires) = if let Some(snapshot) = existing {
+        snapshot
+    } else {
+        // 오래된 커서는 404로 새 스냅샷을 요청할 수 있다. 재설치가 반복돼도 복구를 막지 않는다.
+        sqlx::query("DELETE FROM roster_snapshots WHERE id IN (SELECT id FROM roster_snapshots WHERE service_id=$1 ORDER BY expires_at DESC,id OFFSET 15)")
+            .bind(service).execute(&mut *db).await.map_err(db_error)?;
+        let id = Uuid::new_v4();
+        let expires=sqlx::query_scalar("INSERT INTO roster_snapshots(id,service_id,scope_revision,watermark) SELECT $1,id,roster_scope_revision,$3 FROM services WHERE id=$2 RETURNING expires_at")
+            .bind(id).bind(service).bind(watermark).fetch_one(&mut *db).await.map_err(db_error)?;
+        sqlx::query("INSERT INTO roster_snapshot_rows SELECT $1,e.id,e.placement_revision,e.student_id,e.academic_year,e.class_id,e.student_number,e.status::text
+            FROM enrollments e JOIN service_roster_scopes s ON s.class_id=e.class_id WHERE s.service_id=$2 AND e.status='ENROLLED'")
+            .bind(id).bind(service).execute(db).await.map_err(db_error)?;
+        (id, expires)
+    };
+    Ok(Snapshot {
+        snapshot_id: id.to_string(),
+        change_cursor: watermark,
+        expires_at: expires.to_rfc3339(),
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    cursor_value: i64,
+    enrollment_id: i64,
+    revision: i64,
+    student_id: Option<i64>,
+    academic_year: Option<i32>,
+    class_id: Option<i64>,
+    student_number: Option<i32>,
+    status: Option<String>,
+    visible: bool,
+}
+fn limit(after: i64, limit: i32) -> Result<i64, Status> {
+    if after < 0 || !(1..=100).contains(&limit) {
+        return Err(Status::invalid_argument(
+            "커서 또는 페이지 크기가 잘못됐습니다.",
+        ));
+    }
+    Ok(i64::from(limit))
+}
+fn page(mut rows: Vec<Row>, limit: i64, done: i64) -> RosterPage {
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next_cursor = if has_more {
+        rows.last().unwrap().cursor_value
+    } else {
+        rows.last().map_or(done, |row| done.max(row.cursor_value))
+    };
+    let entries = rows
+        .into_iter()
+        .map(|r| RosterRow {
+            enrollment_id: r.enrollment_id,
+            revision: r.revision,
+            student_id: r.student_id,
+            academic_year: r.academic_year,
+            class_id: r.class_id,
+            student_number: r.student_number,
+            status: r.status,
+            operation: if r.visible { "UPSERT" } else { "REMOVE" }.into(),
+        })
+        .collect();
+    RosterPage {
+        entries,
+        next_cursor,
+        has_more,
+    }
+}
+pub(super) async fn read(
+    db: &mut PgConnection,
+    service: i64,
+    r: PageRequest,
+    changes: bool,
+) -> Result<RosterPage, Status> {
+    let n = limit(r.after, r.limit)?;
+    let id = Uuid::parse_str(&r.snapshot_id)
+        .map_err(|_| Status::invalid_argument("스냅샷 ID가 잘못됐습니다."))?;
+    let watermark:i64=sqlx::query_scalar("SELECT h.watermark FROM roster_snapshots h JOIN services s ON s.id=h.service_id AND s.roster_scope_revision=h.scope_revision
+        WHERE h.id=$1 AND h.service_id=$2 AND h.expires_at>statement_timestamp() FOR SHARE OF h")
+        .bind(id).bind(service).fetch_optional(&mut *db).await.map_err(db_error)?.ok_or_else(||Status::not_found("현재 승인 범위로 새 스냅샷을 발급하세요."))?;
+    if !changes {
+        let rows=sqlx::query_as("SELECT enrollment_id AS cursor_value,*,true AS visible FROM roster_snapshot_rows WHERE snapshot_id=$1 AND enrollment_id>$2 ORDER BY enrollment_id LIMIT $3")
+            .bind(id).bind(r.after).bind(n+1).fetch_all(db).await.map_err(db_error)?;
+        return Ok(page(rows, n, r.after));
+    }
+    let head: i64 =
+        sqlx::query_scalar("SELECT cursor_value FROM roster_stream_clock WHERE singleton")
+            .fetch_one(&mut *db)
+            .await
+            .map_err(db_error)?;
+    if r.after < watermark || r.after > head {
+        return Err(Status::invalid_argument(
+            "스냅샷의 변경 커서 범위를 확인하세요.",
+        ));
+    }
+    let rows = sqlx::query_as(include_str!("changes.sql"))
+        .bind(service)
+        .bind(r.after)
+        .bind(head)
+        .bind(n + 1)
+        .fetch_all(db)
+        .await
+        .map_err(db_error)?;
+    Ok(page(rows, n, head))
+}
+pub(super) async fn class_page(
+    db: &mut PgConnection,
+    class: i64,
+    after: i64,
+    size: i32,
+) -> Result<RosterPage, Status> {
+    let n = limit(after, size)?;
+    let rows=sqlx::query_as("SELECT e.id AS cursor_value,e.id AS enrollment_id,p.revision,e.student_id,e.academic_year,p.class_id,p.student_number,p.status::text,true AS visible
+        FROM enrollments e JOIN school_classes c ON c.academic_year=e.academic_year
+        JOIN academic_years y ON y.year=e.academic_year AND (now() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date
+        JOIN LATERAL (
+          SELECT * FROM academic_effective_placements h WHERE h.enrollment_id=e.id AND known_since<=(now() AT TIME ZONE 'Asia/Seoul')::date ORDER BY known_since DESC,slot DESC LIMIT 1
+        ) p ON p.class_id=c.id AND p.status='ENROLLED' WHERE c.id=$1 AND e.id>$2 ORDER BY e.id LIMIT $3")
+        .bind(class).bind(after).bind(n+1).fetch_all(db).await.map_err(db_error)?;
+    Ok(page(rows, n, after))
+}

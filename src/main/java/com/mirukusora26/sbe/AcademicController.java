@@ -169,6 +169,7 @@ class AcademicController {
         for (var row : page.getPlacementsList()) {
             var item = list.addObject().put("revision", row.getRevision()).put("status", row.getStatus())
                     .put("recordedAt", row.getRecordedAt());
+            if (row.hasCorrectsRevision()) { item.put("correctsRevision", row.getCorrectsRevision()); }
             if (row.hasClassId()) { item.put("classId", row.getClassId()); }
             if (row.hasStudentNumber()) { item.put("studentNumber", row.getStudentNumber()); }
             if (row.hasEffectiveDate()) { item.put("effectiveDate", row.getEffectiveDate()); }

@@ -93,15 +93,15 @@ class SecurityControllerTest {
     void assignsAndRemovesRole() throws Exception {
         mvc.perform(put(ROLE).header(HttpHeaders.AUTHORIZATION, BEARER)).andExpect(status().isNoContent());
         mvc.perform(delete(ROLE).header(HttpHeaders.AUTHORIZATION, BEARER)).andExpect(status().isNoContent());
-        verify(client).setRole(12, 7, true, BEARER);
-        verify(client).setRole(12, 7, false, BEARER);
+        verify(client).setRole(12, 7, true, null, BEARER);
+        verify(client).setRole(12, 7, false, null, BEARER);
     }
 
     @ParameterizedTest
     @CsvSource({"PERMISSION_DENIED,403,PERMISSION_DENIED", "NOT_FOUND,404,ACCESS_TARGET_NOT_FOUND",
                 "FAILED_PRECONDITION,409,ACCESS_TARGET_INACTIVE"})
     void mapsAccessDenialAndMissingOrInactiveTargets(Status.Code code, int statusCode, String apiCode) throws Exception {
-        doThrow(Status.fromCode(code).asRuntimeException()).when(client).setRole(12, 7, true, BEARER);
+        doThrow(Status.fromCode(code).asRuntimeException()).when(client).setRole(12, 7, true, null, BEARER);
         mvc.perform(put(ROLE).header(HttpHeaders.AUTHORIZATION, BEARER))
                 .andExpect(status().is(statusCode)).andExpect(jsonPath("$.code").value(apiCode));
     }
@@ -114,9 +114,9 @@ class SecurityControllerTest {
                     .andExpect(status().isNoContent());
         }
         mvc.perform(delete(PERMISSION).header(HttpHeaders.AUTHORIZATION, BEARER)).andExpect(status().isNoContent());
-        verify(client).setPermission(12, 4, PERMISSION_OVERRIDE_ALLOW, BEARER);
-        verify(client).setPermission(12, 4, PERMISSION_OVERRIDE_DENY, BEARER);
-        verify(client).setPermission(12, 4, PERMISSION_OVERRIDE_CLEAR, BEARER);
+        verify(client).setPermission(12, 4, PERMISSION_OVERRIDE_ALLOW, null, BEARER);
+        verify(client).setPermission(12, 4, PERMISSION_OVERRIDE_DENY, null, BEARER);
+        verify(client).setPermission(12, 4, PERMISSION_OVERRIDE_CLEAR, null, BEARER);
     }
 
     @Test

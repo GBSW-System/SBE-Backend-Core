@@ -1,0 +1,451 @@
+use super::*;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request};
+use chrono::NaiveDate;
+use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_partial_json, header as matches_header, method, path},
+};
+
+const STUDENT: &str = "sbe_dlg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER: &str = "sbe_dlg_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const ADMIN: &str = "sbe_dlg_ccccccccccccccccccccccccccccccccccccccccccc";
+const RESOLVE: &str = "/service-account/delegations/resolve";
+
+async fn authorize(core: &MockServer, service: &str, request: Value, subject: Value) {
+    Mock::given(method("POST"))
+        .and(path(RESOLVE))
+        .and(matches_header("authorization", format!("Bearer {service}")))
+        .and(body_partial_json(request))
+        .respond_with(ResponseTemplate::new(200).set_body_json(subject))
+        .mount(core)
+        .await;
+}
+
+async fn deny(core: &MockServer, service: &str, token: &str, scope: &str) {
+    Mock::given(method("POST"))
+        .and(path(RESOLVE))
+        .and(matches_header("authorization", format!("Bearer {service}")))
+        .and(body_partial_json(json!({"token":token,"scope":scope})))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(core)
+        .await;
+}
+
+fn service_state(pool: &PgPool, core: &MockServer, service: &str) -> Result<App> {
+    Ok(App {
+        db: pool.clone(),
+        client: Client::builder().timeout(Duration::from_secs(3)).build()?,
+        resolve: Url::parse(&core.uri())?.join(RESOLVE)?,
+        service_token: service.into(),
+    })
+}
+
+// 실제 Axum 라우터를 통과한다. 코어의 위임 확인만 HTTP 모의 서버가 맡는다.
+async fn call(
+    router: &Router,
+    method: Method,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+    key: Option<Uuid>,
+    expected: StatusCode,
+) -> Result<Value> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(key) = key {
+        request = request.header("idempotency-key", key.to_string());
+    }
+    let request = match body {
+        Some(data) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(data.to_string()))?,
+        None => request.body(Body::empty())?,
+    };
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
+    assert_eq!(
+        status,
+        expected,
+        "{path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    if bytes.is_empty() {
+        Ok(Value::Null)
+    } else {
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+#[sqlx::test(migrations = "./examples/timetable_migrations")]
+async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<()> {
+    let core = MockServer::start().await;
+    let dates: Vec<_> = (0..7)
+        .map(|n| NaiveDate::from_ymd_opt(2024, 3, 4).unwrap() + Days::days(n))
+        .collect();
+    let days:Vec<_>=dates.iter().enumerate().map(|(i,date)|json!({"date":date,"classId":match i {0|1=>Some(10),2..=4=>Some(20),_=>None}})).collect();
+    authorize(
+        &core,
+        "timetable",
+        json!({"scope":"timetable.self","token":STUDENT,"weekOf":"2024-03-04"}),
+        json!({"userId":7,"days":days}),
+    )
+    .await;
+    // 두 학급이 같은 교시에 수업하므로 최근 배정 한 건을 일주일 전체에 적용하면 실패한다.
+    sqlx::query("INSERT INTO timetable_lesson_versions(class_id,lesson_date,period,revision,subject,actor_id)
+      VALUES(10,'2024-03-05',1,1,'Previous',9),(10,'2024-03-05',1,2,'Math',9),
+            (20,'2024-03-05',1,1,'Other A',9),(10,'2024-03-06',1,1,'Other B',9),(20,'2024-03-06',1,1,'Korean',9),
+            (20,'2024-03-07',1,1,'Cancelled',9),(20,'2024-03-07',1,2,NULL,9),
+            (20,'2024-03-09',1,1,'Unassigned',9)").execute(&pool).await?;
+    let app = schedule::timetable().with_state(service_state(&pool, &core, "timetable")?);
+    let week = call(
+        &app,
+        Method::GET,
+        "/timetable/me/week?date=2024-03-07",
+        STUDENT,
+        None,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(week["weekStart"], "2024-03-04");
+    let lessons = week["lessons"].as_array().unwrap();
+    assert_eq!(lessons.len(), 2);
+    assert_eq!(
+        (
+            &lessons[0]["subject"],
+            &lessons[0]["classId"],
+            &lessons[0]["revision"]
+        ),
+        (&json!("Math"), &json!(10), &json!(2))
+    );
+    assert_eq!(
+        (&lessons[1]["subject"], &lessons[1]["classId"]),
+        (&json!("Korean"), &json!(20))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./examples/oj_migrations")]
+async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result<()> {
+    let core = MockServer::start().await;
+    for (token, scope, id) in [
+        (STUDENT, "oj.self", 7),
+        (OTHER, "oj.self", 8),
+        (ADMIN, "oj.manage", 9),
+    ] {
+        authorize(
+            &core,
+            "oj",
+            json!({"scope":scope,"token":token}),
+            json!({"userId":id}),
+        )
+        .await;
+    }
+    deny(&core, "oj", STUDENT, "oj.manage").await;
+    let app = submissions::routes().with_state(service_state(&pool, &core, "oj")?);
+    let problem = json!({"expectedRevision":0,"title":"Addition","active":true});
+    call(
+        &app,
+        Method::PUT,
+        "/oj/problems/add",
+        ADMIN,
+        Some(problem),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let key = Uuid::new_v4();
+    let src = json!({"problemCode":"add","language":"python","sourceCode":"print(4)"});
+    let submit = || {
+        call(
+            &app,
+            Method::POST,
+            "/oj/submissions",
+            STUDENT,
+            Some(src.clone()),
+            Some(key),
+            StatusCode::OK,
+        )
+    };
+    let (first, replay) = tokio::try_join!(submit(), submit())?;
+    assert_eq!(first, replay);
+    let id = first["id"].as_i64().unwrap();
+    let mut changed = src;
+    changed["sourceCode"] = json!("print(5)");
+    call(
+        &app,
+        Method::POST,
+        "/oj/submissions",
+        STUDENT,
+        Some(changed),
+        Some(key),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    let detail = format!("/oj/submissions/{id}");
+    call(
+        &app,
+        Method::GET,
+        &detail,
+        OTHER,
+        None,
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    let queued = call(
+        &app,
+        Method::GET,
+        "/oj/admin/submissions",
+        ADMIN,
+        None,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(queued["items"].as_array().unwrap().len(), 1);
+    assert_eq!(queued["items"][0]["sourceCode"], "print(4)");
+    let result = format!("/oj/admin/submissions/{id}/result");
+    let grade = json!({"expectedRevision":1,"verdict":"ACCEPTED","score":100});
+    call(
+        &app,
+        Method::PUT,
+        &result,
+        STUDENT,
+        Some(grade.clone()),
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    call(
+        &app,
+        Method::PUT,
+        &result,
+        ADMIN,
+        Some(grade.clone()),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    call(
+        &app,
+        Method::PUT,
+        &result,
+        ADMIN,
+        Some(grade),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    let completed = call(
+        &app,
+        Method::GET,
+        &detail,
+        STUDENT,
+        None,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        (
+            &completed["verdict"],
+            &completed["score"],
+            &completed["revision"]
+        ),
+        (&json!("ACCEPTED"), &json!(100), &json!(2))
+    );
+    assert!(completed.get("sourceCode").is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM oj_results WHERE submission_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?,
+        2
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./examples/dormitory_migrations")]
+async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Result<()> {
+    let core = MockServer::start().await;
+    for (token, id) in [(STUDENT, 7), (OTHER, 8)] {
+        authorize(
+            &core,
+            "dormitory",
+            json!({"scope":"dormitory.self","token":token}),
+            json!({"userId":id}),
+        )
+        .await;
+    }
+    deny(&core, "dormitory", STUDENT, "dormitory.manage").await;
+    let app = applications::routes().with_state(service_state(&pool, &core, "dormitory")?);
+    let path = "/dormitory/applications";
+    let key = Uuid::new_v4();
+    let term = || Some(json!({"term":"2024 spring"}));
+    let first = call(
+        &app,
+        Method::POST,
+        path,
+        STUDENT,
+        term(),
+        Some(key),
+        StatusCode::OK,
+    )
+    .await?;
+    let again = call(
+        &app,
+        Method::POST,
+        path,
+        STUDENT,
+        term(),
+        Some(key),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(first, again);
+    call(
+        &app,
+        Method::POST,
+        path,
+        STUDENT,
+        term(),
+        Some(Uuid::new_v4()),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    call(
+        &app,
+        Method::GET,
+        "/dormitory/admin/applications",
+        STUDENT,
+        None,
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    let withdraw = format!("{path}/{}/withdraw", first["id"]);
+    let revision = || Some(json!({"expectedRevision":1}));
+    call(
+        &app,
+        Method::POST,
+        &withdraw,
+        OTHER,
+        revision(),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    let own = call(&app, Method::GET, path, OTHER, None, None, StatusCode::OK).await?;
+    assert_eq!(own["items"], json!([]));
+    call(
+        &app,
+        Method::POST,
+        &withdraw,
+        STUDENT,
+        revision(),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let own = call(&app, Method::GET, path, STUDENT, None, None, StatusCode::OK).await?;
+    assert_eq!(own["items"][0]["state"], "WITHDRAWN");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./examples/meals_migrations")]
+async fn meals_instance_isolated_and_stale_menu_cannot_overwrite(pool: PgPool) -> Result<()> {
+    let core = MockServer::start().await;
+    authorize(
+        &core,
+        "meals",
+        json!({"scope":"meals.manage","token":ADMIN}),
+        json!({"userId":9}),
+    )
+    .await;
+    authorize(
+        &core,
+        "meals",
+        json!({"scope":"meals.read","token":STUDENT}),
+        json!({"userId":7}),
+    )
+    .await;
+    deny(&core, "meals", STUDENT, "meals.manage").await;
+    let app = schedule::meals().with_state(service_state(&pool, &core, "meals")?);
+    // 급식 인스턴스는 급식 마이그레이션·경로만 사용한다.
+    let isolated:bool=sqlx::query_scalar("SELECT to_regclass('public.meal_versions') IS NOT NULL
+       AND to_regclass('public.user_sessions') IS NULL AND to_regclass('public.oj_submissions') IS NULL
+       AND to_regclass('public.dorm_applications') IS NULL AND to_regclass('public.timetable_lesson_versions') IS NULL").fetch_one(&pool).await?;
+    assert!(isolated);
+    call(
+        &app,
+        Method::GET,
+        "/oj/submissions",
+        STUDENT,
+        None,
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    let path = "/meals/2024-03-04";
+    let menu =
+        |rev, dish| Some(json!({"expectedRevision":rev,"items":[{"name":dish,"allergens":[]}]}));
+    call(
+        &app,
+        Method::PUT,
+        path,
+        STUDENT,
+        menu(0, "rice"),
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    call(
+        &app,
+        Method::PUT,
+        path,
+        ADMIN,
+        menu(0, "rice"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    call(
+        &app,
+        Method::PUT,
+        path,
+        ADMIN,
+        menu(1, "soup"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    call(
+        &app,
+        Method::PUT,
+        path,
+        ADMIN,
+        menu(1, "stale"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    let current = call(
+        &app,
+        Method::GET,
+        "/meals?date=2024-03-04",
+        STUDENT,
+        None,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(current["revision"], 2);
+    assert_eq!(current["items"][0]["name"], "soup");
+    Ok(())
+}

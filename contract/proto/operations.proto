@@ -1,0 +1,72 @@
+syntax = "proto3";
+package sbe.ops.v1;
+option java_package = "com.mirukusora26.sbe.grpc.ops.v1";
+option java_multiple_files = true;
+import "google/protobuf/empty.proto";
+
+service Operations {
+  rpc ListServices(PageRequest) returns (ServicePage);
+  rpc UpdateMetadata(MetadataChange) returns (Revision);
+  rpc SetDependencies(DependencyChange) returns (Revision);
+  rpc ListAccounts(ServicePageRequest) returns (AccountPage);
+  rpc SetAccountScopes(AccountScopeChange) returns (Revision);
+  rpc RotateAccount(RotationRequest) returns (Credential);
+  rpc ListMaintenance(ServicePageRequest) returns (MaintenancePage);
+  rpc ScheduleMaintenance(MaintenanceRequest) returns (Revision);
+  rpc ChangeMaintenance(MaintenanceState) returns (Revision);
+  rpc GetReadiness(ServiceKey) returns (CatalogReadiness);
+  rpc GetSchema(ServiceKey) returns (ConfigSchema);
+  rpc SetSchema(SchemaChange) returns (Revision);
+  rpc ValidateConfiguration(ValidationRequest) returns (Validation);
+  rpc ListFlags(ServicePageRequest) returns (FlagPage);
+  rpc SetFlag(FlagChange) returns (Revision);
+  rpc EventTypes(google.protobuf.Empty) returns (EventTypesResponse);
+  rpc Subscriptions(ServiceKey) returns (SubscriptionsResponse);
+  rpc OwnSubscriptions(google.protobuf.Empty) returns (SubscriptionsResponse);
+  rpc ListJobs(JobQuery) returns (JobPage);
+  rpc ListAttempts(AttemptQuery) returns (AttemptPage);
+  rpc RedriveJob(RedriveRequest) returns (Revision);
+  rpc SearchAudit(AuditQuery) returns (AuditPage);
+  rpc GetMetrics(google.protobuf.Empty) returns (Metrics);
+  rpc CoreReadiness(google.protobuf.Empty) returns (CoreHealth);
+}
+message PageRequest { optional int64 before_id=1; }
+message ServiceKey { int64 service_id=1; }
+message ServicePageRequest { int64 service_id=1; optional int64 before_id=2; }
+message Revision { int64 id=1; int64 revision=2; }
+message Service { int64 id=1; string code=2; string name=3; optional string description=4; string status=5; int64 revision=6; }
+message ServicePage { repeated Service services=1; optional int64 next_before_id=2; }
+message MetadataChange { int64 service_id=1; optional int64 expected_revision=2; string name=3; optional string description=4; }
+message DependencyChange { int64 service_id=1; optional int64 expected_revision=2; repeated int64 required_service_ids=3; }
+message Account { int64 id=1; string name=2; string status=3; int64 revision=4; int64 created_at=5; repeated string scopes=6; }
+message AccountPage { repeated Account accounts=1; optional int64 next_before_id=2; }
+message AccountScopeChange { int64 service_id=1; int64 account_id=2; optional int64 expected_revision=3; repeated string scopes=4; }
+message RotationRequest { int64 service_id=1; int64 account_id=2; optional int64 expected_revision=3; }
+message Credential { int64 account_id=1; string access_token=2; int64 revision=3; }
+message Maintenance { int64 id=1; int64 start_at=2; int64 end_at=3; string reason=4; string status=5; int64 revision=6; }
+message MaintenancePage { repeated Maintenance windows=1; optional int64 next_before_id=2; }
+message MaintenanceRequest { int64 service_id=1; optional int64 start_at=2; optional int64 end_at=3; string reason=4; }
+message MaintenanceState { int64 service_id=1; int64 window_id=2; optional int64 expected_revision=3; string status=4; }
+message CatalogReadiness { int64 service_id=1; string service_status=2; bool catalog_ready=3; repeated int64 inactive_dependencies=4; bool under_maintenance=5; }
+message ConfigSchema { int64 revision=1; optional string schema_json=2; }
+message SchemaChange { int64 service_id=1; optional int64 expected_revision=2; optional string schema_json=3; }
+message ValidationRequest { int64 service_id=1; string configuration_json=2; }
+message Validation { bool valid=1; int64 schema_revision=2; }
+message Flag { int64 id=1; string code=2; string name=3; bool enabled=4; int64 revision=5; }
+message FlagPage { repeated Flag features=1; optional int64 next_before_id=2; }
+message FlagChange { int64 service_id=1; string code=2; string name=3; optional bool enabled=4; optional int64 expected_revision=5; }
+message EventType { string type=1; int32 version=2; }
+message EventTypesResponse { repeated EventType events=1; }
+message SubscriptionsResponse { repeated string event_types=1; }
+message JobQuery { optional int64 service_id=1; optional string status=2; optional int64 before_id=3; }
+message Job { int64 id=1; string type=2; string status=3; int64 attempts=4; int64 max_attempts=5; int64 available_at=6; optional string error_code=7; }
+message JobPage { repeated Job jobs=1; optional int64 next_before_id=2; }
+message AttemptQuery { optional int64 service_id=1; int64 job_id=2; optional int64 before_id=3; }
+message Attempt { int64 id=1; int64 number=2; string status=3; int64 started_at=4; optional int64 finished_at=5; optional string error_code=6; }
+message AttemptPage { repeated Attempt attempts=1; optional int64 next_before_id=2; }
+message RedriveRequest { int64 service_id=1; int64 job_id=2; optional int64 expected_attempts=3; }
+message AuditQuery { optional int64 before_id=1; optional int64 actor_user_id=2; optional int64 target_user_id=3; optional int64 service_id=4; optional string request_id=5; optional int64 from_time=6; optional int64 until_time=7; bool privacy=8; }
+message AuditRecord { int64 id=1; string actor_type=2; optional int64 actor_user_id=3; optional int64 service_id=4; string action=5; string result=6; optional string resource_type=7; optional string resource_id=8; optional string request_id=9; int64 occurred_at=10; }
+message AuditPage { repeated AuditRecord entries=1; optional int64 next_before_id=2; }
+message Metrics { int64 waiting_jobs=1; int64 running_jobs=2; int64 dead_letter_jobs=3; int64 waiting_events=4; int64 dead_letter_events=5; int64 oldest_ready_job_age_seconds=6; int64 pool_size=7; int64 idle_connections=8; }
+message CoreHealth { bool database_ready=1; }

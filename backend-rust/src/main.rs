@@ -1,4 +1,21 @@
 mod academics;
+mod account_directory;
+mod directory_rpc {
+    tonic::include_proto!("sbe.directory.v1");
+}
+mod academic_directory;
+mod school_rpc {
+    tonic::include_proto!("sbe.school.v1");
+}
+mod operations;
+mod ops_rpc {
+    tonic::include_proto!("sbe.ops.v1");
+}
+mod school_bridge;
+mod bridge_rpc {
+    tonic::include_proto!("sbe.bridge.v1");
+}
+
 mod access_admin;
 mod authentication;
 mod database;
@@ -83,8 +100,9 @@ async fn main() -> Result<()> {
         RegistryHandler::new(db.clone()),
         gateway_auth.clone(),
     );
+    let hash_slots = authentication::password_hash_slots();
     let authentication_service = AuthenticationServer::with_interceptor(
-        AuthenticationHandler::new(db.clone()),
+        AuthenticationHandler::new(db.clone(), hash_slots.clone()),
         gateway_auth.clone(),
     );
     let access_service = AccessAdministrationServer::with_interceptor(
@@ -103,7 +121,26 @@ async fn main() -> Result<()> {
     let execution_service =
         execution_rpc::event_execution_server::EventExecutionServer::with_interceptor(
             event_execution::EventExecution::new(db.clone()),
-            gateway_auth,
+            gateway_auth.clone(),
+        );
+    let account_directory_service =
+        directory_rpc::account_directory_server::AccountDirectoryServer::with_interceptor(
+            account_directory::AccountDirectory::new(db.clone(), hash_slots),
+            gateway_auth.clone(),
+        );
+    let academic_directory_service =
+        school_rpc::academic_directory_server::AcademicDirectoryServer::with_interceptor(
+            academic_directory::AcademicDirectory::new(db.clone()),
+            gateway_auth.clone(),
+        );
+    let operations_service = ops_rpc::operations_server::OperationsServer::with_interceptor(
+        operations::Operations::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let school_bridge_service =
+        bridge_rpc::school_bridge_server::SchoolBridgeServer::with_interceptor(
+            school_bridge::SchoolBridge::new(db.clone()),
+            gateway_auth.clone(),
         );
     let worker_db = db.clone();
 
@@ -189,6 +226,10 @@ async fn main() -> Result<()> {
         .add_service(school_service)
         .add_service(academic_service)
         .add_service(execution_service)
+        .add_service(account_directory_service)
+        .add_service(academic_directory_service)
+        .add_service(operations_service)
+        .add_service(school_bridge_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.

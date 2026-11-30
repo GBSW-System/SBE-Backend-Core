@@ -25,16 +25,18 @@ class SecurityClient {
         gateway.forSession(auth, bearer).logout(LogoutRequest.getDefaultInstance());
     }
 
-    void setRole(long userId, long roleId, boolean assigned, String bearer) {
+    void setRole(long userId, long roleId, boolean assigned, Long expiresAtUnixSeconds, String bearer) {
         var request = SetUserRoleRequest.newBuilder()
-                .setUserId(userId).setRoleId(roleId).setAssigned(assigned).build();
-        gateway.forSession(admin, bearer).setUserRole(request);
+                .setUserId(userId).setRoleId(roleId).setAssigned(assigned);
+        if (expiresAtUnixSeconds != null) request.setExpiresAtUnixSeconds(expiresAtUnixSeconds);
+        gateway.forSession(admin, bearer).setUserRole(request.build());
     }
 
-    void setPermission(long userId, long permissionId, PermissionOverride effect, String bearer) {
+    void setPermission(long userId, long permissionId, PermissionOverride effect, Long expiresAtUnixSeconds, String bearer) {
         var request = SetUserPermissionRequest.newBuilder()
-                .setUserId(userId).setPermissionId(permissionId).setEffect(effect).build();
-        gateway.forSession(admin, bearer).setUserPermission(request);
+                .setUserId(userId).setPermissionId(permissionId).setEffect(effect);
+        if (expiresAtUnixSeconds != null) request.setExpiresAtUnixSeconds(expiresAtUnixSeconds);
+        gateway.forSession(admin, bearer).setUserPermission(request.build());
     }
 
     ListAccessAuditResponse listAudit(Long userId, Long beforeId, String bearer) {

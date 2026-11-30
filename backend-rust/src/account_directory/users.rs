@@ -1,0 +1,312 @@
+use super::*;
+use sqlx::{Row, postgres::PgRow};
+
+fn summary(r: PgRow) -> UserSummary {
+    UserSummary {
+        id: r.get("id"),
+        name: r.get("name"),
+        account_type: r.get("account_type"),
+        status: r.get("status"),
+        revision: r.get("version"),
+    }
+}
+async fn user(conn: &mut PgConnection, target: i64) -> Result<UserSummary, Status> {
+    sqlx::query("SELECT id,name,account_type::text,status::text,version FROM users WHERE id=$1")
+        .bind(id(target)?)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_err)?
+        .map(summary)
+        .ok_or_else(missing)
+}
+pub(super) async fn get_user(
+    d: &AccountDirectory,
+    req: Request<UserTarget>,
+) -> Result<Response<UserSummary>, Status> {
+    let target = req.get_ref().user_id;
+    let mut s = d.session(&req, target.map(|_| ACCOUNTS), false).await?;
+    let item = user(&mut s.tx, target.unwrap_or(s.actor)).await?;
+    s.finish(item).await
+}
+async fn list(
+    d: &AccountDirectory,
+    req: Request<PageRequest>,
+    resets: bool,
+) -> Result<Response<UserPage>, Status> {
+    let mut s = d.session(&req, Some(ACCOUNTS), false).await?;
+    let q = req.into_inner();
+    if q.query.as_ref().is_some_and(|t| !valid_text(t, 100)) {
+        return Err(invalid());
+    }
+    let mut items=sqlx::query("SELECT id,name,account_type::text,status::text,version FROM users u WHERE id>$1
+      AND ($2::text IS NULL OR strpos(lower(name COLLATE \"C\"),lower($2 COLLATE \"C\"))>0)
+      AND (NOT $3 OR EXISTS(SELECT FROM password_reset_requests pr WHERE pr.user_id=u.id)) ORDER BY id LIMIT 21")
+       .bind(after(q.after_id)?).bind(q.query).bind(resets).fetch_all(&mut *s.tx).await.map_err(db_err)?
+       .into_iter().map(summary).collect();
+    let next_after_id = page(&mut items, |r| r.id);
+    s.finish(UserPage {
+        items,
+        next_after_id,
+    })
+    .await
+}
+pub(super) async fn list_users(
+    d: &AccountDirectory,
+    req: Request<PageRequest>,
+) -> Result<Response<UserPage>, Status> {
+    list(d, req, false).await
+}
+pub(super) async fn list_reset_requests(
+    d: &AccountDirectory,
+    req: Request<PageRequest>,
+) -> Result<Response<UserPage>, Status> {
+    list(d, req, true).await
+}
+pub(super) async fn update_user(
+    d: &AccountDirectory,
+    req: Request<UserChange>,
+) -> Result<Response<UserSummary>, Status> {
+    let mut s = d.session(&req, Some(ACCOUNTS), true).await?;
+    let q = req.into_inner();
+    let target = id(q.user_id)?;
+    let rev = revision(q.expected_revision)?;
+    if q.name.is_none() && q.status.is_none()
+        || q.name.as_ref().is_some_and(|n| !valid_text(n, 100))
+        || q.status
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "PENDING" | "ACTIVE" | "INACTIVE" | "STOPPED"))
+    {
+        return Err(invalid());
+    }
+    guard_privileged(&mut s.tx, s.actor, target).await?;
+    let prev = user(&mut s.tx, target).await?;
+    if prev.revision != rev {
+        return Err(conflict());
+    }
+    if q.status.as_deref().is_some_and(|st| st != "ACTIVE") && target == s.actor {
+        return Err(denied());
+    }
+    let status_changed = q.status.as_deref().is_some_and(|st| st != prev.status);
+    let updated=sqlx::query("UPDATE users SET name=coalesce($3,name),status=coalesce($4::text::users_status_type,status),
+        stopped_at=CASE WHEN $4='STOPPED' THEN coalesce(stopped_at,statement_timestamp()) WHEN $4 IS NOT NULL THEN NULL ELSE stopped_at END,
+        stopped_cause=CASE WHEN $4 IS NOT NULL AND $4!='STOPPED' THEN NULL ELSE stopped_cause END,version=version+1
+        WHERE id=$1 AND version=$2 RETURNING id,name,account_type::text,status::text,version")
+        .bind(target).bind(rev).bind(q.name).bind(&q.status).fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(summary).ok_or_else(conflict)?;
+    if status_changed {
+        sqlx::query("DELETE FROM account_tickets WHERE user_id=$1")
+            .bind(target)
+            .execute(&mut *s.tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query("UPDATE user_sessions SET revoked_at=statement_timestamp() WHERE user_id=$1 AND revoked_at IS NULL").bind(target).execute(&mut *s.tx).await.map_err(db_err)?;
+    }
+    history(
+        &mut s.tx,
+        s.actor,
+        target,
+        if status_changed {
+            "STATUS_CHANGED"
+        } else {
+            "UPDATED"
+        },
+    )
+    .await?;
+    s.log("EDIT", "account.updated", "user", target).await?;
+    s.finish(updated).await
+}
+pub(super) async fn list_sessions(
+    d: &AccountDirectory,
+    req: Request<SessionPageRequest>,
+) -> Result<Response<SessionPage>, Status> {
+    let mut s = d.session(&req, None, false).await?;
+    let mut items=sqlx::query("SELECT id,extract(epoch FROM created_at)::bigint AS created,extract(epoch FROM expires_at)::bigint AS expires,token_hash=$3 AS current FROM user_sessions
+      WHERE user_id=$1 AND id>$2 AND revoked_at IS NULL AND expires_at>statement_timestamp() ORDER BY id LIMIT 21")
+       .bind(s.actor).bind(after(req.get_ref().after_id)?).bind(s.hash.as_slice()).fetch_all(&mut *s.tx).await.map_err(db_err)?
+       .into_iter().map(|r|SessionSummary{id:r.get("id"),created_at:r.get("created"),expires_at:r.get("expires"),current:r.get("current")}).collect();
+    let next_after_id = page(&mut items, |r| r.id);
+    s.finish(SessionPage {
+        items,
+        next_after_id,
+    })
+    .await
+}
+pub(super) async fn revoke_sessions(
+    d: &AccountDirectory,
+    req: Request<RevokeRequest>,
+) -> Result<Response<()>, Status> {
+    let q = req.get_ref();
+    let mut s = d.session(&req, q.user_id.map(|_| ACCOUNTS), true).await?;
+    let target = id(q.user_id.unwrap_or(s.actor))?;
+    let session = q.session_id.map(id).transpose()?;
+    if q.user_id.is_none() && session.is_none() {
+        return Err(invalid());
+    }
+    if q.user_id.is_some() {
+        user(&mut s.tx, target).await?;
+        guard_privileged(&mut s.tx, s.actor, target).await?;
+    }
+    let n=sqlx::query("UPDATE user_sessions SET revoked_at=coalesce(revoked_at,statement_timestamp()) WHERE user_id=$1 AND ($2::bigint IS NULL OR id=$2)")
+        .bind(target).bind(session).execute(&mut *s.tx).await.map_err(db_err)?.rows_affected();
+    if session.is_some() && n == 0 {
+        return Err(missing());
+    }
+    s.log("SECURITY", "session.revoked", "user", target).await?;
+    s.finish(()).await
+}
+fn pref(r: PgRow) -> Preferences {
+    Preferences {
+        theme: r.get("theme"),
+        language: r.get("language"),
+        timezone: r.get("timezone"),
+        notifications: r.get("notification_enabled"),
+        email_notifications: r.get("email_notification_enabled"),
+        revision: r.get("revision"),
+    }
+}
+pub(super) async fn get_preferences(
+    d: &AccountDirectory,
+    req: Request<()>,
+) -> Result<Response<Preferences>, Status> {
+    let mut s = d.session(&req, None, false).await?;
+    let item=sqlx::query("SELECT theme::text,language,timezone,notification_enabled,email_notification_enabled,revision FROM user_preferences WHERE user_id=$1")
+        .bind(s.actor).fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(pref).unwrap_or_else(||Preferences{theme:"SYSTEM".into(),language:"ko-KR".into(),timezone:"Asia/Seoul".into(),notifications:true,email_notifications:true,revision:0});
+    s.finish(item).await
+}
+pub(super) async fn update_preferences(
+    d: &AccountDirectory,
+    req: Request<PreferenceChange>,
+) -> Result<Response<Preferences>, Status> {
+    let mut s = d.session(&req, None, false).await?;
+    let q = req.into_inner();
+    let rev = revision(q.expected_revision)?;
+    if q.theme.is_none()
+        && q.language.is_none()
+        && q.timezone.is_none()
+        && q.notifications.is_none()
+        && q.email_notifications.is_none()
+        || q.theme
+            .as_deref()
+            .is_some_and(|t| !matches!(t, "LIGHT" | "DARK" | "SYSTEM"))
+        || q.language.as_ref().is_some_and(|t| {
+            !valid_text(t, 16) || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || q.timezone.as_ref().is_some_and(|t| !valid_text(t, 64))
+    {
+        return Err(invalid());
+    }
+    if let Some(tz) = &q.timezone {
+        let valid: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_timezone_names WHERE name=$1)")
+                .bind(tz)
+                .fetch_one(&mut *s.tx)
+                .await
+                .map_err(db_err)?;
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    sqlx::query("INSERT INTO user_preferences(user_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(s.actor)
+        .execute(&mut *s.tx)
+        .await
+        .map_err(db_err)?;
+    let item=sqlx::query("UPDATE user_preferences SET theme=coalesce($3::text::user_preferences_theme_type,theme),language=coalesce($4,language),timezone=coalesce($5,timezone),
+       notification_enabled=coalesce($6,notification_enabled),email_notification_enabled=coalesce($7,email_notification_enabled),revision=revision+1 WHERE user_id=$1 AND revision=$2
+       RETURNING theme::text,language,timezone,notification_enabled,email_notification_enabled,revision")
+       .bind(s.actor).bind(rev).bind(q.theme).bind(q.language).bind(q.timezone).bind(q.notifications).bind(q.email_notifications)
+       .fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(pref).ok_or_else(conflict)?;
+    s.log("EDIT", "preferences.updated", "user", s.actor)
+        .await?;
+    s.finish(item).await
+}
+fn private(r: PgRow) -> PrivateProfile {
+    PrivateProfile {
+        school_email: r.get("school_email"),
+        phone_number: r.get("phone_number"),
+        birth_date: r.get("birth_date"),
+        revision: r.get("revision"),
+    }
+}
+pub(super) async fn get_private_profile(
+    d: &AccountDirectory,
+    req: Request<UserTarget>,
+) -> Result<Response<PrivateProfile>, Status> {
+    let target = req.get_ref().user_id;
+    let mut s = d.session(&req, target.map(|_| PRIVATE), false).await?;
+    let target = id(target.unwrap_or(s.actor))?;
+    user(&mut s.tx, target).await?;
+    let p=sqlx::query("SELECT school_email,phone_number,birth_date::text,revision FROM user_private_profiles WHERE user_id=$1")
+        .bind(target).fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(private).unwrap_or_default();
+    s.log("ACCESS", "private_profile.read", "private_profile", target)
+        .await?;
+    s.finish(p).await
+}
+pub(super) async fn update_private_profile(
+    d: &AccountDirectory,
+    req: Request<PrivateChange>,
+) -> Result<Response<PrivateProfile>, Status> {
+    let mut s = d
+        .session(&req, req.get_ref().user_id.map(|_| PRIVATE), false)
+        .await?;
+    let q = req.into_inner();
+    let target = id(q.user_id.unwrap_or(s.actor))?;
+    let rev = revision(q.expected_revision)?;
+    if q.school_email.is_none() && q.phone_number.is_none() && q.birth_date.is_none()
+        || q.school_email.as_ref().is_some_and(|v| {
+            !v.is_empty()
+                && (!valid_text(v, 254) || !v.contains('@') || v.chars().any(char::is_whitespace))
+        })
+        || q.phone_number.as_ref().is_some_and(|v| {
+            v.len() > 20
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b"+- ()".contains(&b))
+        })
+        || q.birth_date.as_ref().is_some_and(|v| {
+            !v.is_empty()
+                && (v.len() != 10
+                    || !v.bytes().enumerate().all(|(i, b)| {
+                        if matches!(i, 4 | 7) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    }))
+        })
+    {
+        return Err(invalid());
+    }
+    user(&mut s.tx, target).await?;
+    sqlx::query("INSERT INTO user_private_profiles(user_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(target)
+        .execute(&mut *s.tx)
+        .await
+        .map_err(db_err)?;
+    let item=sqlx::query("UPDATE user_private_profiles SET school_email=CASE WHEN $3::text IS NULL THEN school_email ELSE nullif($3,'') END,
+        phone_number=CASE WHEN $4::text IS NULL THEN phone_number ELSE nullif($4,'') END,
+        birth_date=CASE WHEN $5::text IS NULL THEN birth_date ELSE nullif($5,'')::date END,revision=revision+1 WHERE user_id=$1 AND revision=$2
+        RETURNING school_email,phone_number,birth_date::text,revision").bind(target).bind(rev).bind(q.school_email).bind(q.phone_number).bind(q.birth_date)
+        .fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(private).ok_or_else(conflict)?;
+    s.log("EDIT", "private_profile.updated", "private_profile", target)
+        .await?;
+    s.finish(item).await
+}
+pub(super) async fn user_history(
+    d: &AccountDirectory,
+    req: Request<UserPageRequest>,
+) -> Result<Response<HistoryPage>, Status> {
+    let mut s = d
+        .session(&req, req.get_ref().user_id.map(|_| ACCOUNTS), false)
+        .await?;
+    let q = req.into_inner();
+    let target = id(q.user_id.unwrap_or(s.actor))?;
+    user(&mut s.tx, target).await?;
+    let mut items=sqlx::query("SELECT id,event_type::text,actor_user_id,extract(epoch FROM created_at)::bigint AS recorded FROM user_history WHERE user_id=$1 AND id>$2 ORDER BY id LIMIT 21")
+        .bind(target).bind(after(q.after_id)?).fetch_all(&mut *s.tx).await.map_err(db_err)?.into_iter().map(|r|HistoryEntry{id:r.get("id"),event_type:r.get("event_type"),actor_user_id:r.get("actor_user_id"),recorded_at:r.get("recorded")}).collect();
+    let next_after_id = page(&mut items, |r| r.id);
+    s.finish(HistoryPage {
+        items,
+        next_after_id,
+    })
+    .await
+}

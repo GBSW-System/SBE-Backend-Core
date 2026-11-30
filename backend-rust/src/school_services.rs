@@ -16,7 +16,21 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MANAGE: &str = "core.services.manage";
-const SCOPES: &[&str] = &["configuration.read", "events.consume", "jobs.schedule"];
+pub(crate) const SCOPES: &[&str] = &[
+    "configuration.read",
+    "events.consume",
+    "jobs.schedule",
+    "academic.roster.read",
+    "roster.delegated",
+    "timetable.self",
+    "meals.read",
+    "dormitory.self",
+    "oj.self",
+    "timetable.manage",
+    "meals.manage",
+    "dormitory.manage",
+    "oj.manage",
+];
 
 pub(crate) struct SchoolServices {
     db: Database,
@@ -41,6 +55,16 @@ impl SchoolServices {
 fn db_error(err: sqlx::Error) -> Status {
     telemetry::log_db_error("service.registry", None, None, &err);
     Status::internal("서비스 관리 요청을 처리할 수 없습니다.")
+}
+
+pub(crate) fn new_credential() -> Result<(String, [u8; 32]), Status> {
+    let mut random = Zeroizing::new([0u8; 32]);
+    SysRng
+        .try_fill_bytes(&mut *random)
+        .map_err(|_| Status::internal("서비스 자격 증명을 발급할 수 없습니다."))?;
+    let access_token = format!("sbe_svc_{}", URL_SAFE_NO_PAD.encode(&*random));
+    let hash = Sha256::digest(access_token.as_bytes());
+    Ok((access_token, hash.into()))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -76,7 +100,7 @@ async fn info(db: &mut PgConnection, id: i64) -> Result<ServiceInfo, Status> {
 }
 
 // 작업자·대상·요청 ID를 저장한다. 계정의 원본 자격 증명이나 해시는 감사 데이터에 넣지 않는다.
-async fn record(
+pub(crate) async fn record(
     db: &mut PgConnection,
     actor: i64,
     request_id: Uuid,
@@ -328,12 +352,7 @@ impl SchoolServicesApi for SchoolServices {
                 "활성 서비스에만 계정을 발급할 수 있습니다.",
             ));
         }
-        let mut random = Zeroizing::new([0u8; 32]);
-        SysRng
-            .try_fill_bytes(&mut *random)
-            .map_err(|_| Status::internal("서비스 자격 증명을 발급할 수 없습니다."))?;
-        let access_token = format!("sbe_svc_{}", URL_SAFE_NO_PAD.encode(&*random));
-        let hash = Sha256::digest(access_token.as_bytes());
+        let (access_token, hash) = new_credential()?;
         let account_id = sqlx::query_scalar(
             "INSERT INTO service_accounts(service_id,client_id,name,status,token_hash)
             VALUES ($1,$2,$3,'ACTIVE',$4) RETURNING id",
@@ -396,7 +415,7 @@ impl SchoolServicesApi for SchoolServices {
         .map_err(db_error)?
         .ok_or_else(|| Status::not_found("해당 서비스 계정이 없습니다."))?;
         if status != "REVOKED" {
-            sqlx::query("UPDATE service_accounts SET status='REVOKED',token_hash=NULL WHERE id=$1")
+            sqlx::query("UPDATE service_accounts SET status='REVOKED',token_hash=NULL,credential_revision=credential_revision+1 WHERE id=$1")
                 .bind(input.account_id)
                 .execute(&mut *tx)
                 .await

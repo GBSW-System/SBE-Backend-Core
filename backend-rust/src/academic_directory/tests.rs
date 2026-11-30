@@ -1,0 +1,321 @@
+use super::*;
+use crate::{academics::placements::place, academics_rpc::SetPlacementRequest};
+use sqlx::PgPool;
+use tonic::Code;
+async fn school(pool: &PgPool) -> anyhow::Result<()> {
+    sqlx::raw_sql("INSERT INTO users(id,name,account_type,status) VALUES
+        (7001,'교사','TEACHER','ACTIVE'),(7002,'학생','STUDENT','ACTIVE'),(7003,'다른 학생','STUDENT','ACTIVE');
+        INSERT INTO teacher_profiles(user_id,employee_number) VALUES(7001,'teacher');
+        INSERT INTO student_profiles(user_id,student_id) VALUES(7002,'student1'),(7003,'student2');
+        INSERT INTO academic_years(year,start_date,end_date) VALUES(2024,'2024-03-01','2025-02-28'),(2025,'2025-03-01','2026-02-28');
+        INSERT INTO school_classes(id,academic_year,grade,class_number,homeroom_teacher_id) VALUES(101,2024,1,1,7001),(102,2024,1,2,NULL),(201,2025,2,1,7001);")
+        .execute(pool).await?;
+    Ok(())
+}
+fn move_to(class_id: i64, revision: i64, date: &str) -> SetPlacementRequest {
+    SetPlacementRequest {
+        student_id: 7002,
+        year: 2024,
+        class_id,
+        expected_revision: Some(revision),
+        student_number: Some(7),
+        effective_date: date.into(),
+    }
+}
+fn roster(class: i64, date: &str) -> DirectoryRosterRequest {
+    DirectoryRosterRequest {
+        class_id: class,
+        date: Some(date.into()),
+        after_student_id: 0,
+    }
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn historical_roster_and_correction_are_scoped(pool: PgPool) -> anyhow::Result<()> {
+    school(&pool).await?;
+    let mut tx = pool.begin().await?;
+    let first = place(&mut tx, 7001, move_to(101, 0, "2024-03-01")).await?;
+    place(&mut tx, 7001, move_to(102, 1, "2024-04-01")).await?;
+    assert_eq!(
+        placement::roster(&mut tx, (7001, false), roster(101, "2024-03-31")).await?["items"][0]["studentId"],
+        7002
+    );
+    assert_eq!(
+        placement::roster(&mut tx, (7001, false), roster(101, "2024-04-01")).await?["items"],
+        json!([])
+    );
+    assert_eq!(
+        placement::roster(&mut tx, (7003, false), roster(101, "2024-03-31"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        placement::get(
+            &mut tx,
+            (7003, false),
+            DirectoryPlacementRequest {
+                student_id: Some(7002),
+                date: None
+            }
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        Code::PermissionDenied
+    );
+    let correction = json!({"targetRevision":1,"expectedRevision":2,"reason":"전입일 정정","effectiveDate":"2024-03-04","studentNumber":3});
+    placement::correct(
+        &mut tx,
+        7001,
+        first.enrollment_id,
+        serde_json::from_value(correction.clone())?,
+    )
+    .await?;
+    assert_eq!(
+        placement::roster(&mut tx, (7001, false), roster(101, "2024-03-02")).await?["items"],
+        json!([])
+    );
+    assert_eq!(
+        placement::roster(&mut tx, (7001, false), roster(101, "2024-03-05")).await?["items"][0]["studentNumber"],
+        3
+    );
+    assert_eq!(
+        placement::get(
+            &mut tx,
+            (7002, false),
+            DirectoryPlacementRequest {
+                student_id: None,
+                date: Some("2024-04-01".into())
+            }
+        )
+        .await?["classId"],
+        102
+    );
+    assert_eq!(
+        placement::correct(
+            &mut tx,
+            7001,
+            first.enrollment_id,
+            serde_json::from_value(correction)?
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        Code::Aborted
+    );
+    assert_eq!(
+        place(&mut tx, 7001, move_to(101, 3, "2024-03-29"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    let latest = json!({"targetRevision":2,"expectedRevision":3,"reason":"배정 자료 정정","effectiveDate":"2024-04-01","classId":101});
+    placement::correct(
+        &mut tx,
+        7001,
+        first.enrollment_id,
+        serde_json::from_value(latest)?,
+    )
+    .await?;
+    let last:Value=sqlx::query_scalar("SELECT payload FROM event_outbox WHERE event_type='academic.student.class_changed' ORDER BY id DESC LIMIT 1")
+        .fetch_one(&mut *tx).await?;
+    assert_eq!(
+        (last["revision"].as_i64(), last["class_id"].as_i64()),
+        (Some(4), Some(101))
+    );
+    tx.commit().await?;
+    Ok(())
+}
+fn intake() -> Value {
+    json!({"kind":"INTAKE","year":2024,"entries":[
+        {"name":"신입","profileNumber":"intake-4","classId":101,"studentNumber":5,"expectedRevision":0,"effectiveDate":"2024-03-01"},
+        {"studentId":7003,"classId":102,"studentNumber":6,"expectedRevision":0,"effectiveDate":"2024-03-01"}]})
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn batch_preview_and_stale_apply_roll_back_then_replay(pool: PgPool) -> anyhow::Result<()> {
+    school(&pool).await?;
+    let mut tx = pool.begin().await?;
+    let preview = batches::preview(&mut tx, 7001, serde_json::from_value(intake())?).await?;
+    let id: uuid::Uuid = preview["batchId"].as_str().unwrap().parse()?;
+    tx.commit().await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM enrollments")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+    sqlx::query("UPDATE school_classes SET name='변경' WHERE id=102")
+        .execute(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        batches::apply(&mut tx, 7001, id).await.unwrap_err().code(),
+        Code::Aborted
+    );
+    tx.rollback().await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM student_profiles")
+            .fetch_one(&pool)
+            .await?,
+        2
+    );
+    let mut tx = pool.begin().await?;
+    let fresh = batches::preview(&mut tx, 7001, serde_json::from_value(intake())?).await?;
+    let id = fresh["batchId"].as_str().unwrap().parse()?;
+    let first = batches::apply(&mut tx, 7001, id).await?;
+    assert_eq!(first, batches::apply(&mut tx, 7001, id).await?);
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    let promotion = json!({"kind":"PROMOTION","year":2025,"entries":[{"studentId":7003,"classId":201,"sourceRevision":1,"expectedRevision":0,"studentNumber":5,"effectiveDate":"2025-03-01"}]});
+    let promote = batches::preview(&mut tx, 7001, serde_json::from_value(promotion)?).await?;
+    let result =
+        batches::apply(&mut tx, 7001, promote["batchId"].as_str().unwrap().parse()?).await?;
+    assert_eq!(result["items"][0]["studentId"], 7003);
+    tx.commit().await?;
+    Ok(())
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn club_approval_scope_and_catalog_versions(pool: PgPool) -> anyhow::Result<()> {
+    school(&pool).await?;
+    let mut tx = pool.begin().await?;
+    let request = |id, body: Value| SchoolCatalogWrite {
+        catalog: SchoolCatalog::Clubs as i32,
+        id,
+        fields_json: body.to_string(),
+    };
+    let club = catalog::save(
+        &mut tx,
+        request(None, json!({"name":"과학","code":"SCI","advisorId":7001})),
+    )
+    .await?;
+    let id = club["id"].as_i64().unwrap();
+    let action = |a: MembershipAction, user_id| ClubMembershipRequest {
+        club_id: id,
+        year: 2024,
+        user_id,
+        action: a as i32,
+        after_id: 0,
+    };
+    clubs::membership(
+        &mut tx,
+        (7002, false),
+        action(MembershipAction::Apply, None),
+    )
+    .await?;
+    assert_eq!(
+        clubs::membership(
+            &mut tx,
+            (7003, false),
+            action(MembershipAction::Approve, Some(7002))
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        Code::PermissionDenied
+    );
+    clubs::membership(
+        &mut tx,
+        (7001, false),
+        action(MembershipAction::Approve, Some(7002)),
+    )
+    .await?;
+    assert_eq!(
+        clubs::membership(
+            &mut tx,
+            (7001, false),
+            action(MembershipAction::Members, None)
+        )
+        .await?["items"][0]["userId"],
+        7002
+    );
+    clubs::membership(
+        &mut tx,
+        (7002, false),
+        action(MembershipAction::Leave, None),
+    )
+    .await?;
+    assert_eq!(
+        clubs::membership(
+            &mut tx,
+            (7002, false),
+            action(MembershipAction::History, None)
+        )
+        .await?["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        catalog::save(
+            &mut tx,
+            request(Some(id), json!({"active":false,"expectedRevision":1}))
+        )
+        .await?["revision"],
+        2
+    );
+    assert_eq!(
+        catalog::save(
+            &mut tx,
+            request(Some(id), json!({"active":true,"expectedRevision":1}))
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        Code::Aborted
+    );
+    assert_eq!(
+        clubs::membership(
+            &mut tx,
+            (7002, false),
+            action(MembershipAction::Apply, None)
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        Code::FailedPrecondition
+    );
+    tx.commit().await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn migration_retains_known_club_dates_and_existing_identifiers(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(include_str!("../../migrations/0001_initial.sql"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0004_academics.sql"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql("INSERT INTO users(id,name,account_type) VALUES(7,'학생','STUDENT');
+        INSERT INTO academic_years(year,start_date,end_date) VALUES(2024,'2024-03-01','2025-02-28');
+        INSERT INTO school_clubs(id,code,name) VALUES(10,'old','기존');
+        INSERT INTO school_club_members(club_id,user_id,academic_year,joined_at,left_at) VALUES(10,7,2024,'2024-03-01','2024-06-01');")
+        .execute(&mut *tx).await?;
+    sqlx::raw_sql(include_str!("../../migrations/0007_academic_directory.sql"))
+        .execute(&mut *tx)
+        .await?;
+    let old: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT action,actor_id FROM club_application_history ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?;
+    assert_eq!(
+        old,
+        vec![
+            ("RECORDED_JOIN".into(), None),
+            ("RECORDED_LEAVE".into(), None)
+        ]
+    );
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO school_clubs(name,code) VALUES('새 동아리','new') RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(id, 11);
+    tx.commit().await?;
+    Ok(())
+}
