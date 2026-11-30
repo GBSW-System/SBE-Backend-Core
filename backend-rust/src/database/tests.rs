@@ -1,10 +1,12 @@
-use super::{ConfigUpdateError, Database, ReadQuery, ReadResult};
+use super::{ConfigRestoreError, ConfigUpdateError, Database, ReadQuery, ReadResult};
+use crate::registry::service_registry_server::ServiceRegistry;
+use crate::registry::{
+    GetServiceConfigurationAtRevisionRequest, ListServiceConfigurationRevisionsRequest,
+};
+use crate::registry_handler::RegistryHandler;
 use serde_json::json;
 use sqlx::PgPool;
 use tonic::{Code, Request};
-use crate::registry::{GetServiceConfigurationAtRevisionRequest, ListServiceConfigurationRevisionsRequest};
-use crate::registry::service_registry_server::ServiceRegistry;
-use crate::registry_handler::RegistryHandler;
 
 // SQLx가 테스트용 DB를 준비하고 마이그레이션을 적용한 뒤 풀을 넘겨준다.
 #[sqlx::test(migrations = "./migrations")]
@@ -73,7 +75,10 @@ async fn stale_revision_cannot_overwrite_configuration(pool: PgPool) -> anyhow::
 
     // 현재 값이 비어있어도 리비전 1을 요청하면 당시 설정이 나와야한다.
     let old = db
-        .read(ReadQuery::ServiceConfigurationAt { service_id, revision: 1 })
+        .read(ReadQuery::ServiceConfigurationAt {
+            service_id,
+            revision: 1,
+        })
         .await?;
     let ReadResult::ServiceConfiguration(Some(old)) = old else {
         anyhow::bail!("리비전 1을 찾을 수 없습니다.");
@@ -92,7 +97,7 @@ fn history_request(
 ) -> Request<GetServiceConfigurationAtRevisionRequest> {
     let mut request = Request::new(GetServiceConfigurationAtRevisionRequest {
         service_id,
-        revision
+        revision,
     });
 
     request.metadata_mut().insert(
@@ -105,12 +110,10 @@ fn history_request(
 
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn history_returns_requested_revision(pool: PgPool) -> anyhow::Result<()> {
-    let handler = RegistryHandler::new(Database {pool});
+    let handler = RegistryHandler::new(Database { pool });
 
     // 서비스 101에 대해 리비전 번호만 바꿔 가며 같은 RPC를 호출한다.
-    let read = |rev| {
-        handler.get_service_configuration_at_revision(history_request(101, rev))
-    };
+    let read = |rev| handler.get_service_configuration_at_revision(history_request(101, rev));
 
     // 현재 설정을 비웠어도, 리비전 1을 요청하면 당시 값 true가 돌아와야한다.
     let old = read(1).await?.into_inner();
@@ -150,7 +153,8 @@ async fn lists_configuration_revisions_by_page(pool: PgPool) -> anyhow::Result<(
 
     // 실제 저장 함수를 사용해 서비스 101의 리비전을 2에서 22까지 올린다.
     for expected in 2..22 {
-        db.update_service_configuration(101, expected, None, 1).await?;
+        db.update_service_configuration(101, expected, None, 1)
+            .await?;
     }
 
     let first = db.list_configuration_revisions(101, None).await?;
@@ -158,7 +162,9 @@ async fn lists_configuration_revisions_by_page(pool: PgPool) -> anyhow::Result<(
     assert_eq!(first.next_before_revision, Some(3));
 
     // 실제 첫 응답이 준 번호를 넘겨야 두 페이지 사이의 중복도 잡을 수 있다.
-    let second = db.list_configuration_revisions(101, first.next_before_revision).await?;
+    let second = db
+        .list_configuration_revisions(101, first.next_before_revision)
+        .await?;
     assert_eq!(second.revisions, vec![2, 1]);
     assert_eq!(second.next_before_revision, None);
 
@@ -184,7 +190,7 @@ fn list_request(
 ) -> Request<ListServiceConfigurationRevisionsRequest> {
     let mut request = Request::new(ListServiceConfigurationRevisionsRequest {
         service_id,
-        before_revision
+        before_revision,
     });
 
     // 테스트 DB에 등록된 교사 세션을 gRPC 요청 헤더에 넣는다.
@@ -202,13 +208,12 @@ async fn list_rpc_returns_pages(pool: PgPool) -> anyhow::Result<()> {
 
     // 서비스 101은 리비전 2에서 시작한다. 22까지 올려 두 페이지를 만든다.
     for expected in 2..22 {
-        db.update_service_configuration(101, expected, None, 1).await?;
+        db.update_service_configuration(101, expected, None, 1)
+            .await?;
     }
 
     let handler = RegistryHandler::new(db);
-    let list = |cursor| {
-        handler.list_service_configuration_revisions(list_request(101, cursor))
-    };
+    let list = |cursor| handler.list_service_configuration_revisions(list_request(101, cursor));
 
     let first = list(None).await?.into_inner();
     assert_eq!(first.revisions, (3..=22).rev().collect::<Vec<_>>());
@@ -229,9 +234,7 @@ async fn list_rpc_returns_pages(pool: PgPool) -> anyhow::Result<()> {
 #[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
 async fn list_rpc_checks_access_and_cursor(pool: PgPool) {
     let handler = RegistryHandler::new(Database { pool });
-    let list = |id, cursor| {
-        handler.list_service_configuration_revisions(list_request(id, cursor))
-    };
+    let list = |id, cursor| handler.list_service_configuration_revisions(list_request(id, cursor));
 
     // 읽기 권한이 있는 서비스에서 0이나 음수를 직접 보내면 잘못된 요청이다.
     for cursor in [0, -1] {
@@ -250,8 +253,104 @@ async fn list_rpc_checks_access_and_cursor(pool: PgPool) {
         service_id: 101,
         before_revision: None,
     });
-    let error = handler.list_service_configuration_revisions(anonymous)
+    let error = handler
+        .list_service_configuration_revisions(anonymous)
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::Unauthenticated);
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn restore_records_value_source_and_actor(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool: pool.clone() };
+    sqlx::query("INSERT INTO users (id, name, account_type) VALUES (2, '복원 유저','TEACHER')")
+        .execute(&pool)
+        .await?;
+
+    // 현재 2에서 원본 1을 복원하면 3(true), 현재 3에서 원본 2를 복원하면 4(NULL).
+    for (expected, source, value) in [(2, 1, Some(json!(true))), (3, 2, None)] {
+        let new = db
+            .restore_service_configuration(101, expected, source, 2)
+            .await?;
+        assert_eq!(new, expected + 1);
+
+        let ReadResult::ServiceConfiguration(Some(current)) =
+            db.read(ReadQuery::ServiceConfiguration(101)).await?
+        else {
+            anyhow::bail!("복원 후 현재 설정을 찾을 수 없습니다.");
+        };
+        assert_eq!(current.configuration_revision, new);
+        assert_eq!(current.configuration, value);
+
+        // 새 이력 행에도 값, 복원 원본 번호, 작업자 ID가 함께 저장되어야 한다.
+        let history = sqlx::query_as::<_, (Option<serde_json::Value>, Option<i64>, Option<i64>)>(
+            "SELECT configuration, restored_from_revision, changed_by
+                 FROM service_configuration_versions WHERE service_id = 101 AND revision = $1",
+        )
+        .bind(new)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(history, (value, Some(source), Some(2)));
+    }
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn restore_errors_leave_state_unchanged(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool };
+
+    assert!(matches!(
+        db.restore_service_configuration(999, 2, 1, 1).await,
+        Err(ConfigRestoreError::ServiceNotFound(999))
+    ));
+
+    // 리비전 2는 101에만 있다. 서비스 102에서는 원본을 찾을 수 없어야한다.
+    assert!(matches!(
+        db.restore_service_configuration(102, 1, 2, 1).await,
+        Err(ConfigRestoreError::SourceRevisionNotFound { service_id: i32, revision: 2 })
+    ));
+
+    let error = db.restore_service_configuration(101, 2, 1, 999).await.unwrap_err();
+    let ConfigRestoreError::Database(sqlx::Error::Database(pg)) = error else {
+        anyhow::bail!("PostgreSQL 외래 키 오류를 기대했습니다 : {error:?}");
+    };
+    assert_eq!(pg.code().as_deref(), Some("23503"));
+
+    let ReadResult::ServiceConfiguration(Some(current)) =
+        db.read(ReadQuery::ServiceConfiguration(101)).await?
+    else {
+        anyhow::bail!("현재 설정을 찾을 수 없습니다.");
+    };
+    assert_eq!((current.configuration_revision, current.configuration), (2, None));
+
+    let page = db.list_configuration_revisions(101, None).await?;
+    assert_eq!(page.revisions, vec![2, 1]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn concurrent_restores_create_one_revision(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool };
+
+    // 두 호출 모두 "현재 리비전이 2일 때만 복원해 달라"고 요청한다.
+    let (a, b) = tokio::join!(
+        db.restore_service_configuration(101, 2, 1, 1),
+        db.restore_service_configuration(101, 2, 1, 1),
+    );
+
+    // 어느 요청이 먼저 끝나든 하나는 3을 받고, 다른 하나는 충돌을 받아야 한다.
+    let conflict = match (a, b) {
+        (Ok(3), Err(e)) | (Err(e), Ok(3)) => e,
+        other => anyhow::bail!("예상과 다른 복원 결과 : {other:?}"),
+    };
+    assert!(matches!(
+        conflict,
+        ConfigRestoreError::RevisionConflict { expected: 2, current: 3 }
+    ));
+
+    let page = db.list_configuration_revisions(101, None).await?;
+    assert_eq!(page.revisions, vec![3, 2, 1]);
+    Ok(())
+
 }
