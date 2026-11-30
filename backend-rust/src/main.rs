@@ -1,64 +1,30 @@
-mod academics;
-mod account_directory;
-mod directory_rpc {
-    tonic::include_proto!("sbe.directory.v1");
-}
 mod academic_directory;
-mod school_rpc {
-    tonic::include_proto!("sbe.school.v1");
-}
-mod operations;
-mod ops_rpc {
-    tonic::include_proto!("sbe.ops.v1");
-}
-mod service_ports;
-mod ports_rpc {
-    tonic::include_proto!("sbe.ports.v1");
-}
-mod school_bridge;
-mod bridge_rpc {
-    tonic::include_proto!("sbe.bridge.v1");
-}
-
+mod academics;
 mod access_admin;
+mod account_directory;
 mod authentication;
 mod database;
 mod event_execution;
 mod gateway_auth;
+mod operations;
 mod registry_handler;
+mod rpc;
+mod school_bridge;
 mod school_services;
 mod security_support;
+mod service_ports;
 mod telemetry;
 mod transport;
-
-mod registry {
-    // build.rs가 생성한 요청/응답 타입과 ServiceRegistry 트레이트를 가져온다.
-    tonic::include_proto!("sbe.registry.v1");
-}
-
-mod security_rpc {
-    tonic::include_proto!("sbe.security.v1");
-}
-
-mod services_rpc {
-    tonic::include_proto!("sbe.services.v1");
-}
-mod academics_rpc {
-    tonic::include_proto!("sbe.academics.v1");
-}
-mod execution_rpc {
-    tonic::include_proto!("sbe.execution.v1");
-}
 
 use access_admin::AccessAdminHandler;
 use anyhow::{Context, Result};
 use authentication::AuthenticationHandler;
 use database::Database;
 use gateway_auth::GatewayAuth;
-use registry::service_registry_server::ServiceRegistryServer;
 use registry_handler::RegistryHandler;
-use security_rpc::access_administration_server::AccessAdministrationServer;
-use security_rpc::authentication_server::AuthenticationServer;
+use rpc::registry::service_registry_server::ServiceRegistryServer;
+use rpc::security::access_administration_server::AccessAdministrationServer;
+use rpc::security::authentication_server::AuthenticationServer;
 use std::{env, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tonic_health::{ServingStatus, server::health_reporter};
@@ -114,39 +80,39 @@ async fn main() -> Result<()> {
         gateway_auth.clone(),
     );
     let school_service =
-        services_rpc::school_services_server::SchoolServicesServer::with_interceptor(
+        rpc::services::school_services_server::SchoolServicesServer::with_interceptor(
             school_services::SchoolServices::new(db.clone()),
             gateway_auth.clone(),
         );
-    let academic_service = academics_rpc::academics_server::AcademicsServer::with_interceptor(
+    let academic_service = rpc::academics::academics_server::AcademicsServer::with_interceptor(
         academics::Academics::new(db.clone()),
         gateway_auth.clone(),
     );
     let execution_service =
-        execution_rpc::event_execution_server::EventExecutionServer::with_interceptor(
+        rpc::execution::event_execution_server::EventExecutionServer::with_interceptor(
             event_execution::EventExecution::new(db.clone()),
             gateway_auth.clone(),
         );
     let account_directory_service =
-        directory_rpc::account_directory_server::AccountDirectoryServer::with_interceptor(
+        rpc::directory::account_directory_server::AccountDirectoryServer::with_interceptor(
             account_directory::AccountDirectory::new(db.clone(), hash_slots),
             gateway_auth.clone(),
         );
     let academic_directory_service =
-        school_rpc::academic_directory_server::AcademicDirectoryServer::with_interceptor(
+        rpc::school::academic_directory_server::AcademicDirectoryServer::with_interceptor(
             academic_directory::AcademicDirectory::new(db.clone()),
             gateway_auth.clone(),
         );
-    let operations_service = ops_rpc::operations_server::OperationsServer::with_interceptor(
+    let operations_service = rpc::ops::operations_server::OperationsServer::with_interceptor(
         operations::Operations::new(db.clone()),
         gateway_auth.clone(),
     );
     let school_bridge_service =
-        bridge_rpc::school_bridge_server::SchoolBridgeServer::with_interceptor(
+        rpc::bridge::school_bridge_server::SchoolBridgeServer::with_interceptor(
             school_bridge::SchoolBridge::new(db.clone()),
             gateway_auth.clone(),
         );
-    let port_service = ports_rpc::service_ports_server::ServicePortsServer::with_interceptor(
+    let port_service = rpc::ports::service_ports_server::ServicePortsServer::with_interceptor(
         service_ports::PortRegistry::new(db.clone()),
         gateway_auth.clone(),
     );

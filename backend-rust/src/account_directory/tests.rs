@@ -517,7 +517,7 @@ async fn full_shared_hash_budget_rejects_login_and_redeem_without_consuming_tick
 ) -> anyhow::Result<()> {
     use crate::{
         authentication::AuthenticationHandler,
-        security_rpc::{LoginRequest, authentication_server::Authentication},
+        rpc::security::{LoginRequest, authentication_server::Authentication},
     };
     let directory = setup(&pool).await?;
     let login = AuthenticationHandler::new(directory.db.clone(), directory.hash_slots.clone());

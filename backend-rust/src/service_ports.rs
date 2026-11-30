@@ -1,5 +1,5 @@
 use crate::database::Database;
-use crate::ports_rpc::{
+use crate::rpc::ports::{
     InstancePorts, ListPortsRequest, PortInventory, PortLease, ReportPortsRequest, ServicePort,
     service_ports_server::ServicePorts,
 };

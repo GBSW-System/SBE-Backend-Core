@@ -11,7 +11,7 @@ use wiremock::{
 const STUDENT: &str = "sbe_dlg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER: &str = "sbe_dlg_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ADMIN: &str = "sbe_dlg_ccccccccccccccccccccccccccccccccccccccccccc";
-const RESOLVE: &str = "/service-account/delegations/resolve";
+const RESOLVE: &str = "/api/sbe/service-account/delegations/resolve";
 
 async fn authorize(core: &MockServer, service: &str, request: Value, subject: Value) {
     Mock::given(method("POST"))
@@ -37,7 +37,8 @@ fn service_state(pool: &PgPool, core: &MockServer, service: &str) -> Result<App>
     Ok(App {
         db: pool.clone(),
         client: Client::builder().timeout(Duration::from_secs(3)).build()?,
-        resolve: Url::parse(&core.uri())?.join(RESOLVE)?,
+        resolve: core_url::core_api_base(&core.uri())?
+            .join("service-account/delegations/resolve")?,
         service_token: service.into(),
     })
 }
@@ -105,7 +106,7 @@ async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<(
     let week = call(
         &app,
         Method::GET,
-        "/timetable/me/week?date=2024-03-07",
+        "/api/stbe/me/week?date=2024-03-07",
         STUDENT,
         None,
         None,
@@ -152,7 +153,7 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     call(
         &app,
         Method::PUT,
-        "/oj/problems/add",
+        "/api/oj/problems/add",
         ADMIN,
         Some(problem),
         None,
@@ -165,7 +166,7 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
         call(
             &app,
             Method::POST,
-            "/oj/submissions",
+            "/api/oj/submissions",
             STUDENT,
             Some(src.clone()),
             Some(key),
@@ -180,14 +181,14 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     call(
         &app,
         Method::POST,
-        "/oj/submissions",
+        "/api/oj/submissions",
         STUDENT,
         Some(changed),
         Some(key),
         StatusCode::CONFLICT,
     )
     .await?;
-    let detail = format!("/oj/submissions/{id}");
+    let detail = format!("/api/oj/submissions/{id}");
     call(
         &app,
         Method::GET,
@@ -201,7 +202,7 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     let queued = call(
         &app,
         Method::GET,
-        "/oj/admin/submissions",
+        "/api/oj/admin/submissions",
         ADMIN,
         None,
         None,
@@ -210,7 +211,7 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     .await?;
     assert_eq!(queued["items"].as_array().unwrap().len(), 1);
     assert_eq!(queued["items"][0]["sourceCode"], "print(4)");
-    let result = format!("/oj/admin/submissions/{id}/result");
+    let result = format!("/api/oj/admin/submissions/{id}/result");
     let grade = json!({"expectedRevision":1,"verdict":"ACCEPTED","score":100});
     call(
         &app,
@@ -285,7 +286,7 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
     }
     deny(&core, "dormitory", STUDENT, "dormitory.manage").await;
     let app = applications::routes().with_state(service_state(&pool, &core, "dormitory")?);
-    let path = "/dormitory/applications";
+    let path = "/api/dorm/applications";
     let key = Uuid::new_v4();
     let term = || Some(json!({"term":"2024 spring"}));
     let first = call(
@@ -322,7 +323,7 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
     call(
         &app,
         Method::GET,
-        "/dormitory/admin/applications",
+        "/api/dorm/admin/applications",
         STUDENT,
         None,
         None,
@@ -385,14 +386,14 @@ async fn meals_instance_isolated_and_stale_menu_cannot_overwrite(pool: PgPool) -
     call(
         &app,
         Method::GET,
-        "/oj/submissions",
+        "/api/oj/submissions",
         STUDENT,
         None,
         None,
         StatusCode::NOT_FOUND,
     )
     .await?;
-    let path = "/meals/2024-03-04";
+    let path = "/api/slbe/meals/2024-03-04";
     let menu =
         |rev, dish| Some(json!({"expectedRevision":rev,"items":[{"name":dish,"allergens":[]}]}));
     call(
@@ -438,7 +439,7 @@ async fn meals_instance_isolated_and_stale_menu_cannot_overwrite(pool: PgPool) -
     let current = call(
         &app,
         Method::GET,
-        "/meals?date=2024-03-04",
+        "/api/slbe/meals?date=2024-03-04",
         STUDENT,
         None,
         None,

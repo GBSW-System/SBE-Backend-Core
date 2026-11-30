@@ -1,11 +1,14 @@
 use super::*;
 pub(super) fn routes() -> Router<App> {
-    Router::new()
-        .route("/oj/problems/{code}", put(publish).get(problem))
-        .route("/oj/submissions", post(submit).get(mine))
-        .route("/oj/submissions/{id}", get(detail))
-        .route("/oj/admin/submissions", get(queue))
-        .route("/oj/admin/submissions/{id}/result", put(result))
+    Router::new().nest(
+        "/api/oj",
+        Router::new()
+            .route("/problems/{code}", put(publish).get(problem))
+            .route("/submissions", post(submit).get(mine))
+            .route("/submissions/{id}", get(detail))
+            .route("/admin/submissions", get(queue))
+            .route("/admin/submissions/{id}/result", put(result)),
+    )
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -1,24 +1,14 @@
 use crate::database::{ConfigRestoreError, ConfigUpdateError};
 use crate::database::ConfigurationAction;
 use crate::database::{Database, ReadQuery, ReadResult};
-use crate::registry::{RestoreServiceConfigurationRequest, GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest, GetServiceConfigurationResponse, ListServiceConfigurationRevisionsRequest, ListServiceConfigurationRevisionsResponse, RestoreServiceConfigurationResponse};
-use crate::registry::{
+use crate::rpc::registry::{RestoreServiceConfigurationRequest, GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest, GetServiceConfigurationResponse, ListServiceConfigurationRevisionsRequest, ListServiceConfigurationRevisionsResponse, RestoreServiceConfigurationResponse};
+use crate::rpc::registry::{
     UpdateServiceConfigurationRequest, UpdateServiceConfigurationResponse,
     update_service_configuration_request::Change,
 };
-use std::collections::HashSet;
-use std::fmt::format;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
-use crate::registry::service_registry_server::ServiceRegistry;
-
-// 현재 파일에 남아 있는 타입이다.
-// 사용자와 권한을 조회하므로, 이 구조체를 참조하지 않는다.
-#[derive(Clone)]
-pub(crate) struct AuthenticatedUser {
-    pub(crate) user_id: i64,
-    pub(crate) editable_service_ids: HashSet<i64>,
-}
+use crate::rpc::registry::service_registry_server::ServiceRegistry;
 
 pub struct RegistryHandler {
     // 이 핸들러가 사용할 공용 DB 풀의 핸들이다.

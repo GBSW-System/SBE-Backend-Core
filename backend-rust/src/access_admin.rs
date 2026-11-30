@@ -1,5 +1,5 @@
 use crate::database::Database;
-use crate::security_rpc::{
+use crate::rpc::security::{
     AccessAuditEntry, ListAccessAuditRequest, ListAccessAuditResponse, PermissionOverride,
     SetUserPermissionRequest, SetUserRoleRequest,
     access_administration_server::AccessAdministration,

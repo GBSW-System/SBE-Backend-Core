@@ -1,6 +1,6 @@
 use crate::{
     database::Database,
-    directory_rpc::*,
+    rpc::directory::*,
     security_support::{bearer_hash, global_actor},
     telemetry,
 };

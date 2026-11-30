@@ -1,5 +1,5 @@
 use super::*;
-use crate::{academics::placements::place, academics_rpc::SetPlacementRequest};
+use crate::{academics::placements::place, rpc::academics::SetPlacementRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;

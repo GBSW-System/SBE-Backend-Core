@@ -1,6 +1,6 @@
 use crate::database::Database;
 use crate::security_support::{bearer_hash, require_global};
-use crate::services_rpc::{
+use crate::rpc::services::{
     IssueServiceAccountRequest, IssuedServiceAccount, OwnConfiguration, RegisterServiceRequest,
     RevokeServiceAccountRequest, ServiceId, ServiceInfo, SetServiceStatusRequest,
     school_services_server::SchoolServices as SchoolServicesApi,

@@ -1,6 +1,6 @@
 use crate::{
     database::Database,
-    security_rpc::{
+    rpc::security::{
         LoginRequest, LoginResponse, LogoutRequest, authentication_server::Authentication,
     },
     security_support::bearer_hash,

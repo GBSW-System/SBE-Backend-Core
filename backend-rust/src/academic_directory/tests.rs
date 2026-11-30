@@ -1,5 +1,5 @@
 use super::*;
-use crate::{academics::placements::place, academics_rpc::SetPlacementRequest};
+use crate::{academics::placements::place, rpc::academics::SetPlacementRequest};
 use sqlx::PgPool;
 use tonic::Code;
 async fn school(pool: &PgPool) -> anyhow::Result<()> {

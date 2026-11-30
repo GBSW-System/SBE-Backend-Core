@@ -1,6 +1,9 @@
 //! 시간표 서비스의 전용 DB와 events.consume 계정으로 실행한다.
 //! SBE_API_URL, SBE_SERVICE_TOKEN, TIMETABLE_DATABASE_URL을 설정하고
 //! cargo run --example timetable_consumer 를 실행한다. --once는 작업 한 건만 확인한다.
+#[path = "support/core_url.rs"]
+mod core_url;
+
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
@@ -103,13 +106,7 @@ async fn main() -> Result<()> {
         Some("--once") => true,
         _ => bail!("사용법: timetable_consumer [--once]"),
     };
-    let base = Url::parse(&env::var("SBE_API_URL")?)?;
-    let local = matches!(base.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-        || matches!(base.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
-    ensure!(
-        base.scheme() == "https" || (local && base.scheme() == "http"),
-        "원격 코어 접속에는 HTTPS가 필요합니다."
-    );
+    let base = core_url::core_api_base(&env::var("SBE_API_URL")?)?;
     let token = env::var("SBE_SERVICE_TOKEN")?;
     let db = PgPool::connect(&env::var("TIMETABLE_DATABASE_URL")?).await?;
     sqlx::migrate!("./examples/timetable_migrations")

@@ -1,5 +1,5 @@
 use crate::{
-    academics_rpc::{academics_server::Academics as AcademicRpc, *},
+    rpc::academics::{academics_server::Academics as AcademicRpc, *},
     database::Database,
     security_support::{bearer_hash, global_actor, require_global},
 };

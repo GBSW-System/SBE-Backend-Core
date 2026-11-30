@@ -1,14 +1,19 @@
 use super::*;
 pub(super) fn timetable() -> Router<App> {
-    Router::new().route("/timetable/me/week", get(week)).route(
-        "/timetable/classes/{class}/lessons/{date}/{period}",
-        put(save_lesson),
+    Router::new().nest(
+        "/api/stbe",
+        Router::new()
+            .route("/me/week", get(week))
+            .route("/classes/{class}/lessons/{date}/{period}", put(save_lesson)),
     )
 }
 pub(super) fn meals() -> Router<App> {
-    Router::new()
-        .route("/meals", get(menu))
-        .route("/meals/{day}", put(save_menu))
+    Router::new().nest(
+        "/api/slbe",
+        Router::new()
+            .route("/meals", get(menu))
+            .route("/meals/{day}", put(save_menu)),
+    )
 }
 #[derive(Deserialize)]
 struct Week {
