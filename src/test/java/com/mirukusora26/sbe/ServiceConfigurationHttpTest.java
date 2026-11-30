@@ -3,6 +3,7 @@ package com.mirukusora26.sbe;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -21,6 +22,26 @@ class ServiceConfigurationHttpTest {
 
     @LocalServerPort
     private int port;
+
+    @Test
+    void restoreWithoutBearerReturns401OverHttp() throws Exception {
+        // 실제 보안 필터를 지나 Java gRPC 클라이언트의 세션 검증까지 도달한다.
+        var request = HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + port + "/services/7/configuration/revisions/1/restore"))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"expectedRevision\":2}"))
+                .build();
+
+        try (var http = HttpClient.newHttpClient()) {
+            var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            assertEquals(401, response.statusCode());
+            var body = JsonMapper.shared().readTree(response.body());
+            assertEquals("AUTHENTICATION_REQUIRED", body.get("code").asString());
+            assertEquals(response.headers().firstValue("X-Request-Id").orElseThrow(),
+                    body.get("requestId").asString());
+        }
+    }
 
     @Test
     void malformedJsonReturns400OverHttp() throws Exception {
