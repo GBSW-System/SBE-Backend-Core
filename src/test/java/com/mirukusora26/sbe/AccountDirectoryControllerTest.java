@@ -131,4 +131,56 @@ class AccountDirectoryControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.items[0].id").value(4));
     }
+
+    @Test
+    void listsServicePermissionsWithCursorAndRetainsInactiveEntries() throws Exception {
+        var q = ServicePermissionsQuery.newBuilder().setServiceId(12).setAfterId(40).build();
+        when(directory.listServicePermissions(q))
+                .thenReturn(CatalogPage.newBuilder()
+                        .addItems(CatalogEntry.newBuilder().setServiceId(12).setId(67)
+                                .setCode("service.12.meals.publish").setName("식단 게시")
+                                .setActive(false))
+                        .setNextAfterId(67).build());
+        mvc.perform(get("/admin/services/12/permissions").param("afterId", "40")
+                        .header("Authorization", SESSION))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.items[0].serviceId").value(12))
+                .andExpect(jsonPath("$.items[0].id").value(67))
+                .andExpect(jsonPath("$.items[0].code").value("service.12.meals.publish"))
+                .andExpect(jsonPath("$.items[0].active").value(false))
+                .andExpect(jsonPath("$.nextAfterId").value(67));
+    }
+
+    @Test
+    void returnsEmptyPageForServiceWithNoRegisteredPermissions() throws Exception {
+        var q = ServicePermissionsQuery.newBuilder().setServiceId(12).build();
+        when(directory.listServicePermissions(q)).thenReturn(CatalogPage.getDefaultInstance());
+        mvc.perform(get("/admin/services/12/permissions").header("Authorization", SESSION))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.nextAfterId").doesNotExist());
+    }
+
+    @Test
+    void servicePermissionLookupRequiresAnAuthorizedSessionAndExistingService() throws Exception {
+        doCallRealMethod().when(gateway).forSession(
+                any(AccountDirectoryGrpc.AccountDirectoryBlockingStub.class), isNull());
+        var endpoint = "/admin/services/12/permissions";
+        mvc.perform(get(endpoint))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
+        mvc.perform(get(endpoint).param("afterId", "x").header("Authorization", SESSION))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(directory);
+
+        var q = ServicePermissionsQuery.newBuilder().setServiceId(12).build();
+        when(directory.listServicePermissions(q))
+                .thenThrow(Status.PERMISSION_DENIED.asRuntimeException())
+                .thenThrow(Status.NOT_FOUND.asRuntimeException());
+        mvc.perform(get(endpoint).header("Authorization", SESSION))
+                .andExpect(status().isForbidden());
+        mvc.perform(get(endpoint).header("Authorization", SESSION))
+                .andExpect(status().isNotFound());
+    }
 }

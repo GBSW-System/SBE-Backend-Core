@@ -42,6 +42,7 @@ class AccountDirectoryController {
             SESSIONS = "/me/sessions";
     private static final String CATALOG = "/admin/{collection:roles|permissions}",
             ENTRY = CATALOG + "/{entryId}";
+    private static final String SERVICE_PERMISSIONS = "/admin/services/{serviceId}/permissions";
     private static final String LINKS = "/admin/roles/{roleId}/permissions",
             LINK = LINKS + "/{permissionId}";
 
@@ -58,6 +59,7 @@ class AccountDirectoryController {
             p.matcher(GET, USER + PRIVATE),
             p.matcher(GET, CATALOG),
             p.matcher(GET, ENTRY),
+            p.matcher(GET, SERVICE_PERMISSIONS),
             p.matcher(GET, LINKS),
             p.matcher(GET, "/me/permissions"),
             p.matcher(GET, USER + "/effective-permissions"),
@@ -427,7 +429,20 @@ class AccountDirectoryController {
             HttpServletRequest req) {
         var q = CatalogQuery.newBuilder().setKind(kind(collection));
         if (afterId != null) q.setAfterId(afterId);
-        var v = session(req).listCatalog(q.build());
+        return catalogPage(session(req).listCatalog(q.build()));
+    }
+
+    @GetMapping(SERVICE_PERMISSIONS)
+    ResponseEntity<Page<Entry>> servicePermissions(
+            @PathVariable long serviceId,
+            @RequestParam(required = false) Long afterId,
+            HttpServletRequest req) {
+        var q = ServicePermissionsQuery.newBuilder().setServiceId(serviceId);
+        if (afterId != null) q.setAfterId(afterId);
+        return catalogPage(session(req).listServicePermissions(q.build()));
+    }
+
+    private static ResponseEntity<Page<Entry>> catalogPage(CatalogPage v) {
         return page(v.getItemsList(), Entry::of, v.hasNextAfterId() ? v.getNextAfterId() : null);
     }
 

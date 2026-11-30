@@ -257,6 +257,12 @@ impl account_directory_server::AccountDirectory for AccountDirectory {
     ) -> Result<Response<CatalogPage>, Status> {
         catalog::list_catalog(self, req).await
     }
+    async fn list_service_permissions(
+        &self,
+        req: Request<ServicePermissionsQuery>,
+    ) -> Result<Response<CatalogPage>, Status> {
+        catalog::list_service_permissions(self, req).await
+    }
     async fn get_catalog(
         &self,
         req: Request<CatalogTarget>,
