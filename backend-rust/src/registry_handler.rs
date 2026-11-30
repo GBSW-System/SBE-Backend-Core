@@ -98,12 +98,7 @@ impl RegistryHandler {
         request_id: uuid::Uuid,
     ) -> Result<i64, Status> {
         // Java가 보낸 "authorization: Bearer <세션 토큰>" 에서 토큰을 꺼낸다.
-        let token = metadata
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| Status::unauthenticated("세션 토큰이 필요합니다."))?;
+        let token_hash = crate::security_support::bearer_hash(metadata)?;
 
         if service_id <= 0 {
             return Err(Status::invalid_argument("service_id는 양수여야 합니다."));
@@ -111,7 +106,7 @@ impl RegistryHandler {
 
         let (user_id, allowed) = self
             .db
-            .configuration_access(token, service_id, action)
+            .configuration_access(&token_hash, service_id, action)
             .await
             .map_err(|e| {
                 // DB 장애는 서버에 기록한다. 사용자 토큰은 로그에 넣지 않는다.

@@ -83,6 +83,15 @@ pub struct ConfigurationRevisionPage {
     pub next_before_revision: Option<i64>,
 }
 impl Database {
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
     pub async fn read(&self, query: ReadQuery) -> Result<ReadResult, sqlx::Error> {
         match query {
             ReadQuery::ServiceName(code) => {
@@ -303,15 +312,10 @@ impl Database {
     // action에 따라 설정 조회(Read) 또는 수정(Write) 권한을 검사한다.
     pub(crate) async fn configuration_access(
         &self,
-        token: &str,
+        token_hash: &[u8; 32],
         service_id: i64,
         action: ConfigurationAction,
     ) -> Result<Option<(i64, bool)>, sqlx::Error> {
-        use sha2::{Digest, Sha256};
-
-        // user_session.token_hash에는 원본 토큰의 SHA-256 결과 32바이트가 들어 있다.
-        let token_hash = Sha256::digest(token.as_bytes()).to_vec();
-
         let action_name = match action {
             ConfigurationAction::Read => "read",
             ConfigurationAction::Write => "write",
@@ -320,7 +324,7 @@ impl Database {
         // include_str()는 빌드할 때 SQL 파일의 내용을 문자열로 포함한다.
         // 결과 튜플의 첫 값은 사용자 ID, 두 번째 값은 쓰기 허용 여부다.
         sqlx::query_as::<_, (i64, bool)>(include_str!("configuration_access.sql"))
-            .bind(token_hash)
+            .bind(token_hash.as_slice())
             .bind(service_id)
             .bind(action_name)
             .fetch_optional(&self.pool)

@@ -1,6 +1,8 @@
+mod authentication;
 mod database;
 mod gateway_auth;
 mod registry_handler;
+mod security_support;
 mod telemetry;
 
 mod registry {
@@ -8,7 +10,13 @@ mod registry {
     tonic::include_proto!("sbe.registry.v1");
 }
 
+mod security_rpc {
+    tonic::include_proto!("sbe.security.v1");
+}
+
 use anyhow::{Context, Result};
+use authentication::AuthenticationHandler;
+use security_rpc::authentication_server::AuthenticationServer;
 use database::Database;
 use gateway_auth::GatewayAuth;
 use registry::service_registry_server::ServiceRegistryServer;
@@ -54,8 +62,12 @@ async fn main() -> Result<()> {
 
     // 빈 서비스의 이름 ""은 서버 전체 상태를 나타낸다.
     // 첫 DB 점검이 끝나기 전까지는 준비되지 않았다고 보고한다.
-    let registry_service =
-        ServiceRegistryServer::with_interceptor(RegistryHandler::new(db.clone()), gateway_auth);
+    let registry_service = ServiceRegistryServer::with_interceptor(
+        RegistryHandler::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let authentication_service =
+        AuthenticationServer::with_interceptor(AuthenticationHandler::new(db.clone()), gateway_auth);
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
     #[cfg(unix)]
@@ -128,6 +140,7 @@ async fn main() -> Result<()> {
     let server = Server::builder()
         .add_service(health_service)
         .add_service(registry_service)
+        .add_service(authentication_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     let grace_expired = async {
