@@ -30,11 +30,13 @@ public class WebSecurityConfig {
 
         var writes = Stream.of(apiWrites, SchoolServiceController.writeMatchers(),
                         AcademicController.writeMatchers(), EventExecutionController.writeMatchers(),
-                        AccountDirectoryController.writeMatchers())
+                        AccountDirectoryController.writeMatchers(),
+                        AcademicDirectoryController.writeMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         var reads = Stream.of(SchoolServiceController.readMatchers(), AcademicController.readMatchers(),
                         EventExecutionController.readMatchers(),
-                        AccountDirectoryController.readMatchers())
+                        AccountDirectoryController.readMatchers(),
+                        AcademicDirectoryController.readMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         return http
                 // 로그인은 토큰을 응답 본문에만 발급한다. 이후 API는 Bearer 헤더로 인증한다.

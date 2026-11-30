@@ -3,6 +3,10 @@ mod account_directory;
 mod directory_rpc {
     tonic::include_proto!("sbe.directory.v1");
 }
+mod academic_directory;
+mod school_rpc {
+    tonic::include_proto!("sbe.school.v1");
+}
 
 mod access_admin;
 mod authentication;
@@ -115,6 +119,11 @@ async fn main() -> Result<()> {
             account_directory::AccountDirectory::new(db.clone()),
             gateway_auth.clone(),
         );
+    let academic_directory_service =
+        school_rpc::academic_directory_server::AcademicDirectoryServer::with_interceptor(
+            academic_directory::AcademicDirectory::new(db.clone()),
+            gateway_auth.clone(),
+        );
     let worker_db = db.clone();
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
@@ -200,6 +209,7 @@ async fn main() -> Result<()> {
         .add_service(academic_service)
         .add_service(execution_service)
         .add_service(account_directory_service)
+        .add_service(academic_directory_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.

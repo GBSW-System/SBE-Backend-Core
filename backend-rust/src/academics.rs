@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use sqlx::{Postgres, Transaction};
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
-mod placements;
+pub(crate) mod placements;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +21,7 @@ fn db_error(error: sqlx::Error) -> Status {
     let code = error.as_database_error().and_then(|e| e.code());
     match code.as_deref() {
         Some("23505") => Status::already_exists("이미 사용 중인 학사 식별자입니다."),
+        Some("40001" | "40P01") => Status::aborted("동시에 변경되었습니다. 다시 시도하세요."),
         Some("23503") => Status::failed_precondition("참조하는 학사 데이터가 존재하지 않습니다."),
         _ => {
             crate::telemetry::log_db_error("academics", None, None, &error);
@@ -39,7 +40,7 @@ fn required_text(value: &str, max: usize) -> Result<&str, Status> {
     Ok(value)
 }
 
-fn date(s: &str) -> Result<NaiveDate, Status> {
+pub(crate) fn date(s: &str) -> Result<NaiveDate, Status> {
     if s.len() != 10 {
         return Err(Status::invalid_argument("날짜는 YYYY-MM-DD 형식입니다."));
     }
@@ -55,6 +56,27 @@ fn period(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Status> {
     Ok((start, end))
 }
 
+// 연도 번호가 다른 두 요청도 기간은 겹칠 수 있으므로 달력 변경 사이에서 잠금을 공유한다.
+pub(crate) async fn validate_year_period(
+    db: &mut sqlx::PgConnection,
+    year: i32,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<(), Status> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('sbe.academic.year-period',0))")
+        .execute(&mut *db)
+        .await
+        .map_err(db_error)?;
+    let overlaps:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM academic_years WHERE year<>$1 AND start_date<=$3 AND end_date>=$2)")
+        .bind(year).bind(start).bind(end).fetch_one(db).await.map_err(db_error)?;
+    if overlaps {
+        return Err(Status::failed_precondition(
+            "다른 학년도와 기간이 겹칩니다.",
+        ));
+    }
+    Ok(())
+}
+
 impl Academics {
     pub(crate) fn new(db: Database) -> Self {
         Self { db }
@@ -67,6 +89,11 @@ impl Academics {
         let hash = bearer_hash(metadata)?;
         let mut tx = self.db.pool().begin().await.map_err(db_error)?;
         let actor = require_global(&mut tx, &hash, MANAGE).await?;
+        sqlx::query("SELECT set_config('sbe.academic_actor',$1,true)")
+            .bind(actor.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
         Ok((tx, actor))
     }
 
@@ -171,6 +198,7 @@ impl AcademicRpc for Academics {
             return Err(Status::invalid_argument("잘못된 학년도입니다."));
         }
         let (start, end) = period(&r.start_date, &r.end_date)?;
+        validate_year_period(&mut tx, r.year, start, end).await?;
         sqlx::query("INSERT INTO academic_years (year,start_date,end_date) VALUES ($1,$2,$3)")
             .bind(r.year)
             .bind(start)
