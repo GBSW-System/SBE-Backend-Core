@@ -15,7 +15,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-const CLASS_CHANGED: &str = "academic.student.class_changed";
+pub(crate) const CLASS_CHANGED: &str = "academic.student.class_changed";
 const DELIVERY: &str = "school.event.delivery";
 const TASK: &str = "service.task";
 
