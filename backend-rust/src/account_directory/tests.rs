@@ -1,3 +1,5 @@
+//! 초대·재설정과 세션 회수부터 서비스별 권한 목록, 개인정보 감사 및 해시 작업 한도까지 계정 RPC 경계를 검증한다.
+
 use super::*;
 use account_directory_server::AccountDirectory as DirectoryRpc;
 use sha2::{Digest, Sha256};
@@ -6,17 +8,20 @@ use tonic::Code;
 
 const ADMIN: &str = "directory-admin-test";
 const USER: &str = "directory-self-test";
+/// 지정한 토큰을 Bearer 메타데이터에 붙여 계정 디렉터리에 보낼 gRPC 요청을 만든다.
 fn request<T>(token: &str, value: T) -> Request<T> {
     let mut req = Request::new(value);
     req.metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     req
 }
+/// 테스트 사용자에게 한 시간 동안 유효한 세션을 만들고 전달받은 토큰의 해시를 저장한다.
 async fn session(pool: &PgPool, user: i64, token: &str) -> anyhow::Result<()> {
     sqlx::query("INSERT INTO user_sessions(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '1 hour')")
         .bind(user).bind(&Sha256::digest(token.as_bytes())[..]).execute(pool).await?;
     Ok(())
 }
+/// 관리자·학생·대기 중인 신입 계정과 테스트 세션을 준비해 계정 디렉터리를 반환한다.
 async fn setup(pool: &PgPool) -> anyhow::Result<AccountDirectory> {
     sqlx::query("INSERT INTO users(id,name,account_type,status) VALUES(11,'담당자','TEACHER','ACTIVE'),(12,'학생','STUDENT','ACTIVE'),(13,'신입','STUDENT','PENDING')")
         .execute(pool).await?;
@@ -29,6 +34,7 @@ async fn setup(pool: &PgPool) -> anyhow::Result<AccountDirectory> {
         crate::authentication::password_hash_slots(),
     ))
 }
+/// 대상 사용자와 로그인 ID를 지정한 초대 티켓 발급 메시지를 만든다.
 fn invitation(target: i64) -> IssueTicketRequest {
     IssueTicketRequest {
         user_id: target,
@@ -36,6 +42,7 @@ fn invitation(target: i64) -> IssueTicketRequest {
         login_id: Some("new-student".into()),
     }
 }
+/// 토큰·티켓 목적·새 비밀번호를 담은 일회용 티켓 사용 요청을 만든다.
 fn redeem(token: &str, k: TicketPurpose) -> Request<RedeemTicketRequest> {
     Request::new(RedeemTicketRequest {
         token: token.into(),
@@ -43,6 +50,7 @@ fn redeem(token: &str, k: TicketPurpose) -> Request<RedeemTicketRequest> {
         new_password: "classroom-testing-passphrase".into(),
     })
 }
+/// 티켓 용도와 단일 사용 규칙이 적용되고 비밀번호 재설정 후 기존 세션이 폐기되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn ticket_purpose_single_use_reset_and_session_revocation(
     pool: PgPool,
@@ -148,6 +156,7 @@ async fn ticket_purpose_single_use_reset_and_session_revocation(
     ));
     Ok(())
 }
+/// 권한을 잃은 발급자의 티켓과 만료된 초대 티켓으로는 계정을 활성화할 수 없는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn revoked_issuer_or_expired_invite_cannot_activate(pool: PgPool) -> anyhow::Result<()> {
     let d = setup(&pool).await?;
@@ -185,6 +194,7 @@ async fn revoked_issuer_or_expired_invite_cannot_activate(pool: PgPool) -> anyho
     );
     Ok(())
 }
+/// 환경설정과 사용자 변경의 리비전 충돌, 개인정보 접근 범위 및 접근 감사 기록을 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn preferences_private_scope_audit_and_account_revision(pool: PgPool) -> anyhow::Result<()> {
     let d = setup(&pool).await?;
@@ -279,6 +289,7 @@ async fn preferences_private_scope_audit_and_account_revision(pool: PgPool) -> a
     assert_eq!(h.items[0].event_type, "STATUS_CHANGED");
     Ok(())
 }
+/// 서비스별 권한을 커서로 조회해도 전역 권한이나 다른 서비스의 권한이 섞이지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn service_permission_pages_only_include_the_requested_service(
     pool: PgPool,
@@ -350,6 +361,7 @@ async fn service_permission_pages_only_include_the_requested_service(
     Ok(())
 }
 
+/// 역할 연결과 직접 거부의 우선순위, 만료된 부여가 최종 권한 계산에 미치는 영향을 검증한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn catalog_role_links_direct_deny_and_expiry(pool: PgPool) -> anyhow::Result<()> {
     let d = setup(&pool).await?;
@@ -457,6 +469,7 @@ async fn catalog_role_links_direct_deny_and_expiry(pool: PgPool) -> anyhow::Resu
     Ok(())
 }
 
+/// 계정 관리 권한만 가진 사용자의 특권 계정 재설정과 일반 사용자의 다른 계정 세션 회수가 제한되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn directory_managers_cannot_reset_privileged_accounts_and_members_only_revoke_their_sessions(
     pool: PgPool,
@@ -511,6 +524,7 @@ async fn directory_managers_cannot_reset_privileged_accounts_and_members_only_re
     Ok(())
 }
 
+/// 해시 슬롯을 모두 점유했을 때 로그인·티켓 사용이 함께 거부되고 티켓은 나중에도 사용할 수 있는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn full_shared_hash_budget_rejects_login_and_redeem_without_consuming_ticket(
     pool: PgPool,

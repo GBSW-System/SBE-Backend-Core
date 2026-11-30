@@ -1,7 +1,10 @@
+//! 구독 시점부터의 발행, 리스 소유권, 예약 재시도와 실패 복구가 DB에 어떻게 남는지 검증한다.
+
 use super::*;
 use sqlx::PgPool;
 use tonic::Code;
 
+/// 테스트 RPC에 사용자 또는 서비스 계정의 Bearer 메타데이터를 넣는다.
 fn auth<T>(token: &str, input: T) -> Request<T> {
     let mut r = Request::new(input);
     r.metadata_mut()
@@ -9,6 +12,7 @@ fn auth<T>(token: &str, input: T) -> Request<T> {
     r
 }
 
+/// 테스트할 서비스가 학급 변경 이벤트를 구독하거나 해제하는 요청을 만든다.
 fn subscription(service_id: i64, enabled: bool) -> Request<SetSubscriptionRequest> {
     auth(
         "event-admin-fixture",
@@ -20,6 +24,7 @@ fn subscription(service_id: i64, enabled: bool) -> Request<SetSubscriptionReques
     )
 }
 
+/// 지정한 버전의 학급 변경 이벤트를 테스트 아웃박스에 추가한다.
 async fn add_event(pool: &PgPool, version: i32) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar("INSERT INTO event_outbox (event_id,event_type,event_version,aggregate_type,aggregate_id,payload)
         VALUES ($1,$2,$3,'enrollment','55',$4) RETURNING id")
@@ -28,6 +33,7 @@ async fn add_event(pool: &PgPool, version: i32) -> anyhow::Result<i64> {
         .fetch_one(pool).await?)
 }
 
+/// 작업을 수령한 응답의 ID와 리스 토큰을 가져와 완료·실패 통보용 영수증을 만든다.
 fn receipt(job: &JobDelivery) -> JobReceipt {
     JobReceipt {
         job_id: job.job_id,
@@ -35,6 +41,7 @@ fn receipt(job: &JobDelivery) -> JobReceipt {
     }
 }
 
+/// 실행 시각과 멱등 키를 지정한 달력 동기화 예약 요청을 만든다.
 fn schedule(when: i64, key: &str) -> ScheduleTaskRequest {
     ScheduleTaskRequest {
         task_key: "calendar.sync".into(),
@@ -43,6 +50,7 @@ fn schedule(when: i64, key: &str) -> ScheduleTaskRequest {
     }
 }
 
+/// 이벤트 발행 시점에 맞는 구독자만 작업을 받고 재처리해도 같은 작업을 중복 소비하지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
 async fn fanout_is_prospective_scoped_and_idempotent(pool: PgPool) -> anyhow::Result<()> {
     let api = EventExecution::new(Database::from_pool(pool.clone()));
@@ -136,6 +144,7 @@ async fn fanout_is_prospective_scoped_and_idempotent(pool: PgPool) -> anyhow::Re
     Ok(())
 }
 
+/// 기한을 넘긴 작업자의 이전 영수증이 새 시도를 완료할 수 없고 반복 실패가 최종 실패로 끝나는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
 async fn expired_worker_cannot_finish_another_attempt_and_failures_end_in_dlq(
     pool: PgPool,
@@ -217,6 +226,7 @@ async fn expired_worker_cannot_finish_another_attempt_and_failures_end_in_dlq(
     Ok(())
 }
 
+/// 같은 예약의 재요청과 취소에서 원래 실행 시각·소유 서비스·권한 경계가 유지되는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
 async fn schedules_preserve_time_and_permissions_across_retries_and_cancellation(
     pool: PgPool,
@@ -280,6 +290,7 @@ async fn schedules_preserve_time_and_permissions_across_retries_and_cancellation
     Ok(())
 }
 
+/// 전달 작업 생성이 실패하면 아웃박스가 재시도 가능하고 지원하지 않는 이벤트 버전은 최종 실패가 되는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
 async fn publication_rollback_keeps_outbox_retryable_and_rejects_unknown_schemas(
     pool: PgPool,

@@ -1,4 +1,7 @@
+//! 시간표와 급식표를 날짜별로 조회하고 리비전을 확인해 수정하는 독립 서비스 라우트다.
+
 use super::*;
+/// 본인 주간 시간표 조회와 학급별 수업 저장을 시간표 서비스 경로로 연결한다.
 pub(super) fn timetable() -> Router<App> {
     Router::new().nest(
         "/api/stbe",
@@ -7,6 +10,7 @@ pub(super) fn timetable() -> Router<App> {
             .route("/classes/{class}/lessons/{date}/{period}", put(save_lesson)),
     )
 }
+/// 날짜별 급식 메뉴 조회와 저장을 급식 서비스 경로로 연결한다.
 pub(super) fn meals() -> Router<App> {
     Router::new().nest(
         "/api/slbe",
@@ -15,10 +19,12 @@ pub(super) fn meals() -> Router<App> {
             .route("/meals/{day}", put(save_menu)),
     )
 }
+/// 조회할 주를 정하는 날짜를 받는다. 생략하면 한국 시각의 현재 날짜를 사용한다.
 #[derive(Deserialize)]
 struct Week {
     date: Option<NaiveDate>,
 }
+/// 코어가 확인한 날짜별 배정 학급에 맞춰 과목이 있는 최신 수업만 읽고 월요일과 함께 반환한다.
 async fn week(State(app): State<App>, h: HeaderMap, Query(q): Query<Week>) -> Reply {
     let day = q
         .date
@@ -40,6 +46,7 @@ async fn week(State(app): State<App>, h: HeaderMap, Query(q): Query<Week>) -> Re
         .bind(dates).bind(classes).fetch_all(&app.db).await?;
     Ok(Json(json!({"weekStart":start,"lessons":lessons})))
 }
+/// 기대 리비전과 새 과목·교실을 담는다. 과목을 비우는 변경도 이력으로 보존한다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Lesson {
@@ -47,6 +54,7 @@ struct Lesson {
     subject: Option<String>,
     room: Option<String>,
 }
+/// 시간표 관리 위임을 확인하고 학급·날짜·교시의 최신 리비전이 기대값일 때만 수업 이력을 추가한다.
 async fn save_lesson(
     State(app): State<App>,
     h: HeaderMap,
@@ -70,28 +78,33 @@ async fn save_lesson(
         .fetch_optional(&app.db).await?.ok_or_else(conflict)?;
     Ok(Json(json!({"revision":revision})))
 }
+/// 조회할 급식 날짜를 쿼리에서 받는다.
 #[derive(Deserialize)]
 struct MealDate {
     date: NaiveDate,
 }
+/// 급식 읽기 위임을 확인한 뒤 해당 날짜의 최신 메뉴를 반환한다. 등록된 메뉴가 없으면 404다.
 async fn menu(State(app): State<App>, h: HeaderMap, Query(q): Query<MealDate>) -> Reply {
     app.actor(&h, "meals.read").await?;
     let value=sqlx::query_scalar("SELECT jsonb_build_object('date',day,'revision',revision,'items',menu) FROM meal_versions WHERE day=$1 ORDER BY revision DESC LIMIT 1")
         .bind(q.date).fetch_optional(&app.db).await?.ok_or_else(missing)?;
     Ok(Json(value))
 }
+/// 급식 항목의 메뉴명과 알레르기 표시 문자열 목록이다.
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Dish {
     name: String,
     allergens: Vec<String>,
 }
+/// 하루 메뉴 전체와 작성자가 확인한 현재 리비전이다.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Menu {
     expected_revision: i64,
     items: Vec<Dish>,
 }
+/// 급식 관리 위임과 메뉴 입력 범위를 검사하고 예상 리비전이 맞으면 새 버전과 변경자를 기록한다.
 async fn save_menu(
     State(app): State<App>,
     h: HeaderMap,

@@ -8,6 +8,7 @@ import java.util.regex.Pattern;
  * @param serviceCode 레지스트리에서 사용하는 하위 서비스의 영문 소문자 코드
  */
 public record SubBackend(String serviceCode) {
+    /** 서비스 등록 API와 동일하게 첫 글자를 영문 소문자로 제한하고 전체 길이를 64자로 제한한다. */
     private static final Pattern CODE = Pattern.compile("[a-z][a-z0-9_-]{0,63}");
 
     /**

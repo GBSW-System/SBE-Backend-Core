@@ -1,7 +1,10 @@
+//! 예제 서비스가 원격 코어 또는 로컬 게이트웨이의 API 주소를 일관되게 구성하도록 돕는다.
+
 use anyhow::{Result, ensure};
 use url::{Host, Url};
 
-/// Resolve a deployment origin or an already-prefixed gateway URL to a directory URL.
+/// 코어 주소의 프록시 경로를 보존하고 `/api/sbe/`로 끝나는 기본 URL을 반환한다.
+/// 루프백을 제외하면 HTTPS를 요구하며 사용자 정보나 쿼리가 섞인 주소를 거부한다.
 pub fn core_api_base(input: &str) -> Result<Url> {
     let mut base = Url::parse(input)?;
     let local = match base.host() {

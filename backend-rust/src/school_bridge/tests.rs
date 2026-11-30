@@ -1,12 +1,16 @@
+//! PostgreSQL에서 학급 명단 스냅샷과 사용자 위임이 최신 권한·학적을 반영하는지 검증한다.
+
 use super::*;
 use sqlx::PgPool;
 use tonic::Code;
+/// 전달한 토큰을 인증 메타데이터에 담아 테스트용 gRPC 요청을 만든다.
 fn call<T>(r: T, token: &str) -> Request<T> {
     let mut req = Request::new(r);
     req.metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     req
 }
+/// 학급·사용자·서비스와 위임 검사에 필요한 권한을 준비하고 실제 DB를 사용하는 핸들러를 만든다.
 async fn setup(pool: &PgPool) -> anyhow::Result<SchoolBridge> {
     sqlx::raw_sql("INSERT INTO users(id,name,account_type,status) VALUES (901,'관리','OFFICIAL','ACTIVE'),(902,'학생','STUDENT','ACTIVE'),(903,'담임','TEACHER','ACTIVE');
     INSERT INTO user_sessions(user_id,token_hash,expires_at) VALUES(901,sha256('admin'::bytea),now()+interval '1 day'),(902,sha256('child'::bytea),now()+interval '1 day'),(903,sha256('teacher'::bytea),now()+interval '1 day');
@@ -21,6 +25,7 @@ async fn setup(pool: &PgPool) -> anyhow::Result<SchoolBridge> {
     INSERT INTO service_roster_scopes VALUES(80,41);").execute(pool).await?;
     Ok(SchoolBridge::new(Database::from_pool(pool.clone())))
 }
+/// 커밋 전 학적 변경과 스냅샷 생성이 겹쳐도 변경이 누락되지 않고 반 이동은 승인 범위에 맞게 전달되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn snapshot_fences_uncommitted_writes_and_filters_later_moves(
     pool: PgPool,
@@ -106,6 +111,7 @@ async fn snapshot_fences_uncommitted_writes_and_filters_later_moves(
     );
     Ok(())
 }
+/// 발급된 위임도 작업·학급·세션·사용자 권한이 현재 조건과 맞지 않으면 거절되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn delegation_rechecks_scope_resource_session_and_user_permission(
     pool: PgPool,
@@ -198,6 +204,7 @@ async fn delegation_rechecks_scope_resource_session_and_user_permission(
     Ok(())
 }
 
+/// 조회 범위를 떠난 학생의 제거 항목에 프로필 값이 노출되지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn removed_students_leave_no_profile_in_the_change_feed(pool: PgPool) -> anyhow::Result<()> {
     let api = setup(&pool).await?;
@@ -234,6 +241,7 @@ async fn removed_students_leave_no_profile_in_the_change_feed(pool: PgPool) -> a
     Ok(())
 }
 
+/// 학년도가 끝난 학급은 담임 위임이 유효해도 현재 명단에서 학생이 사라지는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn current_delegated_roster_ends_with_the_academic_year(pool: PgPool) -> anyhow::Result<()> {
     let api = setup(&pool).await?;

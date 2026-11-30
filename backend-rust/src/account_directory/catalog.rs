@@ -1,12 +1,16 @@
+//! 사용자 정의 역할·권한과 역할별 권한 연결을 관리하고, 사용자가 가진 권한의 출처와 최종 효과를 조회한다.
+
 use super::*;
 use sqlx::{Row, postgres::PgRow};
 
+/// 목록 종류의 정수 값을 역할 또는 권한으로 해석하고 미지정·알 수 없는 종류를 거부한다.
 fn kind(v: i32) -> Result<CatalogKind, Status> {
     match CatalogKind::try_from(v) {
         Ok(k @ (CatalogKind::Role | CatalogKind::Permission)) => Ok(k),
         _ => Err(invalid()),
     }
 }
+/// 역할 또는 권한 행을 공통 목록 항목으로 바꾸어 서비스 범위와 리비전을 함께 전달한다.
 fn entry(r: PgRow) -> CatalogEntry {
     CatalogEntry {
         id: r.get("id"),
@@ -18,6 +22,7 @@ fn entry(r: PgRow) -> CatalogEntry {
         revision: r.get("revision"),
     }
 }
+/// 지정한 종류의 테이블에서 해당 ID의 정의 한 건을 읽는다. 역할에는 서비스 ID가 없다.
 async fn get(conn: &mut PgConnection, k: CatalogKind, target: i64) -> Result<CatalogEntry, Status> {
     sqlx::query(if k==CatalogKind::Role { "SELECT id,code,name,is_active,is_system,NULL::bigint AS service_id,revision FROM roles WHERE id=$1" } else { "SELECT id,code,name,is_active,is_system,service_id,revision FROM permissions WHERE id=$1" })
         .bind(id(target)?)
@@ -27,6 +32,7 @@ async fn get(conn: &mut PgConnection, k: CatalogKind, target: i64) -> Result<Cat
         .map(entry)
         .ok_or_else(missing)
 }
+/// 접근 관리 권한을 확인한 뒤 역할이나 권한 정의를 ID 커서 이후부터 조회한다.
 pub(super) async fn list_catalog(
     d: &AccountDirectory,
     req: Request<CatalogQuery>,
@@ -48,6 +54,7 @@ pub(super) async fn list_catalog(
     s.finish(catalog_page(rows)).await
 }
 
+/// 서비스 존재 여부를 확인하고 해당 서비스 ID에 귀속된 권한만 활성·비활성 여부와 함께 페이지로 반환한다.
 pub(super) async fn list_service_permissions(
     d: &AccountDirectory,
     req: Request<ServicePermissionsQuery>,
@@ -74,6 +81,7 @@ pub(super) async fn list_service_permissions(
     s.finish(catalog_page(rows)).await
 }
 
+/// DB 행을 역할·권한 응답으로 변환하고 다음 페이지가 있으면 마지막 ID를 커서에 넣는다.
 fn catalog_page(rows: Vec<PgRow>) -> CatalogPage {
     let mut items = rows.into_iter().map(entry).collect();
     let next_after_id = page(&mut items, |r| r.id);
@@ -82,6 +90,7 @@ fn catalog_page(rows: Vec<PgRow>) -> CatalogPage {
         next_after_id,
     }
 }
+/// 접근 관리자에게 주어진 종류와 식별자에 해당하는 정의 한 건을 반환한다.
 pub(super) async fn get_catalog(
     d: &AccountDirectory,
     req: Request<CatalogTarget>,
@@ -91,6 +100,7 @@ pub(super) async fn get_catalog(
     let item = get(&mut s.tx, kind(q.kind)?, q.id).await?;
     s.finish(item).await
 }
+/// 역할·권한 코드의 길이와 문자 규칙, 해당 서비스의 네임스페이스를 검사해 시스템 또는 다른 서비스의 코드를 사칭할 수 없게 한다.
 fn valid_code(code: &str, k: CatalogKind, service: Option<i64>) -> bool {
     let max = if k == CatalogKind::Role { 64 } else { 128 };
     !code.is_empty()
@@ -111,6 +121,7 @@ fn valid_code(code: &str, k: CatalogKind, service: Option<i64>) -> bool {
             }
         }
 }
+/// 사용자 정의 역할·권한을 등록하거나 기대 리비전에 맞는 기존 정의를 수정하고 감사 기록을 남긴다. 시스템 정의의 수정은 거부한다.
 pub(super) async fn save_catalog(
     d: &AccountDirectory,
     req: Request<CatalogChange>,
@@ -184,6 +195,7 @@ pub(super) async fn save_catalog(
     .await?;
     s.finish(item).await
 }
+/// 역할 리비전을 확인한 뒤 연결을 생성·삭제한다. 행이 실제로 변경될 때만 역할 리비전과 감사 이력을 갱신한다.
 pub(super) async fn bind_role_permission(
     d: &AccountDirectory,
     req: Request<RoleBinding>,
@@ -231,6 +243,7 @@ pub(super) async fn bind_role_permission(
     let item = get(&mut s.tx, CatalogKind::Role, role.id).await?;
     s.finish(item).await
 }
+/// 요청자가 지정한 역할에 연결된 권한 정의만 권한 ID 순서로 반환한다.
 pub(super) async fn list_role_permissions(
     d: &AccountDirectory,
     req: Request<RolePageRequest>,
@@ -247,6 +260,7 @@ pub(super) async fn list_role_permissions(
     })
     .await
 }
+/// 활성 계정의 유효기간 내 역할 권한과 직접 지정을 함께 계산한다. 직접 ALLOW·DENY가 역할 상속보다 우선한다.
 pub(super) async fn effective_permissions(
     d: &AccountDirectory,
     req: Request<UserPageRequest>,
@@ -285,6 +299,7 @@ pub(super) async fn effective_permissions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 사용자 정의 권한이 시스템 예약 이름이나 다른 서비스의 접두사를 사용할 수 없는지 코드 검증 함수를 검사한다.
     #[test]
     fn custom_permission_names_cannot_claim_system_or_other_service_names() {
         assert!(valid_code(

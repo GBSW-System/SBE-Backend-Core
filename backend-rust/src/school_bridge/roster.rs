@@ -1,5 +1,8 @@
+//! 서비스별 학급 열람 범위를 버전으로 관리하고 기준 명단과 이후 변경 내역을 나누어 조회한다.
+
 use super::*;
 
+/// 서비스의 학급 승인 버전을 읽는다. 승인 수정 시에는 행을 배타적으로 잠그고 조회 시에는 공유 잠금을 사용한다.
 pub(super) async fn grant_revision(
     db: &mut PgConnection,
     id: i64,
@@ -17,6 +20,7 @@ pub(super) async fn grant_revision(
         .map_err(db_error)?
         .ok_or_else(|| Status::not_found("서비스를 찾을 수 없습니다."))
 }
+/// 예상 버전이 맞을 때 학급 승인을 갱신한다. 승인 목록이 실제로 달라지면 기존 스냅샷을 폐기하고 버전을 올린다.
 pub(super) async fn edit_scope(db: &mut PgConnection, r: &RosterScope) -> Result<i64, Status> {
     let expected = r
         .expected_revision
@@ -59,6 +63,8 @@ pub(super) async fn edit_scope(db: &mut PgConnection, r: &RosterScope) -> Result
         .bind(r.service_id).fetch_one(db).await.map_err(db_error)
 }
 
+/// 승인된 학급에 재학 중인 학생을 기준 시점에 고정하고, 새 변경 내역을 읽을 커서를 함께 발급한다.
+/// 서비스와 변경 커서가 같고 유효 기간이 충분한 스냅샷은 다시 사용한다.
 pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<Snapshot, Status> {
     let approved: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM service_roster_scopes WHERE service_id=$1)")
@@ -77,6 +83,7 @@ pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<Snapsho
     .execute(&mut *db)
     .await
     .map_err(db_error)?;
+    // 학적 변경 트랜잭션이 끝날 때까지 공유 잠금이 대기하므로 기준 명단과 변경 내역 사이에 공백이 생기지 않는다.
     let watermark = sqlx::query_scalar::<_, i64>(
         "SELECT cursor_value FROM roster_stream_clock WHERE singleton FOR SHARE",
     )
@@ -113,6 +120,7 @@ pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<Snapsho
     })
 }
 
+/// DB에서 읽은 명단 한 행이다. 조회 범위를 벗어난 학적은 개인 정보 필드가 비어 있는 제거 항목으로 전달된다.
 #[derive(sqlx::FromRow)]
 struct Row {
     cursor_value: i64,
@@ -125,6 +133,7 @@ struct Row {
     status: Option<String>,
     visible: bool,
 }
+/// 커서가 0 이상이고 페이지 크기가 1~100인지 확인해 SQL 조회에 사용할 정수 크기로 변환한다.
 fn limit(after: i64, limit: i32) -> Result<i64, Status> {
     if after < 0 || !(1..=100).contains(&limit) {
         return Err(Status::invalid_argument(
@@ -133,6 +142,8 @@ fn limit(after: i64, limit: i32) -> Result<i64, Status> {
     }
     Ok(i64::from(limit))
 }
+/// 한 행을 더 읽은 결과에서 다음 페이지 유무를 구하고 `visible`에 따라 갱신 또는 제거 항목을 만든다.
+/// 마지막 페이지에서는 조회한 끝 지점까지 커서를 전진시켜 필터링된 항목을 반복해서 읽지 않게 한다.
 fn page(mut rows: Vec<Row>, limit: i64, done: i64) -> RosterPage {
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
@@ -160,6 +171,8 @@ fn page(mut rows: Vec<Row>, limit: i64, done: i64) -> RosterPage {
         has_more,
     }
 }
+/// 서비스 소유, 만료 시각, 학급 승인 버전을 확인한 뒤 스냅샷 행 또는 변경 내역을 반환한다.
+/// 스냅샷 목록은 학적 ID를, 변경 내역은 스냅샷 생성 시점부터 현재까지의 변경 커서를 사용한다.
 pub(super) async fn read(
     db: &mut PgConnection,
     service: i64,
@@ -197,6 +210,7 @@ pub(super) async fn read(
         .map_err(db_error)?;
     Ok(page(rows, n, head))
 }
+/// 서울 날짜 기준으로 현재 학년도에 속하고 지정한 학급에 재학 중인 학생을 학적 ID 순으로 조회한다.
 pub(super) async fn class_page(
     db: &mut PgConnection,
     class: i64,

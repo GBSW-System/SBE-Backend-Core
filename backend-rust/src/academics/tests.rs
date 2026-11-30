@@ -1,8 +1,11 @@
+//! 학사 등록에서 전학·휴학까지의 변경 순서와 이력·아웃박스가 같은 트랜잭션에서 유지되는지 확인한다.
+
 use super::*;
 use serde_json::json;
 use sqlx::PgPool;
 use tonic::Code;
 
+/// 지정한 Bearer 세션을 메타데이터에 붙여 실제 핸들러가 읽는 형태의 gRPC 요청을 만든다.
 fn request<T>(body: T, bearer: &str) -> Request<T> {
     let mut request = Request::new(body);
     request
@@ -12,6 +15,7 @@ fn request<T>(body: T, bearer: &str) -> Request<T> {
 }
 
 const MANAGER: &str = "fixture-academic-manager";
+/// 학사 관리 권한과 로그인 세션을 준비하고 같은 테스트 DB를 사용하는 학사 핸들러를 반환한다.
 async fn manager(pool: &PgPool) -> anyhow::Result<Academics> {
     sqlx::raw_sql("INSERT INTO users (id,name,account_type,status) VALUES(9000,'담당자','OFFICIAL','ACTIVE');
         INSERT INTO user_sessions(user_id,token_hash,expires_at) VALUES(9000,sha256('fixture-academic-manager'::bytea),now()+interval '1 hour');
@@ -19,6 +23,7 @@ async fn manager(pool: &PgPool) -> anyhow::Result<Academics> {
         .execute(pool).await?;
     Ok(Academics::new(Database::from_pool(pool.clone())))
 }
+/// 사용자 유형과 프로필 번호를 지정해 학생이나 교사를 만들고 배정에 쓸 ID를 얻는다.
 async fn create_user(api: &Academics, kind: &str, number: &str) -> anyhow::Result<i64> {
     Ok(api
         .create_user(request(
@@ -33,6 +38,7 @@ async fn create_user(api: &Academics, kind: &str, number: &str) -> anyhow::Resul
         .into_inner()
         .id)
 }
+/// 학생·학급·기대 리비전·효력일로 학급 배정 요청을 만든다.
 fn set(student_id: i64, class_id: i64, expected: i64, day: &str) -> Request<SetPlacementRequest> {
     request(
         SetPlacementRequest {
@@ -46,6 +52,7 @@ fn set(student_id: i64, class_id: i64, expected: i64, day: &str) -> Request<SetP
         MANAGER,
     )
 }
+/// 학년도와 학생 및 두 학급을 준비해 학급 이동 전후를 비교할 식별자를 반환한다.
 async fn school(api: &Academics) -> anyhow::Result<(i64, i64, i64)> {
     let student = create_user(api, "STUDENT", "fixture-student").await?;
     let teacher = create_user(api, "TEACHER", "fixture-teacher").await?;
@@ -75,6 +82,7 @@ async fn school(api: &Academics) -> anyhow::Result<(i64, i64, i64)> {
     Ok((student, a, b))
 }
 
+/// 학생을 다른 반으로 이동했을 때 배정 이력이 리비전 순서로 쌓이고 이벤트에 필요한 정보만 남는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn student_moves_append_ordered_history_and_minimal_events(
     pool: PgPool,
@@ -176,6 +184,7 @@ async fn student_moves_append_ordered_history_and_minimal_events(
     Ok(())
 }
 
+/// 학기 기간이 겹치거나 학급 참조가 잘못된 등록 요청이 거부되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn overlapping_semesters_and_invalid_class_references_fail(
     pool: PgPool,
@@ -241,6 +250,7 @@ async fn overlapping_semesters_and_invalid_class_references_fail(
     Ok(())
 }
 
+/// 경쟁하는 최초 배정이 중복 생성되지 않고 아웃박스 기록 실패 시 학적도 롤백되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn concurrent_first_placement_and_outbox_rollback(pool: PgPool) -> anyhow::Result<()> {
     let api = manager(&pool).await?;
@@ -269,6 +279,7 @@ async fn concurrent_first_placement_and_outbox_rollback(pool: PgPool) -> anyhow:
     Ok(())
 }
 
+/// 효력일을 알 수 없는 기존 배정이 마이그레이션 후에도 그 날짜를 비워 둔 채 이력으로 보존되는지 확인한다.
 #[sqlx::test(migrations = false)]
 async fn migration_keeps_legacy_placement_with_unknown_effective_date(
     pool: PgPool,
@@ -299,6 +310,7 @@ async fn migration_keeps_legacy_placement_with_unknown_effective_date(
     Ok(())
 }
 
+/// 휴학·복학 등 상태 변경과 학급 이동이 같은 재학 리비전을 공유해 오래된 요청이 적용되지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn enrollment_status_and_transfer_share_one_revision_chain(
     pool: PgPool,

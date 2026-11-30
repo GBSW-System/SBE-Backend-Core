@@ -1,11 +1,15 @@
+//! 학년도·학기·학급·부서·동아리를 같은 조회 형식으로 제공하고, 종류별 제약을 확인한 뒤 수정한다.
+
 use super::*;
 
+/// 요청의 정수 코드를 학사 목록 종류로 바꾸며 지정하지 않은 종류는 거부한다.
 fn kind(code: i32) -> Result<SchoolCatalog, Status> {
     SchoolCatalog::try_from(code)
         .ok()
         .filter(|c| *c != SchoolCatalog::Unspecified)
         .ok_or_else(invalid)
 }
+/// 단건, 커서 목록, 현재 학년도·학기 조회를 구분한다. 목록 요청은 ID 순서로 다음 페이지를 계산한다.
 pub(super) async fn read(db: &mut PgConnection, r: SchoolCatalogRead) -> Result<Value, Status> {
     let c = kind(r.catalog)?;
     if r.after_id < 0 || r.year.is_some_and(|y| !(1..=9999).contains(&y)) {
@@ -37,6 +41,7 @@ pub(super) async fn read(db: &mut PgConnection, r: SchoolCatalogRead) -> Result<
         },
     ))
 }
+/// 목록 종류와 식별자로 공통 학사 뷰에서 항목 하나를 읽는다. 결과가 없으면 조회 오류를 반환한다.
 async fn item(db: &mut PgConnection, c: SchoolCatalog, id: i64) -> Result<Value, Status> {
     sqlx::query_scalar("SELECT value FROM academic_catalog WHERE catalog=$1 AND id=$2")
         .bind(c.as_str_name())
@@ -46,6 +51,7 @@ async fn item(db: &mut PgConnection, c: SchoolCatalog, id: i64) -> Result<Value,
         .map_err(error)?
         .ok_or_else(missing)
 }
+/// JSON의 필수 문자열을 읽고 공백을 제거한 값의 길이와 제어 문자를 검사한다.
 fn text<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, Status> {
     v[key]
         .as_str()
@@ -53,6 +59,7 @@ fn text<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, Status> {
         .filter(|s| !s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control))
         .ok_or_else(invalid)
 }
+/// 키가 없거나 값이 JSON null이면 값 없음을 반환하고, 문자열은 필수 텍스트와 동일하게 검사한다.
 fn optional_text<'a>(v: &'a Value, key: &str, max: usize) -> Result<Option<&'a str>, Status> {
     if v[key].is_null() {
         Ok(None)
@@ -60,6 +67,7 @@ fn optional_text<'a>(v: &'a Value, key: &str, max: usize) -> Result<Option<&'a s
         text(v, key, max).map(Some)
     }
 }
+/// 참조 필드가 없거나 null이면 생략하고, 값이 있으면 양수 정수인지 확인한다.
 fn optional_id(v: &Value, key: &str) -> Result<Option<i64>, Status> {
     if v[key].is_null() {
         Ok(None)
@@ -71,6 +79,7 @@ fn optional_id(v: &Value, key: &str) -> Result<Option<i64>, Status> {
             .map(Some)
     }
 }
+/// 담임·지도 교사로 지정한 ID의 활성 교사 프로필을 공유 잠금으로 확인한다.
 async fn teacher(db: &mut PgConnection, id: Option<i64>) -> Result<(), Status> {
     if let Some(id) = id {
         sqlx::query("SELECT t.user_id FROM teacher_profiles t JOIN users u ON u.id=t.user_id WHERE t.user_id=$1 AND u.account_type='TEACHER' AND u.status='ACTIVE' FOR SHARE OF t,u")
@@ -78,6 +87,7 @@ async fn teacher(db: &mut PgConnection, id: Option<i64>) -> Result<(), Status> {
     }
     Ok(())
 }
+/// 자료 종류에 허용된 필드와 기대 리비전을 확인한 뒤 해당 저장 경로로 전달한다. 저장된 행을 다시 읽어 반환한다.
 pub(super) async fn save(db: &mut PgConnection, r: SchoolCatalogWrite) -> Result<Value, Status> {
     use SchoolCatalog::*;
     let c = kind(r.catalog)?;
@@ -146,6 +156,7 @@ pub(super) async fn save(db: &mut PgConnection, r: SchoolCatalogWrite) -> Result
     };
     item(db, c, id).await
 }
+/// 학년도와 학기의 날짜 범위 및 상태를 갱신한다. 학년도 밖으로 벗어나는 학기나 기존 학적, 겹치는 기간은 거부한다.
 async fn period(
     db: &mut PgConnection,
     c: SchoolCatalog,
@@ -203,6 +214,7 @@ async fn period(
             .fetch_optional(db).await.map_err(error)?.ok_or_else(conflict)
     }
 }
+/// 부서 또는 동아리를 등록·수정한다. 기존 자료는 기대 리비전을 조건에 넣어 동시 변경을 감지한다.
 async fn organization(
     db: &mut PgConnection,
     c: SchoolCatalog,

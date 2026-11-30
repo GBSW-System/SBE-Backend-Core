@@ -1,20 +1,26 @@
+//! 격리된 운영 데이터로 서비스 카탈로그 변경, 작업 재처리, 감사와 서비스 인증의 경계를 확인한다.
+
 use super::*;
 use sqlx::PgPool;
 use tonic::Code;
 
+/// 요청 본문에 테스트용 호출자의 인증 메타데이터를 붙인다.
 fn request<T>(input: T, token: &str) -> Request<T> {
     let mut req = Request::new(input);
     req.metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     req
 }
+/// 운영 테스트의 관리자 세션으로 호출할 gRPC 요청을 만든다.
 fn admin<T>(input: T) -> Request<T> {
     request(input, "ops-test")
 }
+/// 대상 서비스를 식별하는 단일 ID 요청을 구성한다.
 fn key(id: i64) -> ServiceKey {
     ServiceKey { service_id: id }
 }
 
+/// 의존성 교체, 설정 스키마·플래그, 점검 상태와 계정 토큰 교체가 권한·리비전 제약을 지키는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("ops"))]
 async fn dependencies_schema_flags_windows_and_rotation(pool: PgPool) -> anyhow::Result<()> {
     let ops = Operations::new(Database::from_pool(pool.clone()));
@@ -202,6 +208,7 @@ async fn dependencies_schema_flags_windows_and_rotation(pool: PgPool) -> anyhow:
     Ok(())
 }
 
+/// 서비스 소유 범위와 같은 실패에 대한 재처리 멱등성을 검사하고 일반 감사와 개인정보 접근 감사의 권한을 구분한다.
 #[sqlx::test(migrations = "./migrations", fixtures("ops"))]
 async fn jobs_redrive_is_scoped_and_idempotent_and_audit_is_separate(
     pool: PgPool,
@@ -309,6 +316,7 @@ async fn jobs_redrive_is_scoped_and_idempotent_and_audit_is_separate(
     Ok(())
 }
 
+/// 자기 구독 조회가 서비스 토큰의 소유자와 범위에 따라 결과를 제한하는지 확인한다.
 #[sqlx::test(migrations = "./migrations", fixtures("ops"))]
 async fn own_subscriptions_derive_service_from_scoped_credential(
     pool: PgPool,

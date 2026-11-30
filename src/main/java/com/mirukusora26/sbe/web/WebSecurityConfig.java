@@ -20,8 +20,16 @@ import java.util.stream.Stream;
 
 import static org.springframework.security.config.Customizer.withDefaults;
 
+/** 공개 HTTP 경로가 Rust에서 자격 증명을 검사받도록 Spring Security 경로 규칙을 구성한다. */
 @Configuration
 public class WebSecurityConfig {
+    /**
+     * 등록된 API의 메서드와 경로를 조합하고 지정된 변경 요청만 CSRF 검사에서 제외한다.
+     *
+     * @param http HTTP 보안 필터를 구성하는 빌더
+     * @return 게이트웨이에 적용할 Spring Security 필터 체인
+     * @throws Exception Spring Security 필터 체인을 구성할 수 없는 경우
+     */
     @Bean
     SecurityFilterChain webSecurity(HttpSecurity http) throws Exception {
         var paths = PathPatternRequestMatcher.withDefaults();

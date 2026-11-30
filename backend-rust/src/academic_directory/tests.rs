@@ -1,7 +1,10 @@
+//! 과거 명단 접근 범위, 입학 미리보기·재실행, 동아리 승인과 기존 자료의 마이그레이션을 DB에서 검증한다.
+
 use super::*;
 use crate::{academics::placements::place, rpc::academics::SetPlacementRequest};
 use sqlx::PgPool;
 use tonic::Code;
+/// 날짜별 명단과 동아리 권한을 비교할 학생·교사·학년도·학급을 테스트 DB에 준비한다.
 async fn school(pool: &PgPool) -> anyhow::Result<()> {
     sqlx::raw_sql("INSERT INTO users(id,name,account_type,status) VALUES
         (7001,'교사','TEACHER','ACTIVE'),(7002,'학생','STUDENT','ACTIVE'),(7003,'다른 학생','STUDENT','ACTIVE');
@@ -12,6 +15,7 @@ async fn school(pool: &PgPool) -> anyhow::Result<()> {
         .execute(pool).await?;
     Ok(())
 }
+/// 지정한 효력일과 기대 리비전으로 테스트 학생의 학급 배정 요청을 만든다.
 fn move_to(class_id: i64, revision: i64, date: &str) -> SetPlacementRequest {
     SetPlacementRequest {
         student_id: 7002,
@@ -22,6 +26,7 @@ fn move_to(class_id: i64, revision: i64, date: &str) -> SetPlacementRequest {
         effective_date: date.into(),
     }
 }
+/// 날짜와 학급을 지정해 당시 재학 중인 학생을 조회할 명단 요청을 만든다.
 fn roster(class: i64, date: &str) -> DirectoryRosterRequest {
     DirectoryRosterRequest {
         class_id: class,
@@ -29,6 +34,7 @@ fn roster(class: i64, date: &str) -> DirectoryRosterRequest {
         after_student_id: 0,
     }
 }
+/// 학급 이동 전후의 명단과 정정 이력이 기준일에 맞고, 권한 없는 사용자가 다른 학급을 열람할 수 없는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn historical_roster_and_correction_are_scoped(pool: PgPool) -> anyhow::Result<()> {
     school(&pool).await?;
@@ -128,11 +134,13 @@ async fn historical_roster_and_correction_are_scoped(pool: PgPool) -> anyhow::Re
     tx.commit().await?;
     Ok(())
 }
+/// 입학 미리보기에서 재사용할 신입생 이름·학번·학급의 JSON 요청을 만든다.
 fn intake() -> Value {
     json!({"kind":"INTAKE","year":2024,"entries":[
         {"name":"신입","profileNumber":"intake-4","classId":101,"studentNumber":5,"expectedRevision":0,"effectiveDate":"2024-03-01"},
         {"studentId":7003,"classId":102,"studentNumber":6,"expectedRevision":0,"effectiveDate":"2024-03-01"}]})
 }
+/// 미리보기에서 학생이 등록되지 않고, 기준 변경 뒤의 적용은 거부되며, 성공한 배치의 재요청은 같은 결과를 반환하는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn batch_preview_and_stale_apply_roll_back_then_replay(pool: PgPool) -> anyhow::Result<()> {
     school(&pool).await?;
@@ -175,6 +183,7 @@ async fn batch_preview_and_stale_apply_roll_back_then_replay(pool: PgPool) -> an
     tx.commit().await?;
     Ok(())
 }
+/// 동아리 신청·승인의 권한 범위와 기준 정보 수정 시 기대 리비전 검사를 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn club_approval_scope_and_catalog_versions(pool: PgPool) -> anyhow::Result<()> {
     school(&pool).await?;
@@ -280,6 +289,7 @@ async fn club_approval_scope_and_catalog_versions(pool: PgPool) -> anyhow::Resul
     Ok(())
 }
 
+/// 기존 동아리의 알려진 가입·탈퇴 날짜와 등록된 식별자가 마이그레이션 뒤에도 유지되는지 확인한다.
 #[sqlx::test(migrations = false)]
 async fn migration_retains_known_club_dates_and_existing_identifiers(
     pool: PgPool,

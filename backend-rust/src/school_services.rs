@@ -1,3 +1,5 @@
+//! 교내 서비스의 등록과 활성 상태, 필수 의존 관계, 서브 백엔드의 서비스 계정 발급·회수를 관리한다.
+
 use crate::database::Database;
 use crate::security_support::{bearer_hash, require_global};
 use crate::rpc::services::{
@@ -16,6 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MANAGE: &str = "core.services.manage";
+/// 관리자가 서비스 계정에 부여할 수 있는 작업 이름이다. DB에서는 `service-account.` 접두사를 붙여 권한을 찾는다.
 pub(crate) const SCOPES: &[&str] = &[
     "configuration.read",
     "events.consume",
@@ -34,15 +37,18 @@ pub(crate) const SCOPES: &[&str] = &[
     "oj.manage",
 ];
 
+/// 서비스 관리 gRPC 요청과 서비스 계정의 자체 설정 조회에 사용하는 DB 핸들러다.
 pub(crate) struct SchoolServices {
     db: Database,
 }
 
 impl SchoolServices {
+    /// 코어 DB를 공유하는 서비스 관리 핸들러를 만든다.
     pub(crate) fn new(db: Database) -> Self {
         Self { db }
     }
 
+    /// 관리자의 세션과 `core.services.manage` 권한을 확인한 뒤 트랜잭션, 작업자 ID와 요청 ID를 반환한다.
     async fn admin(
         &self,
         metadata: &MetadataMap,
@@ -54,11 +60,13 @@ impl SchoolServices {
     }
 }
 
+/// DB 오류는 서버에 기록하고 서비스 관리 호출자에게 공통 gRPC 오류를 보낸다.
 fn db_error(err: sqlx::Error) -> Status {
     telemetry::log_db_error("service.registry", None, None, &err);
     Status::internal("서비스 관리 요청을 처리할 수 없습니다.")
 }
 
+/// 임의의 32바이트로 서비스 토큰 원문과 SHA-256 해시를 만든다. 발급 응답에는 원문을, 저장소에는 해시를 사용한다.
 pub(crate) fn new_credential() -> Result<(String, [u8; 32]), Status> {
     let mut random = Zeroizing::new([0u8; 32]);
     SysRng
@@ -69,10 +77,12 @@ pub(crate) fn new_credential() -> Result<(String, [u8; 32]), Status> {
     Ok((access_token, hash.into()))
 }
 
+/// 이름이 공백으로만 되어 있거나 NUL 문자를 포함하거나 100자를 넘으면 거절한다.
 fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 100 && !name.contains('\0')
 }
 
+/// 요청 대상의 ID가 양수인지 검사한다.
 fn positive(id: i64) -> Result<(), Status> {
     if id <= 0 {
         return Err(Status::invalid_argument("ID는 양수여야 합니다."));
@@ -80,6 +90,7 @@ fn positive(id: i64) -> Result<(), Status> {
     Ok(())
 }
 
+/// 서비스 상태와 생명주기 버전, ID 순으로 정렬된 필수 의존 서비스 목록을 조회한다.
 async fn info(db: &mut PgConnection, id: i64) -> Result<ServiceInfo, Status> {
     let (code, name, status, revision, required_service_ids) = sqlx::query_as(
         "SELECT code::text,name::text,status::text,lifecycle_revision,
@@ -102,6 +113,7 @@ async fn info(db: &mut PgConnection, id: i64) -> Result<ServiceInfo, Status> {
 }
 
 // 작업자·대상·요청 ID를 저장한다. 계정의 원본 자격 증명이나 해시는 감사 데이터에 넣지 않는다.
+/// 관리 작업의 요청 ID와 서비스, 작업자 및 세부 정보를 감사 로그에 저장한다.
 pub(crate) async fn record(
     db: &mut PgConnection,
     actor: i64,
@@ -128,6 +140,7 @@ pub(crate) async fn record(
 }
 
 // 서비스 자격 증명으로 인증한다. 소유 서비스와 함께 잠가 비활성화·계정 회수와 직렬화한다.
+/// 토큰과 요청 범위를 검증하고 자원 조회 범위를 제한할 소유 서비스 ID를 반환한다.
 pub(crate) async fn require_service(
     db: &mut PgConnection,
     hash: &[u8; 32],
@@ -136,13 +149,17 @@ pub(crate) async fn require_service(
     Ok(require_service_account(db, hash, scope).await?.service_id)
 }
 
+/// 서비스 계정 인증 당시의 소유 서비스와 계정 ID, 자격 증명 및 서비스 상태의 버전을 담는다.
 pub(crate) struct ServiceCredential {
     pub(crate) service_id: i64,
     pub(crate) account_id: i64,
+    /// 토큰 교체·회수를 구별하는 계정 버전이다.
     pub(crate) credential_revision: i64,
+    /// 서비스 활성 상태가 변경되었는지 판별할 때 사용할 버전이다.
     pub(crate) lifecycle_revision: i64,
 }
 
+/// 활성 서비스·계정에 공유 잠금을 걸고 요청 범위에 해당하는 시스템 권한이 현재 부여됐는지 확인한다.
 pub(crate) async fn require_service_account(
     db: &mut PgConnection,
     hash: &[u8; 32],
@@ -180,6 +197,7 @@ pub(crate) async fn require_service_account(
 
 #[tonic::async_trait]
 impl SchoolServicesApi for SchoolServices {
+    /// 서비스 코드와 필수 의존 대상을 검증하고 비활성 서비스 및 의존 관계를 감사 기록과 함께 저장한다.
     async fn register_service(
         &self,
         request: Request<RegisterServiceRequest>,
@@ -256,6 +274,7 @@ impl SchoolServicesApi for SchoolServices {
         Ok(Response::new(result))
     }
 
+    /// 서비스 관리 권한을 확인해 지정한 서비스의 등록 정보와 필수 의존 서비스를 반환한다.
     async fn get_service(
         &self,
         request: Request<ServiceId>,
@@ -268,6 +287,8 @@ impl SchoolServicesApi for SchoolServices {
         Ok(Response::new(service))
     }
 
+    /// 예상 버전을 확인하고 필수 의존 관계를 유지할 수 있을 때 활성 상태를 변경한다.
+    /// 활성화에는 필수 의존 서비스가 먼저 활성 상태여야 하며, 비활성화에는 이 서비스를 필요로 하는 활성 서비스가 없어야 한다.
     async fn set_service_status(
         &self,
         request: Request<SetServiceStatusRequest>,
@@ -346,6 +367,7 @@ impl SchoolServicesApi for SchoolServices {
         Ok(Response::new(result))
     }
 
+    /// 활성 서비스에 허용된 범위의 계정을 만들고 권한과 토큰 해시를 저장한 뒤 토큰 원문을 반환한다.
     async fn issue_service_account(
         &self,
         request: Request<IssueServiceAccountRequest>,
@@ -421,6 +443,7 @@ impl SchoolServicesApi for SchoolServices {
         }))
     }
 
+    /// 소유 서비스와 계정을 확인해 자격 증명을 폐기하고 이후 요청에서 기존 토큰을 사용할 수 없게 한다.
     async fn revoke_service_account(
         &self,
         request: Request<RevokeServiceAccountRequest>,
@@ -458,6 +481,7 @@ impl SchoolServicesApi for SchoolServices {
         Ok(Response::new(()))
     }
 
+    /// `configuration.read` 범위의 서비스 토큰으로 인증해 토큰 소유 서비스의 설정과 버전을 반환한다.
     async fn get_own_configuration(
         &self,
         request: Request<()>,

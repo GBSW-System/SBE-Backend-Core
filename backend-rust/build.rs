@@ -1,3 +1,6 @@
+//! 공유 Protobuf 계약이 바뀌면 Rust gRPC 서버 코드를 다시 생성하는 Cargo 빌드 스크립트다.
+
+/// Java와 공유하는 계약에서 서버 트레이트와 메시지를 생성한다. 계약 또는 마이그레이션 변경을 감지하도록 Cargo에 경로를 등록한다.
 fn main() -> std::io::Result<()> {
     // 공용 계약을 찾는다.
     let contracts = [

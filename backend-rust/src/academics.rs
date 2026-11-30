@@ -1,3 +1,5 @@
+//! 학사 프로필, 학년도·학기·학급 등록과 학생 배정 RPC를 처리한다. 호출자의 세션과 관리 권한은 DB 작업과 같은 트랜잭션에서 확인한다.
+
 use crate::{
     rpc::academics::{academics_server::Academics as AcademicRpc, *},
     database::Database,
@@ -13,10 +15,12 @@ mod tests;
 
 const MANAGE: &str = "core.academics.manage";
 
+/// 학생·교사 프로필과 학사 일정을 관리하고 배정 변경을 저장소에 위임하는 gRPC 서비스다.
 pub(crate) struct Academics {
     db: Database,
 }
 
+/// 식별자 중복, 동시 갱신 충돌, 없는 참조 대상을 각각 다른 gRPC 오류로 변환한다.
 fn db_error(error: sqlx::Error) -> Status {
     let code = error.as_database_error().and_then(|e| e.code());
     match code.as_deref() {
@@ -30,6 +34,7 @@ fn db_error(error: sqlx::Error) -> Status {
     }
 }
 
+/// 필수 이름이나 식별 문자열의 공백을 제거하고 비어 있지 않은지, 길이와 제어 문자가 허용되는지 검사한다.
 fn required_text(value: &str, max: usize) -> Result<&str, Status> {
     let value = value.trim();
     if value.is_empty() || value.chars().count() > max || value.chars().any(char::is_control) {
@@ -40,6 +45,7 @@ fn required_text(value: &str, max: usize) -> Result<&str, Status> {
     Ok(value)
 }
 
+/// 연·월·일 10자리 문자열을 달력상의 날짜로 파싱한다. 형식이나 날짜가 맞지 않으면 입력 오류를 돌려준다.
 pub(crate) fn date(s: &str) -> Result<NaiveDate, Status> {
     if s.len() != 10 {
         return Err(Status::invalid_argument("날짜는 YYYY-MM-DD 형식입니다."));
@@ -48,6 +54,7 @@ pub(crate) fn date(s: &str) -> Result<NaiveDate, Status> {
         .map_err(|_| Status::invalid_argument("잘못된 날짜입니다."))
 }
 
+/// 학사 기간의 두 날짜를 읽고 시작일이 종료일보다 앞서는지 확인한다.
 fn period(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Status> {
     let (start, end) = (date(start)?, date(end)?);
     if start >= end {
@@ -57,6 +64,7 @@ fn period(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Status> {
 }
 
 // 연도 번호가 다른 두 요청도 기간은 겹칠 수 있으므로 달력 변경 사이에서 잠금을 공유한다.
+/// 학년도 달력을 변경하는 트랜잭션끼리 공통 잠금을 잡고 다른 학년도의 기간과 겹치는지 확인한다.
 pub(crate) async fn validate_year_period(
     db: &mut sqlx::PgConnection,
     year: i32,
@@ -78,10 +86,12 @@ pub(crate) async fn validate_year_period(
 }
 
 impl Academics {
+    /// 학사업무 RPC에서 같은 연결 풀을 사용하도록 DB 핸들을 보관한다.
     pub(crate) fn new(db: Database) -> Self {
         Self { db }
     }
 
+    /// 학사 관리 권한이 있는 세션을 확인하고 변경에 쓸 트랜잭션과 작업자 ID를 돌려준다.
     async fn managed(
         &self,
         metadata: &MetadataMap,
@@ -97,6 +107,7 @@ impl Academics {
         Ok((tx, actor))
     }
 
+    /// 대상 사용자가 본인이거나 학사 관리 권한이 있을 때 조회용 트랜잭션을 반환한다.
     async fn reader(
         &self,
         metadata: &MetadataMap,
@@ -116,6 +127,7 @@ impl Academics {
 
 #[tonic::async_trait]
 impl AcademicRpc for Academics {
+    /// 학생 또는 교사의 계정과 그 유형에 맞는 프로필을 함께 등록하고 사용자 ID를 반환한다.
     async fn create_user(
         &self,
         request: Request<CreateUserRequest>,
@@ -154,6 +166,7 @@ impl AcademicRpc for Academics {
         Ok(Response::new(AcademicId { id }))
     }
 
+    /// 본인 또는 관리자가 지정한 학사 프로필에서 사용자 정보와 해당 유형의 학번·교번을 조회한다.
     async fn get_profile(
         &self,
         request: Request<ProfileRequest>,
@@ -188,6 +201,7 @@ impl AcademicRpc for Academics {
         }))
     }
 
+    /// 연도 번호와 기간을 검증한 뒤 다른 학년도와 기간이 겹치지 않도록 등록한다.
     async fn create_year(
         &self,
         request: Request<CreateYearRequest>,
@@ -212,6 +226,7 @@ impl AcademicRpc for Academics {
         }))
     }
 
+    /// 학년도 행을 잠그고 날짜가 해당 연도에 포함되며 다른 학기와 겹치지 않을 때 학기를 추가한다.
     async fn create_semester(
         &self,
         request: Request<CreateSemesterRequest>,
@@ -258,6 +273,7 @@ impl AcademicRpc for Academics {
         Ok(Response::new(AcademicId { id }))
     }
 
+    /// 학년·반 번호를 검증하고 담임이 지정됐다면 활성 교사인지 확인한 뒤 학급을 생성한다.
     async fn create_class(
         &self,
         request: Request<CreateClassRequest>,
@@ -287,6 +303,7 @@ impl AcademicRpc for Academics {
         Ok(Response::new(AcademicId { id }))
     }
 
+    /// 학사 관리자의 트랜잭션에서 학생을 학급에 배정하고 커밋된 재학 ID와 리비전을 반환한다.
     async fn set_placement(
         &self,
         request: Request<SetPlacementRequest>,
@@ -297,6 +314,7 @@ impl AcademicRpc for Academics {
         Ok(Response::new(result))
     }
 
+    /// 학생의 재학 상태를 갱신한다. 학급 이동과 동일한 리비전으로 동시 변경을 검사한다.
     async fn set_enrollment_status(
         &self,
         request: Request<SetEnrollmentStatusRequest>,
@@ -307,6 +325,7 @@ impl AcademicRpc for Academics {
         Ok(Response::new(result))
     }
 
+    /// 본인 또는 관리자가 지정한 학생의 학년도별 배정 이력을 커서로 나누어 반환한다.
     async fn list_placements(
         &self,
         request: Request<ListPlacementsRequest>,

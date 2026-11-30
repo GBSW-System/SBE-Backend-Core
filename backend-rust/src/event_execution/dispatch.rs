@@ -1,3 +1,5 @@
+//! 발행 대기 이벤트를 구독 서비스의 작업으로 전환하고 기한이 지난 작업 리스를 회수한다.
+
 use super::{CLASS_CHANGED, DELIVERY, retry};
 use crate::{database::Database, telemetry};
 use serde::{Deserialize, Serialize};
@@ -5,7 +7,7 @@ use sqlx::{Acquire, PgPool, types::Json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-// 발행자가 새 필드를 추가해도 허용한 식별자와 리비전만 외부 서비스에 전달한다.
+/// 학급 이동 이벤트 버전 1에서 작업 수신자에게 전달하는 허용 필드만 담는다.
 #[derive(Deserialize, Serialize)]
 struct ClassChanged {
     student_id: i64,
@@ -16,6 +18,7 @@ struct ClassChanged {
 }
 
 impl ClassChanged {
+    /// 학생과 학급 식별자·리비전은 양수인지, 학년도가 지원 범위에 드는지 확인한다.
     fn valid(&self) -> bool {
         self.student_id > 0
             && (0..=65535).contains(&self.academic_year)
@@ -25,6 +28,7 @@ impl ClassChanged {
     }
 }
 
+/// 작업으로 발행할 아웃박스 행의 ID, 이벤트 버전과 JSON 본문이다.
 #[derive(sqlx::FromRow)]
 struct Event {
     id: i64,
@@ -32,7 +36,7 @@ struct Event {
     payload: Json<serde_json::Value>,
 }
 
-// 구독자별 작업과 발행 완료를 한 트랜잭션에서 저장한다.
+/// 잠글 수 있는 발행 대기 행 한 건을 처리한다. 구독자별 작업 생성과 발행 표시를 함께 커밋하며 대상 행이 없으면 false를 반환한다.
 pub(super) async fn dispatch_one(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let event: Option<Event> = sqlx::query_as(
@@ -96,6 +100,7 @@ pub(super) async fn dispatch_one(pool: &PgPool) -> Result<bool, sqlx::Error> {
     Ok(true)
 }
 
+/// 기한이 지난 실행 작업 한 건을 잠가 리스 만료로 기록하고 재시도 정책을 적용한다. 처리할 행이 없으면 false다.
 pub(super) async fn expire_one(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let job: Option<i64> = sqlx::query_scalar(
@@ -111,6 +116,7 @@ pub(super) async fn expire_one(pool: &PgPool) -> Result<bool, sqlx::Error> {
     Ok(true)
 }
 
+/// 이벤트 발행과 리스 회수를 반복한다. 처리할 작업이 없으면 250ms 대기하고, 취소 신호가 오면 대기 중이거나 DB 작업 중이어도 루프를 끝낸다.
 pub async fn run(db: Database, stop: CancellationToken) {
     loop {
         if stop.is_cancelled() {

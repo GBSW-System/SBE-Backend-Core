@@ -1,5 +1,8 @@
+//! 서비스의 등록 정보, 의존 서비스, 계정, 점검 일정과 설정 스키마를 리비전 단위로 관리한다.
+
 use super::*;
 
+/// 커서보다 ID가 작은 서비스의 코드·상태·생명주기 리비전을 최신 ID부터 페이지로 읽는다.
 pub(super) async fn list_services(
     a: &mut Access<'_>,
     q: PageRequest,
@@ -27,6 +30,7 @@ pub(super) async fn list_services(
     })
 }
 
+/// 서비스 행을 잠그고 기대 리비전을 비교한 뒤 이름·설명, 새 리비전과 감사 기록을 함께 저장한다.
 pub(super) async fn update_metadata(
     a: &mut Access<'_>,
     q: MetadataChange,
@@ -56,6 +60,7 @@ pub(super) async fn update_metadata(
     })
 }
 
+/// 필수 의존 목록을 교체한다. 그래프 잠금 아래에서 자기 참조·순환과 활성 서비스가 비활성 서비스에 의존하는 경우를 거부한다.
 pub(super) async fn set_dependencies(
     a: &mut Access<'_>,
     mut q: DependencyChange,
@@ -93,6 +98,7 @@ pub(super) async fn set_dependencies(
             "필수 서비스가 비활성 상태입니다.",
         ));
     }
+    // 새 의존 서비스 중 하나를 출발점으로 기존 필수 간선을 따라가 자신에게 돌아오면 순환이다.
     let cyclic: bool = sqlx::query_scalar(
         "WITH RECURSIVE reachable(id) AS (
         SELECT unnest($2::bigint[]) UNION SELECT d.dependency_id FROM service_dependencies d
@@ -132,6 +138,7 @@ pub(super) async fn set_dependencies(
     })
 }
 
+/// 서비스별 계정과 해당 계정에 부여된 호출 범위를 읽고 다음 페이지 커서를 계산한다.
 pub(super) async fn list_accounts(
     a: &mut Access<'_>,
     q: ServicePageRequest,
@@ -150,6 +157,7 @@ pub(super) async fn list_accounts(
     })
 }
 
+/// 서비스 소유 계정을 잠그고 활성 상태와 기대 자격 리비전을 만족하는지 확인한다.
 async fn active_account(
     a: &mut Access<'_>,
     service_id: i64,
@@ -170,6 +178,7 @@ async fn active_account(
     Ok(())
 }
 
+/// 등록된 시스템 범위만 사용해 계정의 범위를 교체하고 자격 리비전과 감사 이력을 갱신한다.
 pub(super) async fn set_account_scopes(
     a: &mut Access<'_>,
     mut q: AccountScopeChange,
@@ -212,6 +221,7 @@ pub(super) async fn set_account_scopes(
     })
 }
 
+/// 새 토큰을 발급해 해시만 저장하고 자격 리비전을 증가시킨다. 평문 토큰은 발급 응답으로 전달한다.
 pub(super) async fn rotate_account(
     a: &mut Access<'_>,
     q: RotationRequest,
@@ -233,6 +243,7 @@ pub(super) async fn rotate_account(
     })
 }
 
+/// 서비스의 점검 기간·사유·상태·리비전을 ID 역순으로 조회한다.
 pub(super) async fn list_maintenance(
     a: &mut Access<'_>,
     q: ServicePageRequest,
@@ -249,6 +260,7 @@ pub(super) async fn list_maintenance(
     })
 }
 
+/// 종료 시각이 남아 있고 기존 유효한 점검과 겹치지 않는 일정을 등록한다. 최초 리비전과 일정 ID를 반환한다.
 pub(super) async fn schedule_maintenance(
     a: &mut Access<'_>,
     q: MaintenanceRequest,
@@ -273,6 +285,7 @@ pub(super) async fn schedule_maintenance(
     Ok(Revision { id, revision: 1 })
 }
 
+/// 점검 행을 잠가 리비전과 상태 전이를 확인한다. 시작 요청은 실제 점검 시간 안에서만 허용한다.
 pub(super) async fn change_maintenance(
     a: &mut Access<'_>,
     q: MaintenanceState,
@@ -309,6 +322,7 @@ pub(super) async fn change_maintenance(
     })
 }
 
+/// 서비스 활성 여부, 비활성 필수 의존 서비스 목록, 개별·공통 점검 여부를 조합해 준비 상태를 계산한다.
 pub(super) async fn get_readiness(
     a: &mut Access<'_>,
     q: ServiceKey,
@@ -328,6 +342,7 @@ pub(super) async fn get_readiness(
     })
 }
 
+/// 서비스의 설정 스키마 JSON과 그 스키마의 현재 리비전을 읽는다.
 pub(super) async fn get_schema(a: &mut Access<'_>, q: ServiceKey) -> Result<ConfigSchema, Status> {
     let (revision, schema_json) = sqlx::query_as(
         "SELECT schema_revision,configuration_schema::text FROM services WHERE id=$1",
@@ -343,6 +358,7 @@ pub(super) async fn get_schema(a: &mut Access<'_>, q: ServiceKey) -> Result<Conf
     })
 }
 
+/// 바이트 길이 제한을 검사한 뒤 입력 JSON이 객체일 때만 파싱한 값을 반환한다.
 fn object(raw: &str, max: usize) -> Result<Value, Status> {
     if raw.len() > max {
         return Err(invalid());
@@ -353,6 +369,7 @@ fn object(raw: &str, max: usize) -> Result<Value, Status> {
     }
     Ok(v)
 }
+/// 대상 서비스 행을 잠가 스키마 리비전을 확인하고 현재 설정과의 호환성을 검사한 뒤 변경 이력을 남긴다.
 pub(super) async fn set_schema(a: &mut Access<'_>, q: SchemaChange) -> Result<Revision, Status> {
     let schema = q
         .schema_json
@@ -398,6 +415,7 @@ pub(super) async fn set_schema(a: &mut Access<'_>, q: SchemaChange) -> Result<Re
         revision,
     })
 }
+/// 저장 후보를 현재 서비스 스키마로 검증한다. 이 호출은 설정값이나 리비전을 변경하지 않는다.
 pub(super) async fn validate_configuration(
     a: &mut Access<'_>,
     q: ValidationRequest,
@@ -414,6 +432,7 @@ pub(super) async fn validate_configuration(
     })
 }
 
+/// 대상 서비스의 플래그 코드·표시명·활성 상태와 리비전을 한 페이지로 읽는다.
 pub(super) async fn list_flags(
     a: &mut Access<'_>,
     q: ServicePageRequest,
@@ -430,6 +449,7 @@ pub(super) async fn list_flags(
     })
 }
 
+/// 기대 리비전 0이면 새 플래그를 생성하고 기존 항목이면 현재 리비전이 일치할 때만 갱신한다.
 pub(super) async fn set_flag(a: &mut Access<'_>, q: FlagChange) -> Result<Revision, Status> {
     if q.code.is_empty()
         || q.code.len() > 128

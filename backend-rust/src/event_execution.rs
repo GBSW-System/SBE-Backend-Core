@@ -1,3 +1,5 @@
+//! 서비스 계정이 작업을 예약·취소하거나 한 건씩 임대받아 처리 결과를 기록하는 gRPC 인터페이스다.
+
 mod dispatch;
 pub use dispatch::run;
 
@@ -19,15 +21,18 @@ pub(crate) const CLASS_CHANGED: &str = "academic.student.class_changed";
 const DELIVERY: &str = "school.event.delivery";
 const TASK: &str = "service.task";
 
+/// 구독 관리, 예약 작업, 작업자 임대를 같은 PostgreSQL 저장소에 연결하는 핸들러다.
 pub(crate) struct EventExecution {
     db: Database,
 }
 
+/// DB 오류의 종류를 서버에 기록하고 gRPC 호출자에게 작업 처리 실패를 알린다.
 fn db_error(error: sqlx::Error) -> Status {
     telemetry::log_db_error("event.execution", None, None, &error);
     Status::internal("작업을 처리할 수 없습니다.")
 }
 
+/// 요청의 작업 식별자가 양수인지 확인해 검증된 ID를 반환한다.
 fn job_id(id: i64) -> Result<i64, Status> {
     if id <= 0 {
         Err(Status::invalid_argument("작업 ID는 양수여야 합니다."))
@@ -36,6 +41,7 @@ fn job_id(id: i64) -> Result<i64, Status> {
     }
 }
 
+/// 작업 키와 멱등 키가 길이 제한을 지키고 영숫자 또는 허용한 구분자로만 구성되는지 검사한다.
 fn valid_key(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
@@ -43,15 +49,18 @@ fn valid_key(s: &str, max: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
 }
 
+/// 리스 소유권 검사에 사용할 SHA-256 해시를 패딩 없는 URL 안전 Base64로 인코딩한다.
 fn receipt_hash(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
 
 impl EventExecution {
+    /// RPC 핸들러가 사용할 DB 핸들을 받는다.
     pub(crate) fn new(db: Database) -> Self {
         Self { db }
     }
 
+    /// 호출자의 서비스 계정에 요청한 범위가 있는지 확인하고 트랜잭션과 소유 서비스 ID를 반환한다.
     async fn worker(
         &self,
         metadata: &tonic::metadata::MetadataMap,
@@ -63,6 +72,7 @@ impl EventExecution {
         Ok((tx, service))
     }
 
+    /// 작업 행을 잠근 뒤 영수증의 소유권과 만료 시각을 검사한다. 성공 응답은 완료와 소비 이력을, 실패 응답은 재시도 상태를 기록한다.
     async fn finish(
         &self,
         request: Request<JobReceipt>,
@@ -116,6 +126,7 @@ impl EventExecution {
     }
 }
 
+/// 해당 서비스의 작업만 행 잠금으로 확보하고 현재 상태를 읽는다. 예약 작업 전용 호출에서는 이벤트 전달 작업을 제외한다.
 async fn lock_job(
     db: &mut PgConnection,
     service: i64,
@@ -135,6 +146,7 @@ async fn lock_job(
     .ok_or_else(|| Status::not_found("작업을 찾을 수 없습니다."))
 }
 
+/// 실패·만료를 현재 시도 이력에 남기고 지수 백오프로 다음 시각을 산정한다. 시도를 모두 사용한 작업은 최종 실패로 보낸다.
 async fn retry(db: &mut PgConnection, id: i64, expired: bool) -> Result<(), sqlx::Error> {
     // 시도 횟수는 claim에서만 증가한다. 마지막 실패는 재예약하지 않는다.
     sqlx::query(
@@ -153,6 +165,7 @@ async fn retry(db: &mut PgConnection, id: i64, expired: bool) -> Result<(), sqlx
 
 #[tonic::async_trait]
 impl ExecutionRpc for EventExecution {
+    /// 서비스의 학급 변경 이벤트 구독을 설정한다. 해제 시 해당 구독에 남은 전달 작업을 취소해 기존 작업자의 리스도 끝낸다.
     async fn set_subscription(
         &self,
         request: Request<SetSubscriptionRequest>,
@@ -217,6 +230,7 @@ impl ExecutionRpc for EventExecution {
         Ok(Response::new(()))
     }
 
+    /// 예약 시각과 작업 키를 검증한다. 같은 서비스의 멱등 키로 같은 요청을 반복하면 같은 작업 ID를, 내용이 달라지면 충돌을 반환한다.
     async fn schedule_task(
         &self,
         request: Request<ScheduleTaskRequest>,
@@ -249,6 +263,7 @@ impl ExecutionRpc for EventExecution {
         Ok(Response::new(JobId { job_id: id }))
     }
 
+    /// 소유 서비스의 예약 작업을 취소하고 실행 중인 시도를 종료한다. 이미 취소한 요청을 반복해도 성공한다.
     async fn cancel_task(&self, request: Request<JobId>) -> Result<Response<()>, Status> {
         let (mut tx, service) = self.worker(request.metadata(), "jobs.schedule").await?;
         let id = job_id(request.get_ref().job_id)?;
@@ -269,6 +284,7 @@ impl ExecutionRpc for EventExecution {
         Ok(Response::new(()))
     }
 
+    /// 호출 서비스에서 지금 처리할 수 있는 작업 한 건에 리스를 발급한다. 작업이 없으면 응답의 job 필드를 비워 둔다.
     async fn claim_job(&self, request: Request<()>) -> Result<Response<ClaimJobResponse>, Status> {
         let (mut tx, service) = self.worker(request.metadata(), "events.consume").await?;
         let lease_token = Uuid::new_v4().to_string();
@@ -293,13 +309,16 @@ impl ExecutionRpc for EventExecution {
         }))
     }
 
+    /// 리스 영수증을 검사한 후 현재 작업과 시도를 성공으로 기록한다. 같은 리스의 완료 통보는 안전하게 반복할 수 있다.
     async fn ack_job(&self, request: Request<JobReceipt>) -> Result<Response<()>, Status> {
         self.finish(request, true).await
     }
+    /// 현재 리스 소유자가 보낸 실패를 기록하고 남은 시도 횟수에 따라 대기열 또는 최종 실패 상태로 옮긴다.
     async fn nack_job(&self, request: Request<JobReceipt>) -> Result<Response<()>, Status> {
         self.finish(request, false).await
     }
 
+    /// 소비 권한이 있는 호출자에게 자신이 소유한 작업의 상태, 시도 횟수와 실행 가능 시각을 반환한다.
     async fn get_job(&self, request: Request<JobId>) -> Result<Response<JobStatus>, Status> {
         let (mut tx, service) = self.worker(request.metadata(), "events.consume").await?;
         let id = job_id(request.get_ref().job_id)?;
@@ -319,6 +338,7 @@ impl ExecutionRpc for EventExecution {
     }
 }
 
+/// 작업 임대 SQL이 반환한 이벤트 식별 정보, 전달할 JSON, 시도 번호와 만료 시각이다.
 #[derive(sqlx::FromRow)]
 struct Claimed {
     id: i64,

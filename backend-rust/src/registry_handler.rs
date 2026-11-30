@@ -1,3 +1,5 @@
+//! 서비스 설정의 현재 값과 변경 이력을 제공하는 gRPC 핸들러. 읽기·쓰기 권한을 구분하고 DB의 리비전 충돌을 호출자에게 전달한다.
+
 use crate::database::{ConfigRestoreError, ConfigUpdateError};
 use crate::database::ConfigurationAction;
 use crate::database::{Database, ReadQuery, ReadResult};
@@ -10,16 +12,21 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 use crate::rpc::registry::service_registry_server::ServiceRegistry;
 
+/// 서비스 설정 RPC가 공유 DB 풀을 통해 권한, 현재 설정 및 이력에 접근하게 한다.
 pub struct RegistryHandler {
-    // 이 핸들러가 사용할 공용 DB 풀의 핸들이다.
+    /// 요청마다 연결을 새로 구성하지 않고 코어와 같은 SQLx 풀을 사용한다.
     db: Database,
 }
 
 impl RegistryHandler {
+    /// 서버가 이미 생성한 DB 핸들을 받아 서비스 설정 핸들러에 보관한다.
     pub fn new(db: Database) -> Self {
         Self { db }
     }
 
+    /// `metadata`의 세션으로 `service_id`의 읽기 권한을 확인한다.
+    /// `revision`을 생략하면 현재 값을, 번호를 지정하면 해당 이력을 반환한다.
+    /// SQL NULL이면 응답 필드를 생략하고, JSON null이면 문자열 `"null"`을 보낸다.
     async fn read_configuration(
         &self,
         metadata: &MetadataMap,
@@ -80,6 +87,11 @@ impl RegistryHandler {
             configuration_revision: row.configuration_revision,
         }))
     }
+    /// 호출자에게 이 서비스의 `action`을 허용하면 설정 변경 이력에 기록할 사용자 ID를 반환한다.
+    ///
+    /// # Errors
+    /// 무효한 세션은 `Unauthenticated`, 유효한 세션의 권한 부족은 `PermissionDenied`로 구분한다.
+    /// DB 조회 실패는 원래의 `request_id`와 함께 서버에 기록한다.
     async fn require_configuration_access(
         &self,
         metadata: &MetadataMap,
@@ -120,18 +132,19 @@ impl RegistryHandler {
     }
 }
 
-// .proto로부터 생성된 ServiceRegistry 트레이트의 메서드를 구현한다.
+/// Java 게이트웨이와 공유하는 Protobuf 계약의 각 RPC를 설정 조회·저장 동작에 연결한다.
 #[tonic::async_trait]
 impl ServiceRegistry for RegistryHandler {
+    /// 요청 메타데이터의 세션으로 대상 서비스의 현재 설정과 리비전을 읽는다.
     async fn get_service_configuration(
         &self,
         request: Request<GetServiceConfigurationRequest>,
     ) -> Result<Response<GetServiceConfigurationResponse>, Status> {
-        // 기존 RPC는 리비전을 지정하지 안으므로 현재 설정을 조회한다.
         self.read_configuration(request.metadata(), request.get_ref().service_id, None)
             .await
     }
 
+    /// 서비스 ID와 양의 리비전을 받아 당시 설정을 읽는다. 읽기 권한이 있어도 해당 리비전이 없으면 NotFound를 반환한다.
     async fn get_service_configuration_at_revision(
         &self,
         request: Request<GetServiceConfigurationAtRevisionRequest>,
@@ -142,6 +155,7 @@ impl ServiceRegistry for RegistryHandler {
             .await
     }
 
+    /// 현재 커서보다 오래된 설정 리비전을 페이지로 반환한다. 첫 요청은 커서를 생략하고 이후에는 응답의 다음 커서를 사용한다.
     async fn list_service_configuration_revisions(
         &self,
         request: Request<ListServiceConfigurationRevisionsRequest>,
@@ -183,6 +197,9 @@ impl ServiceRegistry for RegistryHandler {
         }))
     }
 
+    /// `source_revision`에 저장된 값을 새 리비전으로 복원하고 새 번호를 반환한다.
+    /// `expected_revision`은 사용자가 마지막으로 읽은 현재 리비전이다.
+    /// 그 사이 다른 쓰기가 커밋됐으면 `Aborted`를 반환해 그 변경을 보존한다.
     async fn restore_service_configuration(
         &self,
         request: Request<RestoreServiceConfigurationRequest>,
@@ -243,6 +260,9 @@ impl ServiceRegistry for RegistryHandler {
         }))
     }
 
+    /// 설정 JSON 교체와 설정 지우기를 Protobuf의 서로 다른 변경 요청으로 받아 새 리비전을 반환한다.
+    /// 쓰기 권한을 확인해 얻은 사용자 ID를 함께 저장한다. 기대 리비전이 이미 지났으면
+    /// `Aborted`, 새 값이 설정 스키마를 위반하면 `InvalidArgument`가 된다.
     async fn update_service_configuration(
         &self,
         request: Request<UpdateServiceConfigurationRequest>,

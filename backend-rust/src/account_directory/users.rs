@@ -1,6 +1,9 @@
+//! 계정의 공개 정보·개인정보·환경설정·세션을 요청자의 권한과 대상 사용자에 맞게 읽거나 변경한다.
+
 use super::*;
 use sqlx::{Row, postgres::PgRow};
 
+/// 사용자 행의 식별자, 이름, 유형, 상태 및 버전을 계정 요약 응답으로 옮긴다.
 fn summary(r: PgRow) -> UserSummary {
     UserSummary {
         id: r.get("id"),
@@ -10,6 +13,7 @@ fn summary(r: PgRow) -> UserSummary {
         revision: r.get("version"),
     }
 }
+/// 지정된 사용자 ID의 현재 계정 요약을 읽고 없는 계정에는 조회 오류를 반환한다.
 async fn user(conn: &mut PgConnection, target: i64) -> Result<UserSummary, Status> {
     sqlx::query("SELECT id,name,account_type::text,status::text,version FROM users WHERE id=$1")
         .bind(id(target)?)
@@ -19,6 +23,7 @@ async fn user(conn: &mut PgConnection, target: i64) -> Result<UserSummary, Statu
         .map(summary)
         .ok_or_else(missing)
 }
+/// 대상 ID를 생략하면 현재 사용자로 조회하고 명시적으로 대상을 지정하면 계정 관리 권한을 요구한다.
 pub(super) async fn get_user(
     d: &AccountDirectory,
     req: Request<UserTarget>,
@@ -28,6 +33,7 @@ pub(super) async fn get_user(
     let item = user(&mut s.tx, target.unwrap_or(s.actor)).await?;
     s.finish(item).await
 }
+/// 이름 검색과 ID 커서를 적용한다. 재설정 목록이면 요청 기록이 남은 사용자로 범위를 좁힌다.
 async fn list(
     d: &AccountDirectory,
     req: Request<PageRequest>,
@@ -50,18 +56,21 @@ async fn list(
     })
     .await
 }
+/// 계정 관리 권한을 확인해 검색 조건에 맞는 사용자 목록을 반환한다.
 pub(super) async fn list_users(
     d: &AccountDirectory,
     req: Request<PageRequest>,
 ) -> Result<Response<UserPage>, Status> {
     list(d, req, false).await
 }
+/// 비밀번호 재설정 요청이 접수된 사용자만 관리자가 검토할 수 있도록 조회한다.
 pub(super) async fn list_reset_requests(
     d: &AccountDirectory,
     req: Request<PageRequest>,
 ) -> Result<Response<UserPage>, Status> {
     list(d, req, true).await
 }
+/// 기대 리비전, 대상 계정에 대한 관리 권한과 자기 계정 비활성화 여부를 검사한 뒤 이름·상태 및 이력을 갱신한다.
 pub(super) async fn update_user(
     d: &AccountDirectory,
     req: Request<UserChange>,
@@ -114,6 +123,7 @@ pub(super) async fn update_user(
     s.log("EDIT", "account.updated", "user", target).await?;
     s.finish(updated).await
 }
+/// 로그인 사용자의 만료·폐기되지 않은 세션을 페이지로 읽고 토큰 해시를 비교해 현재 세션을 표시한다.
 pub(super) async fn list_sessions(
     d: &AccountDirectory,
     req: Request<SessionPageRequest>,
@@ -130,6 +140,7 @@ pub(super) async fn list_sessions(
     })
     .await
 }
+/// 세션 ID를 지정한 본인 요청 또는 관리자 요청을 처리한다. 관리자 경로는 지정한 사용자의 단일·전체 세션을 회수할 수 있다.
 pub(super) async fn revoke_sessions(
     d: &AccountDirectory,
     req: Request<RevokeRequest>,
@@ -153,6 +164,7 @@ pub(super) async fn revoke_sessions(
     s.log("SECURITY", "session.revoked", "user", target).await?;
     s.finish(()).await
 }
+/// 저장된 테마·언어·시간대·알림 여부 및 리비전을 환경설정 메시지로 변환한다.
 fn pref(r: PgRow) -> Preferences {
     Preferences {
         theme: r.get("theme"),
@@ -163,6 +175,7 @@ fn pref(r: PgRow) -> Preferences {
         revision: r.get("revision"),
     }
 }
+/// 로그인 사용자의 설정을 읽고 아직 설정 행이 없으면 한국어·서울 시간대와 리비전 0의 기본값을 반환한다.
 pub(super) async fn get_preferences(
     d: &AccountDirectory,
     req: Request<()>,
@@ -172,6 +185,7 @@ pub(super) async fn get_preferences(
         .bind(s.actor).fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(pref).unwrap_or_else(||Preferences{theme:"SYSTEM".into(),language:"ko-KR".into(),timezone:"Asia/Seoul".into(),notifications:true,email_notifications:true,revision:0});
     s.finish(item).await
 }
+/// 지정한 필드와 시간대 이름을 확인하고 기대 리비전에 맞을 때만 사용자 설정을 변경한다.
 pub(super) async fn update_preferences(
     d: &AccountDirectory,
     req: Request<PreferenceChange>,
@@ -219,6 +233,7 @@ pub(super) async fn update_preferences(
         .await?;
     s.finish(item).await
 }
+/// 개인정보 행에서 이메일·전화번호·생년월일과 리비전을 프로필 응답으로 변환한다.
 fn private(r: PgRow) -> PrivateProfile {
     PrivateProfile {
         school_email: r.get("school_email"),
@@ -227,6 +242,7 @@ fn private(r: PgRow) -> PrivateProfile {
         revision: r.get("revision"),
     }
 }
+/// 대상 사용자의 개인정보를 읽고 그 접근을 감사 기록에 남긴다. 타인을 대상으로 하는 경로에는 별도 개인정보 관리 권한이 필요하다.
 pub(super) async fn get_private_profile(
     d: &AccountDirectory,
     req: Request<UserTarget>,
@@ -241,6 +257,7 @@ pub(super) async fn get_private_profile(
         .await?;
     s.finish(p).await
 }
+/// 기대 리비전을 확인해 선택한 개인정보 필드만 변경한다. 생략한 필드는 유지하고 명시한 빈 값은 지운다.
 pub(super) async fn update_private_profile(
     d: &AccountDirectory,
     req: Request<PrivateChange>,
@@ -291,6 +308,7 @@ pub(super) async fn update_private_profile(
         .await?;
     s.finish(item).await
 }
+/// 사용자 변경 이력의 ID·이벤트 유형·작업자·발생 시각을 ID 커서 순서로 반환한다.
 pub(super) async fn user_history(
     d: &AccountDirectory,
     req: Request<UserPageRequest>,

@@ -1,3 +1,5 @@
+//! 로그인 시 비밀번호를 검증해 만료되는 세션을 발급하고, 로그아웃에서는 제시된 세션을 회수한다.
+
 use crate::{
     database::Database,
     rpc::security::{
@@ -21,17 +23,20 @@ const FAILURE_LIMIT: i64 = 5;
 const LOCK_MINUTES: i32 = 15;
 const SESSION_HOURS: i32 = 8;
 // 한 서버에서 로그인·가입·비밀번호 변경이 같은 Argon2 작업 한도를 공유한다.
+/// 비밀번호 검증과 재설정이 함께 사용할 네 개의 Argon2 작업 슬롯을 만든다.
 pub(crate) fn password_hash_slots() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(4))
 }
 // 등록되지 않은 아이디도 기본 비용의 Argon2id 연산을 거친다. 실제 계정에 쓰는 해시가 아니다.
 const DUMMY_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2JlLWR1bW15LXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+/// PostgreSQL 세션 저장소와 비밀번호 해시 작업의 동시 실행 한도를 공유하는 인증 핸들러다.
 pub struct AuthenticationHandler {
     db: Database,
     hash_slots: Arc<Semaphore>,
 }
 
+/// DB 접근 실패, 해시 슬롯 부족과 내부 처리 실패를 구분해 로그인 RPC 상태로 전달한다.
 #[derive(thiserror::Error, Debug)]
 enum LoginError {
     #[error("인증 데이터베이스 오류")]
@@ -43,6 +48,7 @@ enum LoginError {
 }
 
 impl LoginError {
+    /// 내부 로그인 오류를 gRPC 상태로 바꾸고, DB 오류는 요청 ID로 추적할 수 있게 한다.
     fn status(self, request_id: Uuid) -> Status {
         match self {
             Self::Database(e) => db_error(request_id, e),
@@ -52,16 +58,19 @@ impl LoginError {
     }
 }
 
+/// 인증 DB 오류를 요청 ID와 함께 기록하고 호출자에게 내부 처리 실패를 반환한다.
 fn db_error(request_id: Uuid, error: sqlx::Error) -> Status {
     telemetry::log_db_error("authentication", None, Some(request_id), &error);
     Status::internal("인증 요청을 처리할 수 없습니다.")
 }
 
+/// 로그인 또는 세션 검증이 실패했을 때 계정 존재 여부를 구분하지 않는 인증 오류를 반환한다.
 fn denied() -> Status {
     Status::unauthenticated("로그인 정보 또는 세션이 유효하지 않습니다.")
 }
 
 // 감사 기록에는 인증 여부, 식별된 대상, 처리 결과와 요청 ID만 남긴다.
+/// 로그인·로그아웃의 성공 여부와 요청 ID를 기록한다. 로그인 처리 트랜잭션에서 호출하면 세션 상태와 같은 시점에 커밋된다.
 async fn audit(
     conn: &mut PgConnection,
     request_id: Uuid,
@@ -89,6 +98,7 @@ async fn audit(
     Ok(())
 }
 
+/// 저장된 PHC 문자열의 알고리즘·버전·비용 상한을 확인한 뒤 비밀번호 바이트를 검증한다. 손상된 해시는 검증 실패로 처리한다.
 pub(crate) fn verify(password: &[u8], encoded: &str) -> bool {
     let Ok(hash) = PasswordHash::new(encoded) else {
         return false;
@@ -105,6 +115,7 @@ pub(crate) fn verify(password: &[u8], encoded: &str) -> bool {
         && Argon2::default().verify_password(password, &hash).is_ok()
 }
 
+/// 실패 횟수를 저장하고 임계 횟수에 도달하면 계정의 잠금 종료 시각을 기록한다.
 async fn failed_attempt(
     conn: &mut PgConnection,
     user_id: i64,
@@ -130,6 +141,7 @@ async fn failed_attempt(
     Ok(())
 }
 
+/// 난수로 세션 토큰을 만들고 해시와 만료 시각을 저장한다. 실패 횟수를 초기화하고 토큰 원문은 응답에만 담는다.
 async fn issue_session(conn: &mut PgConnection, user_id: i64) -> Result<LoginResponse, LoginError> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     SysRng
@@ -156,10 +168,12 @@ async fn issue_session(conn: &mut PgConnection, user_id: i64) -> Result<LoginRes
 }
 
 impl AuthenticationHandler {
+    /// DB 핸들과 인증·계정 관리가 공유하는 해시 작업 세마포어를 받는다.
     pub fn new(db: Database, hash_slots: Arc<Semaphore>) -> Self {
         Self { db, hash_slots }
     }
 
+    /// 비밀번호 검증을 블로킹 작업으로 분리하고 그동안 DB 연결을 놓는다. 이어서 세션 발급 여부와 감사 기록을 한 트랜잭션에서 확정한다.
     async fn login_inner(
         &self,
         login_id: String,
@@ -203,6 +217,7 @@ impl AuthenticationHandler {
         Ok(session)
     }
 
+    /// 자격 증명과 계정 행을 잠가 해시 검증 중 발생한 비밀번호 변경·계정 정지를 반영한다. 유효한 잠금이나 비밀번호 실패면 세션을 발급하지 않는다.
     async fn finish_login(
         tx: &mut Transaction<'_, Postgres>,
         user_id: i64,
@@ -250,6 +265,7 @@ impl AuthenticationHandler {
 
 #[tonic::async_trait]
 impl Authentication for AuthenticationHandler {
+    /// 로그인 입력 길이와 형식을 확인하고 성공하면 세션 토큰과 만료 시각, 실패하면 대응하는 gRPC 상태를 반환한다.
     async fn login(
         &self,
         request: Request<LoginRequest>,
@@ -274,6 +290,7 @@ impl Authentication for AuthenticationHandler {
             .ok_or_else(denied)
     }
 
+    /// 요청 헤더의 토큰 해시로 아직 유효한 해당 세션만 폐기하고 로그아웃 결과를 감사 기록과 함께 커밋한다.
     async fn logout(&self, request: Request<LogoutRequest>) -> Result<Response<()>, Status> {
         let request_id = telemetry::request_id(request.metadata());
         let digest = bearer_hash(request.metadata())?;

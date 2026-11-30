@@ -10,7 +10,9 @@ import org.springframework.web.client.RestClient;
 
 /** 코어의 서비스 계정 API 호출에 사용할 주소, 인증 헤더와 통신 제한 시간을 관리한다. */
 final class CoreApiClient {
+    /** 애플리케이션 종료 시 함께 닫는 JDK HTTP 클라이언트다. 인증 헤더가 다른 서버로 넘어가지 않도록 리다이렉트를 따르지 않는다. */
     private final HttpClient transport;
+    /** 코어 API 기본 주소와 서비스 인증 헤더, 연결·응답 제한 시간이 설정된 전용 REST 클라이언트다. */
     private final RestClient http;
 
     /**

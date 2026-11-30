@@ -15,9 +15,11 @@ import tools.jackson.databind.JsonNode;
 
 /** 코어에서 위임 토큰의 소유자, 대상 서비스와 현재 권한을 확인한다. */
 public final class CoreDelegationClient {
-    // Authorization 헤더 전체가 위임 토큰 형식과 맞을 때만 토큰 부분을 추출한다.
+    /** Authorization 헤더 전체가 위임 토큰 형식과 맞을 때만 토큰 부분을 추출한다. */
     private static final Pattern BEARER = Pattern.compile("Bearer (sbe_dlg_[A-Za-z0-9_-]{43})");
+    /** 서비스 토큰이 설정된 배포에서만 제공되는 코어 연결이다. 값이 없으면 위임 검증 요청을 거절한다. */
     private final Optional<CoreApiClient> core;
+    /** 코어가 반환한 위임 대상과 대조할 이 서비스의 ID다. */
     private final long serviceId;
 
     /**

@@ -1,5 +1,8 @@
+//! 서비스별 작업·재시도 이력을 조회하고 실패 작업 재처리, 감사 검색과 운영 지표 집계를 수행한다.
+
 use super::*;
 
+/// 현재 전달을 지원하는 학급 변경 이벤트의 이름과 스키마 버전을 반환한다.
 pub(super) async fn event_types(_: &mut Access<'_>, _: ()) -> Result<EventTypesResponse, Status> {
     Ok(EventTypesResponse {
         events: vec![EventType {
@@ -9,6 +12,7 @@ pub(super) async fn event_types(_: &mut Access<'_>, _: ()) -> Result<EventTypesR
     })
 }
 
+/// 서비스 존재를 검사하고 그 서비스가 구독한 이벤트 유형을 이름순으로 반환한다.
 pub(super) async fn subscriptions(
     a: &mut Access<'_>,
     service_id: i64,
@@ -24,6 +28,7 @@ pub(super) async fn subscriptions(
     Ok(SubscriptionsResponse { event_types })
 }
 
+/// 공개할 리스 만료·작업자 재시도 코드만 보존하고 나머지 세부 오류는 OTHER로 묶는다.
 fn safe_error(code: Option<String>) -> Option<String> {
     code.map(|s| {
         if matches!(s.as_str(), "LEASE_EXPIRED" | "WORKER_RETRY") {
@@ -34,6 +39,7 @@ fn safe_error(code: Option<String>) -> Option<String> {
     })
 }
 
+/// 소유 서비스와 선택적 상태·ID 커서로 예약 및 이벤트 전달 작업을 걸러 최신순으로 반환한다.
 pub(super) async fn list_jobs(a: &mut Access<'_>, q: JobQuery) -> Result<JobPage, Status> {
     let owner = a.service.or(q.service_id).ok_or_else(invalid)?;
     service(&mut a.tx, owner).await?;
@@ -57,6 +63,7 @@ pub(super) async fn list_jobs(a: &mut Access<'_>, q: JobQuery) -> Result<JobPage
     })
 }
 
+/// 작업이 지정한 서비스의 소유인지 확인한 다음 시도별 시작·종료 시각과 정제한 오류 코드를 조회한다.
 pub(super) async fn list_attempts(
     a: &mut Access<'_>,
     q: AttemptQuery,
@@ -75,12 +82,14 @@ pub(super) async fn list_attempts(
     })
 }
 
+/// 활성 서비스의 최종 실패 작업을 다시 예약한다. 같은 시도 번호에 대한 재처리 요청은 한 번만 반영한다.
 pub(super) async fn redrive_job(a: &mut Access<'_>, q: RedriveRequest) -> Result<Revision, Status> {
     let attempts = expected(q.expected_attempts)?;
     let (status, _) = lock_service(&mut a.tx, q.service_id).await?;
     let row:(String,i64,Option<i64>,Option<i64>)=sqlx::query_as("SELECT status::text,attempts,last_redrive_attempt,source_outbox_id FROM jobs
        WHERE id=$1 AND service_id=$2 AND (source_outbox_id IS NOT NULL OR schedule_key IS NOT NULL) FOR UPDATE")
        .bind(positive(q.job_id)?).bind(q.service_id).fetch_optional(&mut *a.tx).await.map_err(db_error)?.ok_or_else(missing)?;
+    // 이미 같은 실패 횟수에서 재처리했다면 재예약이나 감사 행을 중복 생성하지 않는다.
     if row.2 == Some(attempts) {
         return Ok(Revision {
             id: q.job_id,
@@ -122,6 +131,7 @@ pub(super) async fn redrive_job(a: &mut Access<'_>, q: RedriveRequest) -> Result
     })
 }
 
+/// 요청한 필터와 페이지 경계를 적용해 개인정보 접근 또는 일반 감사 기록을 반환한다.
 pub(super) async fn search_audit(a: &mut Access<'_>, q: AuditQuery) -> Result<AuditPage, Status> {
     let from = q.from_time.map(unix).transpose()?;
     let until = q.until_time.map(unix).transpose()?;
@@ -153,6 +163,7 @@ pub(super) async fn search_audit(a: &mut Access<'_>, q: AuditQuery) -> Result<Au
     })
 }
 
+/// 저장된 작업·이벤트의 상태별 수치와 현재 풀의 연결 사용 현황을 운영 응답으로 묶는다.
 pub(super) async fn metrics(a: &mut Access<'_>, pool: &sqlx::PgPool) -> Result<Metrics, Status> {
     let (waiting_jobs,running_jobs,dead_letter_jobs,oldest_ready_job_age_seconds,waiting_events,dead_letter_events)=sqlx::query_as(
         "SELECT count(*) FILTER(WHERE status='PENDING'),count(*) FILTER(WHERE status='RUNNING'),count(*) FILTER(WHERE status='DEAD_LETTER'),

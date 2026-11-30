@@ -1,3 +1,5 @@
+//! 모의 코어의 위임 판정과 실제 전용 DB를 조합해 서브 서비스 HTTP 경로의 권한·리비전·멱등성을 검증한다.
+
 use super::*;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
@@ -13,6 +15,7 @@ const OTHER: &str = "sbe_dlg_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ADMIN: &str = "sbe_dlg_ccccccccccccccccccccccccccccccccccccccccccc";
 const RESOLVE: &str = "/api/sbe/service-account/delegations/resolve";
 
+/// 서비스 계정 헤더와 위임 요청 본문이 예상과 일치할 때 지정한 사용자·배정 정보를 반환하도록 모의 코어를 설정한다.
 async fn authorize(core: &MockServer, service: &str, request: Value, subject: Value) {
     Mock::given(method("POST"))
         .and(path(RESOLVE))
@@ -23,6 +26,7 @@ async fn authorize(core: &MockServer, service: &str, request: Value, subject: Va
         .await;
 }
 
+/// 특정 사용자 위임 토큰과 scope가 거절되는 HTTP 403 응답을 준비한다.
 async fn deny(core: &MockServer, service: &str, token: &str, scope: &str) {
     Mock::given(method("POST"))
         .and(path(RESOLVE))
@@ -33,6 +37,7 @@ async fn deny(core: &MockServer, service: &str, token: &str, scope: &str) {
         .await;
 }
 
+/// 테스트 DB 풀과 모의 코어의 위임 확인 주소를 해당 서비스의 상태에 연결한다.
 fn service_state(pool: &PgPool, core: &MockServer, service: &str) -> Result<App> {
     Ok(App {
         db: pool.clone(),
@@ -43,7 +48,7 @@ fn service_state(pool: &PgPool, core: &MockServer, service: &str) -> Result<App>
     })
 }
 
-// 실제 Axum 라우터를 통과한다. 코어의 위임 확인만 HTTP 모의 서버가 맡는다.
+/// 사용자 위임 헤더와 선택적 JSON·멱등 키로 실제 Axum 라우터를 호출하고 응답 상태와 본문을 읽는다. 위임 확인은 모의 코어가 맡는다.
 async fn call(
     router: &Router,
     method: Method,
@@ -82,6 +87,7 @@ async fn call(
     }
 }
 
+/// 한 주 중간에 반이 바뀐 학생에게 날짜별로 당시 소속 학급의 수업만 반환하는지 검증한다.
 #[sqlx::test(migrations = "./examples/timetable_migrations")]
 async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<()> {
     let core = MockServer::start().await;
@@ -131,6 +137,7 @@ async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<(
     Ok(())
 }
 
+/// 같은 요청 키의 재전송은 제출을 복제하지 않고 같은 제출에 최종 채점이 한 번만 기록되는지 확인한다.
 #[sqlx::test(migrations = "./examples/oj_migrations")]
 async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result<()> {
     let core = MockServer::start().await;
@@ -272,6 +279,7 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     Ok(())
 }
 
+/// 기숙사 지원 재요청과 다른 학생의 신청 철회, 오래된 리비전의 상태 변경을 구분해 처리하는지 확인한다.
 #[sqlx::test(migrations = "./examples/dormitory_migrations")]
 async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Result<()> {
     let core = MockServer::start().await;
@@ -359,6 +367,7 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
     Ok(())
 }
 
+/// 급식 인스턴스의 경로와 권한이 구분되고 과거 리비전의 메뉴 수정이 최신 식단을 덮어쓸 수 없는지 검증한다.
 #[sqlx::test(migrations = "./examples/meals_migrations")]
 async fn meals_instance_isolated_and_stale_menu_cannot_overwrite(pool: PgPool) -> Result<()> {
     let core = MockServer::start().await;

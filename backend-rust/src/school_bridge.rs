@@ -1,3 +1,5 @@
+//! 서브 백엔드가 승인된 학급의 명단을 동기화하거나 사용자의 위임으로 학사 정보를 조회하는 gRPC 진입점이다.
+
 use crate::rpc::bridge::school_bridge_server as bridge_rpc_impl;
 use crate::{
     rpc::bridge::*,
@@ -15,23 +17,28 @@ use uuid::Uuid;
 mod delegation;
 mod roster;
 
+/// 학급 열람 승인, 명단 동기화, 사용자 위임 요청을 PostgreSQL 트랜잭션으로 처리한다.
 pub(crate) struct SchoolBridge {
     db: Database,
 }
 impl SchoolBridge {
+    /// 코어의 DB 풀을 공유하는 학교 연동 핸들러를 만든다.
     pub(crate) fn new(db: Database) -> Self {
         Self { db }
     }
+    /// 권한 검사와 데이터 접근, 감사 기록에 함께 사용할 트랜잭션을 시작한다.
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, Status> {
         self.db.pool().begin().await.map_err(db_error)
     }
 }
 
+/// SQLx 오류의 세부 정보는 서버 로그에 기록하고 호출자에게는 연동 실패 상태를 반환한다.
 fn db_error(e: sqlx::Error) -> Status {
     telemetry::log_db_error("school.bridge", None, None, &e);
     Status::internal("학교 서비스 연동 요청을 처리할 수 없습니다.")
 }
 
+/// 요청 ID와 사용자·서비스·대상을 기록한다. 학급 승인 변경은 관리 이력으로, 위임 동작은 접근 이력으로 분류한다.
 async fn audit(
     db: &mut PgConnection,
     request: Uuid,
@@ -48,6 +55,7 @@ async fn audit(
     Ok(())
 }
 
+/// 토큰 해시로 명단에 접근한 서비스 계정을 찾아 어떤 스냅샷을 사용했는지 기록한다.
 async fn audit_service_read(
     db: &mut PgConnection,
     rid: Uuid,
@@ -63,6 +71,7 @@ async fn audit_service_read(
 
 #[tonic::async_trait]
 impl BridgeApi for SchoolBridge {
+    /// 학사 관리자가 서비스에 승인한 학급 ID를 커서 이후부터 최대 100개씩 읽고 현재 승인 버전을 함께 반환한다.
     async fn list_roster_scopes(
         &self,
         request: Request<ScopeListRequest>,
@@ -86,6 +95,7 @@ impl BridgeApi for SchoolBridge {
             has_more,
         }))
     }
+    /// 학사 관리 권한과 요청의 예상 버전을 확인해 학급 승인을 추가하거나 해제하고 감사 기록을 남긴다.
     async fn set_roster_scope(
         &self,
         request: Request<RosterScope>,
@@ -113,6 +123,7 @@ impl BridgeApi for SchoolBridge {
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(ScopeVersion { revision }))
     }
+    /// 명단 읽기 권한이 있는 서비스에 스냅샷 ID와 이후 변경분을 읽을 시작 커서를 돌려준다.
     async fn start_snapshot(&self, request: Request<()>) -> Result<Response<Snapshot>, Status> {
         let mut tx = self.begin().await?;
         let hash = bearer_hash(request.metadata())?;
@@ -130,18 +141,21 @@ impl BridgeApi for SchoolBridge {
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(snapshot))
     }
+    /// 특정 서비스의 고정된 스냅샷에서 학적 ID 순서로 명단 한 페이지를 읽는다.
     async fn read_snapshot(
         &self,
         request: Request<PageRequest>,
     ) -> Result<Response<RosterPage>, Status> {
         self.roster_page(request, false).await
     }
+    /// 스냅샷의 변경 커서 이후로 서비스에 보이는 학적 추가·수정·제거 내역을 읽는다.
     async fn read_changes(
         &self,
         request: Request<PageRequest>,
     ) -> Result<Response<RosterPage>, Status> {
         self.roster_page(request, true).await
     }
+    /// 로그인한 사용자가 지정한 서비스와 작업에 대해 유효 기간이 짧은 위임 토큰을 발급받는다.
     async fn delegate(
         &self,
         request: Request<DelegationRequest>,
@@ -153,6 +167,7 @@ impl BridgeApi for SchoolBridge {
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(result))
     }
+    /// 호출 서비스의 자격 증명과 위임 토큰을 함께 검증해 현재 작업을 수행할 사용자를 식별한다.
     async fn resolve(&self, request: Request<ResolveRequest>) -> Result<Response<Subject>, Status> {
         let hash = bearer_hash(request.metadata())?;
         let rid = telemetry::request_id(request.metadata());
@@ -161,6 +176,7 @@ impl BridgeApi for SchoolBridge {
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(subject))
     }
+    /// 담임의 학급 명단 위임을 재검증한 뒤 지정된 학급의 현재 학생만 페이지 단위로 조회한다.
     async fn delegated_roster(
         &self,
         request: Request<ResolveRequest>,
@@ -179,6 +195,7 @@ impl BridgeApi for SchoolBridge {
     }
 }
 impl SchoolBridge {
+    /// 명단 읽기 권한과 스냅샷 소유자를 확인하고, 실제 항목이 반환된 페이지는 서비스 접근 이력에 기록한다.
     async fn roster_page(
         &self,
         request: Request<PageRequest>,

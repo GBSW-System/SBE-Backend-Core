@@ -1,3 +1,5 @@
+//! 로그인의 세션 발급·만료와 계정 잠금, 로그아웃 및 감사 실패 시 롤백을 검증한다.
+
 use super::*;
 use sqlx::PgPool;
 use tonic::Code;
@@ -6,6 +8,7 @@ use tonic::Code;
 const PASSWORD: &str = "fixture-password";
 const PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdC1vbmx5LXNiZS1zYWx0$CCCk2yzsTk8KCRyOp9Rumqw8pDcANna1wX+/mhSE/fI";
 
+/// 알려진 비밀번호를 가진 계정과 자격 증명을 테스트 DB에 준비하고 로그인 핸들러를 반환한다.
 async fn fixture(pool: &PgPool) -> anyhow::Result<AuthenticationHandler> {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO users (name, account_type, status) VALUES ('인증 테스트', 'TEACHER', 'ACTIVE') RETURNING id",
@@ -19,6 +22,7 @@ async fn fixture(pool: &PgPool) -> anyhow::Result<AuthenticationHandler> {
     ))
 }
 
+/// 로그인 ID와 비밀번호를 핸들러의 요청 메시지로 감싼다.
 fn login(login_id: &str, password: &str) -> Request<LoginRequest> {
     Request::new(LoginRequest {
         login_id: login_id.into(),
@@ -26,6 +30,7 @@ fn login(login_id: &str, password: &str) -> Request<LoginRequest> {
     })
 }
 
+/// 로그아웃할 세션 토큰을 인증 헤더에 담은 요청을 만든다.
 fn logout(token: &str) -> Request<LogoutRequest> {
     let mut request = Request::new(LogoutRequest {});
     request
@@ -34,6 +39,7 @@ fn logout(token: &str) -> Request<LogoutRequest> {
     request
 }
 
+/// 성공한 로그인이 만료 시각을 반환하고, 로그아웃 후 제시한 세션만 폐기되는지 검증한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn login_issues_an_expiring_session_and_logout_revokes_only_that_token(
     pool: PgPool,
@@ -91,6 +97,7 @@ async fn login_issues_an_expiring_session_and_logout_revokes_only_that_token(
     Ok(())
 }
 
+/// 실패 횟수 임계값에서 계정이 잠기고 잠금이 만료된 후 다시 로그인할 수 있는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn failed_logins_lock_the_account_until_expiry(pool: PgPool) -> anyhow::Result<()> {
     let handler = fixture(&pool).await?;
@@ -121,6 +128,7 @@ async fn failed_logins_lock_the_account_until_expiry(pool: PgPool) -> anyhow::Re
     Ok(())
 }
 
+/// 정지 계정과 비밀번호 변경이 필요한 계정에는 유효한 비밀번호로도 세션이 발급되지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn stopped_accounts_and_required_password_changes_cannot_issue_sessions(
     pool: PgPool,
@@ -158,6 +166,7 @@ async fn stopped_accounts_and_required_password_changes_cannot_issue_sessions(
     Ok(())
 }
 
+/// 감사 기록을 의도적으로 실패시켜 세션 발급·폐기 결과가 함께 롤백되는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn audit_failure_rolls_back_session_changes(pool: PgPool) -> anyhow::Result<()> {
     let handler = fixture(&pool).await?;

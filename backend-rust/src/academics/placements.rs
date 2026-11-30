@@ -1,3 +1,5 @@
+//! 재학 상태와 학급 이동을 하나의 리비전으로 관리하고 각 변경 시점의 학적과 연동 이벤트를 남긴다.
+
 use super::{date, db_error};
 use crate::rpc::academics::{
     ListPlacementsRequest, PlacementPage, PlacementRecord, PlacementResult,
@@ -9,6 +11,7 @@ use sqlx::PgConnection;
 use tonic::Status;
 use uuid::Uuid;
 
+/// 잠긴 재학 행의 현재 학급·출석 번호·리비전·상태와 직전 효력일이다. 최초 배정이면 이 행이 없다.
 #[derive(sqlx::FromRow)]
 struct Current {
     id: i64,
@@ -20,6 +23,7 @@ struct Current {
 }
 
 // 배정·휴학·복학이 같은 리비전을 공유하므로 같은 행과 순서로 잠근다.
+/// 활성 학생과 기존 재학 행을 잠그고 호출자가 읽은 리비전과 효력일을 검증한다. 최초 배정의 기준 리비전은 0이다.
 async fn current_placement(
     db: &mut PgConnection,
     student: i64,
@@ -83,6 +87,7 @@ async fn current_placement(
     Ok(current)
 }
 
+/// 갱신된 재학 행에서 학급·출석 번호·상태를 복사해 작업자와 효력일이 포함된 리비전 이력을 추가한다.
 async fn snapshot(
     db: &mut PgConnection,
     id: i64,
@@ -96,6 +101,7 @@ async fn snapshot(
     Ok(())
 }
 
+/// 학년도에 속한 학급을 확인해 최초 재학을 등록하거나 기존 학급·출석 번호를 변경한다. 같은 배정이면 기존 리비전을 반환한다.
 pub(crate) async fn place(
     db: &mut PgConnection,
     actor: i64,
@@ -160,6 +166,7 @@ pub(crate) async fn place(
 }
 
 // 기존 소비자가 처리하는 v1 이벤트에는 새로 배정된 학급만 전달한다.
+/// 새 학급이 이전 학급과 다를 때만 같은 트랜잭션의 아웃박스에 학급 변경 이벤트를 추가한다.
 pub(crate) async fn emit_class_change(
     db: &mut PgConnection,
     id: i64,
@@ -179,6 +186,7 @@ pub(crate) async fn emit_class_change(
     Ok(())
 }
 
+/// 기대 리비전에서 휴학·복학·종료 등 허용된 학적 전이를 적용한다. 종료된 학적은 출석 번호를 반납하고 변경 전 정보는 이력에 남는다.
 pub(super) async fn change_status(
     db: &mut PgConnection,
     actor: i64,
@@ -217,6 +225,7 @@ pub(super) async fn change_status(
     })
 }
 
+/// 배정 이력 응답에 쓰는 한 행으로 효력일과 기록 시각, 정정 대상 리비전을 구분한다.
 #[derive(sqlx::FromRow)]
 struct History {
     corrects_revision: Option<i64>,
@@ -228,6 +237,7 @@ struct History {
     status: String,
 }
 
+/// 학생과 학년도의 배정 이력을 리비전 역순으로 읽는다. 한 페이지를 초과하면 마지막으로 보낸 리비전을 다음 커서로 사용한다.
 pub(super) async fn page(
     db: &mut PgConnection,
     r: ListPlacementsRequest,
