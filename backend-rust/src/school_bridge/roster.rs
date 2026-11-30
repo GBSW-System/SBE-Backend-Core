@@ -205,7 +205,9 @@ pub(super) async fn class_page(
 ) -> Result<RosterPage, Status> {
     let n = limit(after, size)?;
     let rows=sqlx::query_as("SELECT e.id AS cursor_value,e.id AS enrollment_id,p.revision,e.student_id,e.academic_year,p.class_id,p.student_number,p.status::text,true AS visible
-        FROM enrollments e JOIN school_classes c ON c.academic_year=e.academic_year JOIN LATERAL (
+        FROM enrollments e JOIN school_classes c ON c.academic_year=e.academic_year
+        JOIN academic_years y ON y.year=e.academic_year AND (now() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date
+        JOIN LATERAL (
           SELECT * FROM academic_effective_placements h WHERE h.enrollment_id=e.id AND known_since<=(now() AT TIME ZONE 'Asia/Seoul')::date ORDER BY known_since DESC,slot DESC LIMIT 1
         ) p ON p.class_id=c.id AND p.status='ENROLLED' WHERE c.id=$1 AND e.id>$2 ORDER BY e.id LIMIT $3")
         .bind(class).bind(after).bind(n+1).fetch_all(db).await.map_err(db_error)?;

@@ -233,3 +233,41 @@ async fn removed_students_leave_no_profile_in_the_change_feed(pool: PgPool) -> a
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn current_delegated_roster_ends_with_the_academic_year(pool: PgPool) -> anyhow::Result<()> {
+    let api = setup(&pool).await?;
+    sqlx::raw_sql("UPDATE academic_years SET start_date=CURRENT_DATE-400,end_date=CURRENT_DATE-10 WHERE year=2026;
+        INSERT INTO enrollments(id,student_id,academic_year,class_id,placement_revision) VALUES(81,902,2026,41,1);
+        INSERT INTO enrollment_placement_history(enrollment_id,revision,class_id,status,effective_date)
+            VALUES(81,1,41,'ENROLLED',CURRENT_DATE-350);").execute(&pool).await?;
+    let auth = api
+        .delegate(call(
+            DelegationRequest {
+                service_id: 80,
+                scope: "roster.delegated".into(),
+                class_id: Some(41),
+            },
+            "teacher",
+        ))
+        .await?
+        .into_inner();
+    let page = api
+        .delegated_roster(call(
+            ResolveRequest {
+                scope: "roster.delegated".into(),
+                class_id: Some(41),
+                token: auth.token,
+                limit: 50,
+                ..Default::default()
+            },
+            "svc",
+        ))
+        .await?
+        .into_inner();
+    assert!(
+        page.entries.is_empty(),
+        "닫힌 학년도의 학생이 오늘 명단에 포함됨"
+    );
+    Ok(())
+}
