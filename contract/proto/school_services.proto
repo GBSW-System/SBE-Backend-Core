@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package sbe.services.v1;
+option java_package = "com.mirukusora26.sbe.grpc.services.v1";
+option java_multiple_files = true;
+
+import "google/protobuf/empty.proto";
+
+service SchoolServices {
+  rpc RegisterService(RegisterServiceRequest) returns (ServiceInfo);
+  rpc GetService(ServiceId) returns (ServiceInfo);
+  rpc SetServiceStatus(SetServiceStatusRequest) returns (ServiceInfo);
+  rpc IssueServiceAccount(IssueServiceAccountRequest) returns (IssuedServiceAccount);
+  rpc RevokeServiceAccount(RevokeServiceAccountRequest) returns (google.protobuf.Empty);
+  // 자격 증명의 소유 서비스만 조회할 수 있도록 service_id를 요청에서 받지 않는다.
+  rpc GetOwnConfiguration(google.protobuf.Empty) returns (OwnConfiguration);
+}
+
+message ServiceId { int64 id = 1; }
+message RegisterServiceRequest { string code = 1; string name = 2; repeated int64 required_service_ids = 3; }
+message SetServiceStatusRequest { int64 id = 1; optional bool active = 2; optional int64 expected_revision = 3; }
+message ServiceInfo {
+  int64 id = 1;
+  string code = 2;
+  string name = 3;
+  string status = 4;
+  int64 revision = 5;
+  repeated int64 required_service_ids = 6;
+}
+message IssueServiceAccountRequest { int64 service_id = 1; string name = 2; repeated string scopes = 3; }
+message IssuedServiceAccount { int64 account_id = 1; string access_token = 2; }
+message RevokeServiceAccountRequest { int64 service_id = 1; int64 account_id = 2; }
+message OwnConfiguration { int64 service_id = 1; int64 configuration_revision = 2; optional string configuration_json = 3; }

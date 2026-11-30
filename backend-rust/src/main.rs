@@ -3,6 +3,7 @@ mod authentication;
 mod database;
 mod gateway_auth;
 mod registry_handler;
+mod school_services;
 mod security_support;
 mod telemetry;
 mod transport;
@@ -16,6 +17,10 @@ mod security_rpc {
     tonic::include_proto!("sbe.security.v1");
 }
 
+mod services_rpc {
+    tonic::include_proto!("sbe.services.v1");
+}
+
 use access_admin::AccessAdminHandler;
 use anyhow::{Context, Result};
 use authentication::AuthenticationHandler;
@@ -26,8 +31,8 @@ use registry_handler::RegistryHandler;
 use security_rpc::access_administration_server::AccessAdministrationServer;
 use security_rpc::authentication_server::AuthenticationServer;
 use std::{env, time::Duration};
-use tonic_health::{ServingStatus, server::health_reporter};
 use tokio_util::sync::CancellationToken;
+use tonic_health::{ServingStatus, server::health_reporter};
 
 // 종료 신호가 들어온 뒤, 진행 중인 RPC가 끝나기를 기다릴 최대 시간
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -74,8 +79,15 @@ async fn main() -> Result<()> {
         AuthenticationHandler::new(db.clone()),
         gateway_auth.clone(),
     );
-    let access_service =
-        AccessAdministrationServer::with_interceptor(AccessAdminHandler::new(db.clone()), gateway_auth);
+    let access_service = AccessAdministrationServer::with_interceptor(
+        AccessAdminHandler::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let school_service =
+        services_rpc::school_services_server::SchoolServicesServer::with_interceptor(
+            school_services::SchoolServices::new(db.clone()),
+            gateway_auth,
+        );
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
     #[cfg(unix)]
@@ -106,7 +118,11 @@ async fn main() -> Result<()> {
             }
         };
 
-        tracing::info!(event = "server.shutdown_requested", signal, "종료 절차 시작");
+        tracing::info!(
+            event = "server.shutdown_requested",
+            signal,
+            "종료 절차 시작"
+        );
     };
 
     // 두 핸들은 같은 상태를 공유한다. 한쪽에서 알리면 다른 쪽의 대기가 풀린다.
@@ -140,7 +156,9 @@ async fn main() -> Result<()> {
         notify_shutdown.cancel();
 
         // 이 시점에는 monitor가 중단돼서 마지막 상태를 다시 덮어쓸 수 없다.
-        reporter.set_service_status("", ServingStatus::NotServing).await;
+        reporter
+            .set_service_status("", ServingStatus::NotServing)
+            .await;
     };
 
     tracing::info!(event = "server.starting", %addr, "gRPC 서버 시작 시도");
@@ -150,6 +168,7 @@ async fn main() -> Result<()> {
         .add_service(registry_service)
         .add_service(authentication_service)
         .add_service(access_service)
+        .add_service(school_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     let grace_expired = async {
