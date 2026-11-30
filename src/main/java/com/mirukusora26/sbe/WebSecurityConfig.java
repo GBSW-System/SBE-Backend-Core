@@ -15,18 +15,19 @@ public class WebSecurityConfig {
     SecurityFilterChain webSecurity(HttpSecurity http) throws Exception {
         var putConfiguration = PathPatternRequestMatcher.withDefaults()
                 .matcher(HttpMethod.PUT, "/services/{id}/configuration");
+        var restoreConfiguration = PathPatternRequestMatcher.withDefaults()
+                .matcher(HttpMethod.POST, "/services/{id}/configuration/revisions/{revision}/restore");
 
         return http
-                // 이 PUT은 Authorization 헤더의 Bearer 토큰으로만 사용자를 인증한다.
-                // CSRF 예외를 해당 메서드와 경로에만 적용한다.
-                .csrf(csrf -> csrf.ignoringRequestMatchers(putConfiguration))
+                // 두 쓰기 경로는 Authorization 헤더의 Bearer 토큰으로 사용자를 인증한다.
+                .csrf(csrf -> csrf.ignoringRequestMatchers(putConfiguration, restoreConfiguration))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET,
                                 "/services/{id}/configuration",
                                 "/services/{id}/configuration/revisions",
                                 "/services/{id}/configuration/revisions/{revision}")
                         .permitAll()
-                        .requestMatchers(putConfiguration)
+                        .requestMatchers(putConfiguration, restoreConfiguration)
                         .permitAll()
                         .anyRequest().authenticated())
                 .formLogin(withDefaults())

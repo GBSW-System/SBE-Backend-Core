@@ -60,7 +60,7 @@ public class ServiceConfigurationClient {
         var headers = new Metadata();
         headers.put(AUTHORIZATION, authorization);
 
-        // 현재 GET 또는 PUT 요청에서 발급한 ID를 이 RPC에만 붙인다.
+        // 현재 HTTP 요청에서 발급한 ID를 이 RPC에만 붙인다.
         String reqId = MDC.get(RequestIdFilter.MDC_KEY);
         headers.put(REQUEST_ID, reqId != null ? reqId : UUID.randomUUID().toString());
 
@@ -102,6 +102,19 @@ public class ServiceConfigurationClient {
         }
 
         return userStub(authorization).listServiceConfigurationRevisions(request.build());
+    }
+
+    public long restoreConfiguration(long serviceId, long expectedRevision,
+                                     long sourceRevision, String authorization) {
+        var request = RestoreServiceConfigurationRequest.newBuilder()
+                .setServiceId(serviceId)
+                .setExpectedRevision(expectedRevision)
+                .setSourceRevision(sourceRevision)
+                .build();
+
+        // Rust가 사용자 세션으로 쓰기 권한과 복원 작업자를 확인한다.
+        return userStub(authorization).restoreServiceConfiguration(request)
+                .getConfigurationRevision();
     }
 
     // PUT 컨트롤러가 호출할 메서드. 저장에 성공하면 새 리비전을 반환한다.
