@@ -1,3 +1,22 @@
+## Start SBackEnd
+
+프로젝트 루트에서 `./run.sh`를 실행하면 Rust 코어와 Java 게이트웨이가 함께 시작됩니다. `Ctrl+C`로 두 서버를 종료해도 PostgreSQL은 계속 실행됩니다.
+
+| DB 실행 방식 | 설정과 명령 |
+| --- | --- |
+| 로컬 PostgreSQL | `backend-rust/.env`의 `DATABASE_URL`을 `127.0.0.1:5432/sbe`의 실제 계정으로 설정하고 `./run.sh`를 실행합니다. IntelliJ로 Java만 실행할 때는 루트 `.env`에 `SPRING_DOCKER_COMPOSE_ENABLED=false`를 설정하세요. |
+| 프로젝트의 Docker PostgreSQL | 호스트의 5432가 비어 있거나 이 프로젝트 컨테이너가 이미 그 포트를 사용 중일 때 `./run.sh --compose`를 실행합니다. Rust의 접속 계정은 해당 볼륨을 초기화한 PostgreSQL 계정과 일치해야 합니다. |
+
+기존 `sbe.public` 테이블을 보존하면서 **별도 스키마에서 새 코어를 초기화**할 때는 Rust가 쓰는 DB 계정으로 `sbe`에 접속해 `CREATE SCHEMA sbe_core;`를 한 번 실행합니다. 로컬 `DATABASE_URL`에 `?options=-c%20search_path%3Dsbe_core`를 붙인 뒤 실행하세요. 이미 URL에 쿼리 옵션이 있으면 `&`로 연결합니다. 기존 업무 데이터가 필요한 환경에서는 데이터 이전을 별도로 계획하세요.
+
+```sql
+-- psql에서 현재 서버의 포트와 새 코어의 SQLx 마이그레이션 적용 상태를 확인합니다.
+SELECT current_database(), inet_server_port();
+SELECT version, success FROM sbe_core._sqlx_migrations ORDER BY version;
+```
+
+---
+
 ## Check Using Ports
 
 ```zsh

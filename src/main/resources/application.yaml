@@ -3,6 +3,10 @@ spring:
     import: "optional:file:./.env[.properties]"
   application:
     name: SBackEnd
+  docker:
+    compose:
+      enabled: "${SPRING_DOCKER_COMPOSE_ENABLED:true}"
+      lifecycle-management: start-only
 
 server:
   servlet:
