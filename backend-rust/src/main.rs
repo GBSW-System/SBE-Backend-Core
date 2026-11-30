@@ -1,8 +1,11 @@
+mod academics;
 mod access_admin;
 mod authentication;
 mod database;
+mod event_execution;
 mod gateway_auth;
 mod registry_handler;
+mod school_services;
 mod security_support;
 mod telemetry;
 mod transport;
@@ -16,6 +19,16 @@ mod security_rpc {
     tonic::include_proto!("sbe.security.v1");
 }
 
+mod services_rpc {
+    tonic::include_proto!("sbe.services.v1");
+}
+mod academics_rpc {
+    tonic::include_proto!("sbe.academics.v1");
+}
+mod execution_rpc {
+    tonic::include_proto!("sbe.execution.v1");
+}
+
 use access_admin::AccessAdminHandler;
 use anyhow::{Context, Result};
 use authentication::AuthenticationHandler;
@@ -26,8 +39,8 @@ use registry_handler::RegistryHandler;
 use security_rpc::access_administration_server::AccessAdministrationServer;
 use security_rpc::authentication_server::AuthenticationServer;
 use std::{env, time::Duration};
-use tonic_health::{ServingStatus, server::health_reporter};
 use tokio_util::sync::CancellationToken;
+use tonic_health::{ServingStatus, server::health_reporter};
 
 // 종료 신호가 들어온 뒤, 진행 중인 RPC가 끝나기를 기다릴 최대 시간
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -74,8 +87,25 @@ async fn main() -> Result<()> {
         AuthenticationHandler::new(db.clone()),
         gateway_auth.clone(),
     );
-    let access_service =
-        AccessAdministrationServer::with_interceptor(AccessAdminHandler::new(db.clone()), gateway_auth);
+    let access_service = AccessAdministrationServer::with_interceptor(
+        AccessAdminHandler::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let school_service =
+        services_rpc::school_services_server::SchoolServicesServer::with_interceptor(
+            school_services::SchoolServices::new(db.clone()),
+            gateway_auth.clone(),
+        );
+    let academic_service = academics_rpc::academics_server::AcademicsServer::with_interceptor(
+        academics::Academics::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let execution_service =
+        execution_rpc::event_execution_server::EventExecutionServer::with_interceptor(
+            event_execution::EventExecution::new(db.clone()),
+            gateway_auth,
+        );
+    let worker_db = db.clone();
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
     #[cfg(unix)]
@@ -106,7 +136,11 @@ async fn main() -> Result<()> {
             }
         };
 
-        tracing::info!(event = "server.shutdown_requested", signal, "종료 절차 시작");
+        tracing::info!(
+            event = "server.shutdown_requested",
+            signal,
+            "종료 절차 시작"
+        );
     };
 
     // 두 핸들은 같은 상태를 공유한다. 한쪽에서 알리면 다른 쪽의 대기가 풀린다.
@@ -140,7 +174,9 @@ async fn main() -> Result<()> {
         notify_shutdown.cancel();
 
         // 이 시점에는 monitor가 중단돼서 마지막 상태를 다시 덮어쓸 수 없다.
-        reporter.set_service_status("", ServingStatus::NotServing).await;
+        reporter
+            .set_service_status("", ServingStatus::NotServing)
+            .await;
     };
 
     tracing::info!(event = "server.starting", %addr, "gRPC 서버 시작 시도");
@@ -150,8 +186,23 @@ async fn main() -> Result<()> {
         .add_service(registry_service)
         .add_service(authentication_service)
         .add_service(access_service)
+        .add_service(school_service)
+        .add_service(academic_service)
+        .add_service(execution_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
+    // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.
+    // 커밋되지 않은 작업은 DB에 남아 다음 기동에서 다시 처리할 수 있다.
+    let dispatch = event_execution::run(worker_db, shutdown_started.clone());
+    let serve = async {
+        let result = server.await;
+        shutdown_started.cancel();
+        result
+    };
+    let finished = async {
+        let (server_result, ()) = tokio::join!(serve, dispatch);
+        server_result
+    };
     let grace_expired = async {
         shutdown_started.cancelled().await;
         tokio::time::sleep(SHUTDOWN_GRACE).await;
@@ -160,7 +211,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         biased;
         // 서버 종료와 시간 만료가 동시에 준비되면 서버의 실제 결과를 우선한다.
-        result = server => result?,
+        result = finished => result?,
         _ = grace_expired => {
             // 로그에서 제한 시간을 숫자 필드로 조회할 수 있다.
             let grace_seconds = SHUTDOWN_GRACE.as_secs();

@@ -7,6 +7,8 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import java.util.Arrays;
+import java.util.stream.Stream;
 
 import static org.springframework.security.config.Customizer.withDefaults;
 
@@ -26,9 +28,15 @@ public class WebSecurityConfig {
                 paths.matcher(HttpMethod.PUT, permission), paths.matcher(HttpMethod.DELETE, permission)
         };
 
+        var writes = Stream.of(apiWrites, SchoolServiceController.writeMatchers(),
+                        AcademicController.writeMatchers(), EventExecutionController.writeMatchers())
+                .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
+        var reads = Stream.of(SchoolServiceController.readMatchers(), AcademicController.readMatchers(),
+                        EventExecutionController.readMatchers())
+                .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         return http
                 // 로그인은 토큰을 응답 본문에만 발급한다. 이후 API는 Bearer 헤더로 인증한다.
-                .csrf(csrf -> csrf.ignoringRequestMatchers(apiWrites))
+                .csrf(csrf -> csrf.ignoringRequestMatchers(writes))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET,
                                 "/admin/access/audit",
@@ -36,7 +44,9 @@ public class WebSecurityConfig {
                                 "/services/{id}/configuration/revisions",
                                 "/services/{id}/configuration/revisions/{revision}")
                         .permitAll()
-                        .requestMatchers(apiWrites)
+                        .requestMatchers(reads)
+                        .permitAll()
+                        .requestMatchers(writes)
                         .permitAll()
                         .anyRequest().authenticated())
                 .formLogin(withDefaults())
