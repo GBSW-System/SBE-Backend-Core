@@ -3848,6 +3848,7 @@ dependencies = [
  "rayon",
  "redis",
  "reqwest",
+ "rustls",
  "secrecy",
  "serde",
  "serde_json",

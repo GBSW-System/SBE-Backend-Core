@@ -5,6 +5,7 @@ mod gateway_auth;
 mod registry_handler;
 mod security_support;
 mod telemetry;
+mod transport;
 
 mod registry {
     // build.rs가 생성한 요청/응답 타입과 ServiceRegistry 트레이트를 가져온다.
@@ -25,7 +26,6 @@ use registry_handler::RegistryHandler;
 use security_rpc::access_administration_server::AccessAdministrationServer;
 use security_rpc::authentication_server::AuthenticationServer;
 use std::{env, time::Duration};
-use tonic::transport::Server;
 use tonic_health::{ServingStatus, server::health_reporter};
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +52,8 @@ async fn main() -> Result<()> {
         anyhow::anyhow!("PostgreSQL 초기화 실패")
     })?;
 
-    let addr = env::var("GPRC_ADDR")
+    let addr = env::var("GRPC_ADDR")
+        .or_else(|_| env::var("GPRC_ADDR"))
         .unwrap_or_else(|_| "127.0.0.1:50051".into())
         .parse()?;
 
@@ -144,7 +145,7 @@ async fn main() -> Result<()> {
 
     tracing::info!(event = "server.starting", %addr, "gRPC 서버 시작 시도");
 
-    let server = Server::builder()
+    let server = transport::server()?
         .add_service(health_service)
         .add_service(registry_service)
         .add_service(authentication_service)
