@@ -11,6 +11,10 @@ mod operations;
 mod ops_rpc {
     tonic::include_proto!("sbe.ops.v1");
 }
+mod service_ports;
+mod ports_rpc {
+    tonic::include_proto!("sbe.ports.v1");
+}
 mod school_bridge;
 mod bridge_rpc {
     tonic::include_proto!("sbe.bridge.v1");
@@ -142,6 +146,10 @@ async fn main() -> Result<()> {
             school_bridge::SchoolBridge::new(db.clone()),
             gateway_auth.clone(),
         );
+    let port_service = ports_rpc::service_ports_server::ServicePortsServer::with_interceptor(
+        service_ports::PortRegistry::new(db.clone()),
+        gateway_auth.clone(),
+    );
     let worker_db = db.clone();
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
@@ -230,6 +238,7 @@ async fn main() -> Result<()> {
         .add_service(academic_directory_service)
         .add_service(operations_service)
         .add_service(school_bridge_service)
+        .add_service(port_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.
