@@ -23,6 +23,7 @@ fn role(actor: i64, assigned: bool) -> Request<SetUserRoleRequest> {
             user_id: 22,
             role_id: 91,
             assigned: Some(assigned),
+            expires_at_unix_seconds: None,
         },
     )
 }
@@ -34,6 +35,7 @@ fn permission(actor: i64, effect: PermissionOverride) -> Request<SetUserPermissi
             user_id: 22,
             permission_id: 81,
             effect: effect as i32,
+            expires_at_unix_seconds: None,
         },
     )
 }
@@ -138,6 +140,7 @@ async fn manager_and_auditor_capabilities_are_independent(pool: PgPool) -> anyho
             user_id: 22,
             permission_id: manage,
             effect: PermissionOverride::Deny as i32,
+            expires_at_unix_seconds: None,
         },
     ))
     .await?;
@@ -274,5 +277,42 @@ async fn audit_keeps_usable_legacy_changes_and_skips_malformed_rows(
         );
         assert!(page.next_before_id.is_none());
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn role_and_override_can_set_and_extend_expiry_without_replay_drift(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = AccessAdminHandler::new(Database::from_pool(pool.clone()));
+    let end = Utc::now().timestamp() + 3600;
+    let timed = |until| {
+        let mut req = role(21, true);
+        req.get_mut().expires_at_unix_seconds = Some(until);
+        req
+    };
+    api.set_user_role(timed(end)).await?;
+    api.set_user_role(timed(end)).await?;
+    api.set_user_role(role(21, true)).await?;
+    let stored:i64=sqlx::query_scalar("SELECT extract(epoch FROM expires_at)::bigint FROM user_roles WHERE user_id=22 AND role_id=91").fetch_one(&pool).await?;
+    assert_eq!(stored, end);
+    assert_eq!(
+        api.list_access_audit(audit(23, None, None))
+            .await?
+            .into_inner()
+            .entries
+            .len(),
+        1
+    );
+    api.set_user_role(timed(end + 100)).await?;
+    let mut req = permission(21, PermissionOverride::Deny);
+    req.get_mut().expires_at_unix_seconds = Some(end);
+    api.set_user_permission(req).await?;
+    let stored:i64=sqlx::query_scalar("SELECT extract(epoch FROM expires_at)::bigint FROM user_permissions WHERE user_id=22 AND permission_id=81").fetch_one(&pool).await?;
+    assert_eq!(stored, end);
+    assert_eq!(
+        api.set_user_role(timed(1)).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
     Ok(())
 }

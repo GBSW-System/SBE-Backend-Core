@@ -85,15 +85,16 @@ class SecurityController {
 
     @PutMapping(USER_ROLE)
     ResponseEntity<Void> assignRole(@PathVariable long userId, @PathVariable long roleId,
+            @RequestParam(required = false) Long expiresAtUnixSeconds,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String bearer) {
-        client.setRole(userId, roleId, true, bearer);
+        client.setRole(userId, roleId, true, expiresAtUnixSeconds, bearer);
         return ResponseEntity.noContent().build();
     }
 
     @DeleteMapping(USER_ROLE)
     ResponseEntity<Void> revokeRole(@PathVariable long userId, @PathVariable long roleId,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String bearer) {
-        client.setRole(userId, roleId, false, bearer);
+        client.setRole(userId, roleId, false, null, bearer);
         return ResponseEntity.noContent().build();
     }
 
@@ -109,7 +110,11 @@ class SecurityController {
         if (effect == null) {
             return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_PERMISSION_EFFECT");
         }
-        client.setPermission(userId, permissionId, effect, bearer);
+        var expiry = body.get("expiresAtUnixSeconds");
+        if (expiry != null && (!expiry.isIntegralNumber() || !expiry.canConvertToLong())) {
+            return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT");
+        }
+        client.setPermission(userId, permissionId, effect, expiry == null ? null : expiry.longValue(), bearer);
         return ResponseEntity.noContent().build();
     }
 
@@ -117,7 +122,7 @@ class SecurityController {
     ResponseEntity<Void> clearPermission(@PathVariable long userId, @PathVariable long permissionId,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String bearer) {
         // 재정의를 제거하면 현재 역할의 권한 판정이 다시 적용된다.
-        client.setPermission(userId, permissionId, PermissionOverride.PERMISSION_OVERRIDE_CLEAR, bearer);
+        client.setPermission(userId, permissionId, PermissionOverride.PERMISSION_OVERRIDE_CLEAR, null, bearer);
         return ResponseEntity.noContent().build();
     }
 

@@ -36,6 +36,7 @@ message SetUserRoleRequest {
   int64 user_id = 1;
   int64 role_id = 2;
   optional bool assigned = 3;
+  optional int64 expires_at_unix_seconds = 4;
 }
 
 enum PermissionOverride {
@@ -50,6 +51,7 @@ message SetUserPermissionRequest {
   int64 user_id = 1;
   int64 permission_id = 2;
   PermissionOverride effect = 3;
+  optional int64 expires_at_unix_seconds = 4;
 }
 
 message ListAccessAuditRequest {

@@ -20,7 +20,7 @@ const FAILURE_LIMIT: i64 = 5;
 const LOCK_MINUTES: i32 = 15;
 const SESSION_HOURS: i32 = 8;
 // 해시 작업을 동시에 4개까지만 허용해 비밀번호 확인이 DB 풀과 런타임을 독점하지 않게 한다.
-static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+pub(crate) static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
 // 등록되지 않은 아이디도 기본 비용의 Argon2id 연산을 거친다. 실제 계정에 쓰는 해시가 아니다.
 const DUMMY_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2JlLWR1bW15LXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -85,7 +85,7 @@ async fn audit(
     Ok(())
 }
 
-fn verify(password: &[u8], encoded: &str) -> bool {
+pub(crate) fn verify(password: &[u8], encoded: &str) -> bool {
     let Ok(hash) = PasswordHash::new(encoded) else {
         return false;
     };

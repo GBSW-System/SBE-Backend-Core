@@ -5,6 +5,7 @@ use crate::security_rpc::{
     access_administration_server::AccessAdministration,
 };
 use crate::{security_support::bearer_hash, telemetry};
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -92,6 +93,7 @@ impl AccessAdminHandler {
         request_id: Uuid,
         user_id: i64,
         change: Change,
+        expires_at_unix_seconds: Option<i64>,
     ) -> Result<Response<()>, Status> {
         let (action, resource_type, resource_id) = change.audit_fields()?;
         if user_id <= 0 || resource_id <= 0 {
@@ -128,10 +130,23 @@ impl AccessAdminHandler {
             return Err(Status::failed_precondition("비활성 역할 또는 권한입니다."));
         }
 
+        let expires_at = expires_at_unix_seconds
+            .map(|value| {
+                DateTime::from_timestamp(value, 0)
+                    .filter(|date| granting && *date > Utc::now() && value <= 253402300799)
+                    .ok_or_else(|| {
+                        Status::invalid_argument(
+                            "만료 시각은 미래여야 하며 권한 부여 시에만 설정할 수 있습니다.",
+                        )
+                    })
+            })
+            .transpose()?;
         let changed = match change {
-            Change::Role { id, assigned } => set_role(&mut tx, user_id, id, actor, assigned).await,
+            Change::Role { id, assigned } => {
+                set_role(&mut tx, user_id, id, actor, assigned, expires_at).await
+            }
             Change::Permission { id, effect } => {
-                set_permission(&mut tx, user_id, id, actor, effect).await
+                set_permission(&mut tx, user_id, id, actor, effect, expires_at).await
             }
         }
         .map_err(db_error)?;
@@ -142,7 +157,7 @@ impl AccessAdminHandler {
                 "INSERT INTO audit_logs (request_id, actor_type, actor_user_id, event_type, action,
                             resource_type, resource_id, result, data)
                  VALUES ($1, 'USER', $2, 'ADMINISTRATIVE', $3, $4, $5, 'SUCCESS',
-                         jsonb_build_object('user_id', $6::bigint))",
+                         jsonb_strip_nulls(jsonb_build_object('user_id', $6::bigint,'expires_at_unix_seconds',$7::bigint)))",
             )
             .bind(request_id.to_string())
             .bind(actor)
@@ -150,6 +165,7 @@ impl AccessAdminHandler {
             .bind(resource_type)
             .bind(resource_id.to_string())
             .bind(user_id)
+            .bind(expires_at_unix_seconds)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
@@ -160,6 +176,15 @@ impl AccessAdminHandler {
 }
 
 fn db_status(e: sqlx::Error, request_id: Uuid) -> Status {
+    if e.as_database_error().is_some_and(|error| {
+        error.code().as_deref() == Some("23514")
+            && matches!(
+                error.constraint(),
+                Some("user_roles_check" | "user_permissions_check")
+            )
+    }) {
+        return Status::invalid_argument("권한 부여 시각보다 늦은 만료 시각을 지정하세요.");
+    }
     telemetry::log_db_error("access.administration", None, Some(request_id), &e);
     Status::internal("권한 관리 요청을 처리할 수 없습니다.")
 }
@@ -170,14 +195,15 @@ async fn set_role(
     role: i64,
     actor: i64,
     assigned: bool,
+    expires_at: Option<DateTime<Utc>>,
 ) -> Result<bool, sqlx::Error> {
     let result = if assigned {
         // 이미 유효한 역할은 기존 부여 시각과 만료일을 보존한다.
-        sqlx::query("INSERT INTO user_roles (user_id, role_id, assigned_by) VALUES ($1,$2,$3)
+        sqlx::query("INSERT INTO user_roles (user_id, role_id, assigned_by, expires_at) VALUES ($1,$2,$3,$4)
             ON CONFLICT (user_id, role_id) DO UPDATE SET assigned_by = EXCLUDED.assigned_by,
-                assigned_at = EXCLUDED.assigned_at, expires_at = NULL
-            WHERE user_roles.expires_at <= statement_timestamp() OR user_roles.assigned_at > statement_timestamp()")
-            .bind(user).bind(role).bind(actor).execute(db).await?
+                assigned_at = EXCLUDED.assigned_at, expires_at = EXCLUDED.expires_at
+            WHERE (EXCLUDED.expires_at IS NOT NULL AND user_roles.expires_at IS DISTINCT FROM EXCLUDED.expires_at) OR user_roles.expires_at <= statement_timestamp() OR user_roles.assigned_at > statement_timestamp()")
+            .bind(user).bind(role).bind(actor).bind(expires_at).execute(db).await?
     } else {
         sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2")
             .bind(user)
@@ -194,6 +220,7 @@ async fn set_permission(
     permission: i64,
     actor: i64,
     effect: PermissionOverride,
+    expires_at: Option<DateTime<Utc>>,
 ) -> Result<bool, sqlx::Error> {
     let result = if effect == PermissionOverride::Clear {
         // CLEAR는 직접 지정을 제거하므로 역할로 받은 권한이 다시 적용될 수 있다.
@@ -208,13 +235,13 @@ async fn set_permission(
         } else {
             "DENY"
         };
-        sqlx::query("INSERT INTO user_permissions (user_id, permission_id, assigned_by, effect)
-            VALUES ($1,$2,$3,$4::user_permissions_effect_type)
+        sqlx::query("INSERT INTO user_permissions (user_id, permission_id, assigned_by, effect, expires_at)
+            VALUES ($1,$2,$3,$4::user_permissions_effect_type,$5)
             ON CONFLICT (user_id, permission_id) DO UPDATE SET effect = EXCLUDED.effect,
-                assigned_by = EXCLUDED.assigned_by, assigned_at = EXCLUDED.assigned_at, expires_at = NULL
-            WHERE user_permissions.effect <> EXCLUDED.effect OR user_permissions.expires_at <= statement_timestamp()
+                assigned_by = EXCLUDED.assigned_by, assigned_at = EXCLUDED.assigned_at, expires_at = EXCLUDED.expires_at
+            WHERE (EXCLUDED.expires_at IS NOT NULL AND user_permissions.expires_at IS DISTINCT FROM EXCLUDED.expires_at) OR user_permissions.effect <> EXCLUDED.effect OR user_permissions.expires_at <= statement_timestamp()
                OR user_permissions.assigned_at > statement_timestamp()")
-            .bind(user).bind(permission).bind(actor).bind(effect).execute(db).await?
+            .bind(user).bind(permission).bind(actor).bind(effect).bind(expires_at).execute(db).await?
     };
     Ok(result.rows_affected() > 0)
 }
@@ -239,6 +266,7 @@ impl AccessAdministration for AccessAdminHandler {
                 id: input.role_id,
                 assigned,
             },
+            input.expires_at_unix_seconds,
         )
         .await
     }
@@ -260,6 +288,7 @@ impl AccessAdministration for AccessAdminHandler {
                 id: input.permission_id,
                 effect,
             },
+            input.expires_at_unix_seconds,
         )
         .await
     }

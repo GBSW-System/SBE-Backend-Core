@@ -1,4 +1,9 @@
 mod academics;
+mod account_directory;
+mod directory_rpc {
+    tonic::include_proto!("sbe.directory.v1");
+}
+
 mod access_admin;
 mod authentication;
 mod database;
@@ -103,7 +108,12 @@ async fn main() -> Result<()> {
     let execution_service =
         execution_rpc::event_execution_server::EventExecutionServer::with_interceptor(
             event_execution::EventExecution::new(db.clone()),
-            gateway_auth,
+            gateway_auth.clone(),
+        );
+    let account_directory_service =
+        directory_rpc::account_directory_server::AccountDirectoryServer::with_interceptor(
+            account_directory::AccountDirectory::new(db.clone()),
+            gateway_auth.clone(),
         );
     let worker_db = db.clone();
 
@@ -189,6 +199,7 @@ async fn main() -> Result<()> {
         .add_service(school_service)
         .add_service(academic_service)
         .add_service(execution_service)
+        .add_service(account_directory_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.
