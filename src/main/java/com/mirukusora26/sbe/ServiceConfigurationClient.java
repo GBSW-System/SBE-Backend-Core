@@ -2,71 +2,16 @@ package com.mirukusora26.sbe;
 
 import com.mirukusora26.sbe.grpc.registry.v1.*;
 import io.grpc.ManagedChannel;
-import io.grpc.Metadata;
-import io.grpc.Status;
-import io.grpc.stub.MetadataUtils;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.util.concurrent.TimeUnit;
-import java.util.UUID;
-import org.slf4j.MDC;
-
-// Spring이 이 클래스의 인스턴스를 만들고, 이후 컨트롤러를 주입한다.
 @Service
 public class ServiceConfigurationClient {
-
-    // Java가 Rust로 보낼 두 gPRC 헤더의 이름
-    private static final Metadata.Key<String> GATEWAY_TOKEN =
-            Metadata.Key.of("x-sbe-gateway-token", Metadata.ASCII_STRING_MARSHALLER);
-    private static final Metadata.Key<String> AUTHORIZATION =
-            Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
-    private static final Metadata.Key<String> REQUEST_ID =
-            Metadata.Key.of("x-request-id", Metadata.ASCII_STRING_MARSHALLER);
-
-    // 모든 호출이 공유하는 스텁, 여기에는 게이트웨이 토큰만 붙인다.
     private final ServiceRegistryGrpc.ServiceRegistryBlockingStub registry;
+    private final GatewayRpc gateway;
 
-    public ServiceConfigurationClient(
-            ManagedChannel registryChannel,
-            @Value("${SBE_GATEWAY_TOKEN}") String gatewayToken
-    ) {
-        // registryChannel은 앞에서 만든 RegistryGrpcConfig의 @Bean이다.
-        // 게이트웨이 토큰은 시작 시 한 번 검증한다.
-        if (gatewayToken.isEmpty() ||
-                !gatewayToken.chars().allMatch(c -> c >= '!' && c <= '~')) {
-            throw new IllegalStateException(
-                    "SBE_GATEWAY_TOKEN에 공백 없는 ASCII 토큰을 설정하세요."
-            );
-        }
-
-        var headers = new Metadata();
-        headers.put(GATEWAY_TOKEN, gatewayToken);
-
-        this.registry = ServiceRegistryGrpc.newBlockingStub(registryChannel)
-                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
-    }
-
-    // 공용 스텁에는 게이트웨이 토큰이 이미 있다.
-    private ServiceRegistryGrpc.ServiceRegistryBlockingStub userStub(String authorization) {
-        if (authorization == null || !authorization.startsWith("Bearer ")
-                || authorization.length() == 7
-                || !authorization.substring(7).chars().allMatch(c -> c >= '!' && c <= '~')) {
-            throw Status.UNAUTHENTICATED
-                    .withDescription("세션 토큰이 필요합니다.")
-                    .asRuntimeException();
-        }
-
-        var headers = new Metadata();
-        headers.put(AUTHORIZATION, authorization);
-
-        // 현재 HTTP 요청에서 발급한 ID를 이 RPC에만 붙인다.
-        String reqId = MDC.get(RequestIdFilter.MDC_KEY);
-        headers.put(REQUEST_ID, reqId != null ? reqId : UUID.randomUUID().toString());
-
-        return registry
-                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers))
-                .withDeadlineAfter(3, TimeUnit.SECONDS);
+    public ServiceConfigurationClient(ManagedChannel registryChannel, GatewayRpc gateway) {
+        this.registry = ServiceRegistryGrpc.newBlockingStub(registryChannel);
+        this.gateway = gateway;
     }
 
     // 기존 GET 컨트롤러가 호출하는 메서드. 호출 방식은 그대로다.
@@ -75,7 +20,7 @@ public class ServiceConfigurationClient {
                 .setServiceId(serviceId)
                 .build();
 
-        return userStub(authorization).getServiceConfiguration(request);
+        return gateway.forSession(registry, authorization).getServiceConfiguration(request);
     }
 
     // 저장한 리비전에 저장된 설정과 당시 리비전 번호를 반환한다.
@@ -87,7 +32,7 @@ public class ServiceConfigurationClient {
                 .build();
 
         // 기존 조회와 같은 인증 헤더, 요청 ID, 3초 제한을 사용한다.
-        return userStub(authorization).getServiceConfigurationAtRevision(request);
+        return gateway.forSession(registry, authorization).getServiceConfigurationAtRevision(request);
 
     }
 
@@ -101,7 +46,7 @@ public class ServiceConfigurationClient {
             request.setBeforeRevision(beforeRevision);
         }
 
-        return userStub(authorization).listServiceConfigurationRevisions(request.build());
+        return gateway.forSession(registry, authorization).listServiceConfigurationRevisions(request.build());
     }
 
     public long restoreConfiguration(long serviceId, long expectedRevision,
@@ -113,7 +58,7 @@ public class ServiceConfigurationClient {
                 .build();
 
         // Rust가 사용자 세션으로 쓰기 권한과 복원 작업자를 확인한다.
-        return userStub(authorization).restoreServiceConfiguration(request)
+        return gateway.forSession(registry, authorization).restoreServiceConfiguration(request)
                 .getConfigurationRevision();
     }
 
@@ -126,7 +71,7 @@ public class ServiceConfigurationClient {
                 .setConfigurationJson(configurationJson)
                 .build();
 
-        return userStub(authorization)
+        return gateway.forSession(registry, authorization)
                 .updateServiceConfiguration(request)
                 .getConfigurationRevision();
     }

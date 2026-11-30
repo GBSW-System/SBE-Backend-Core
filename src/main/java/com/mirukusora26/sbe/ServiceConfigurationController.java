@@ -92,17 +92,7 @@ public class ServiceConfigurationController {
 
     @ExceptionHandler(StatusRuntimeException.class)
     public ResponseEntity<ApiError> handleGrpcError(StatusRuntimeException e) {
-        // HTTP 상태는 기존 규칙을 유지하고, 클라이언트가 분기할 수 있는 코드를 붙인다.
-        return switch (e.getStatus().getCode()) {
-            case UNAUTHENTICATED -> ApiError.response(HttpStatus.UNAUTHORIZED, "AUTHENTICATION_REQUIRED");
-            case PERMISSION_DENIED -> ApiError.response(HttpStatus.FORBIDDEN, "PERMISSION_DENIED");
-            case INVALID_ARGUMENT -> ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT");
-            case NOT_FOUND -> ApiError.response(HttpStatus.NOT_FOUND, "SERVICE_NOT_FOUND");
-            case ABORTED -> ApiError.response(HttpStatus.CONFLICT, "REVISION_CONFLICT");
-            case UNAVAILABLE -> ApiError.response(HttpStatus.SERVICE_UNAVAILABLE, "UPSTREAM_UNAVAILABLE");
-            case DEADLINE_EXCEEDED -> ApiError.response(HttpStatus.GATEWAY_TIMEOUT, "UPSTREAM_TIMEOUT");
-            default -> ApiError.response(HttpStatus.BAD_GATEWAY, "UPSTREAM_ERROR");
-        };
+        return ApiError.fromGrpc(e, "SERVICE_NOT_FOUND", "REVISION_CONFLICT");
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
