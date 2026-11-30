@@ -1,3 +1,4 @@
+mod access_admin;
 mod authentication;
 mod database;
 mod gateway_auth;
@@ -14,13 +15,15 @@ mod security_rpc {
     tonic::include_proto!("sbe.security.v1");
 }
 
+use access_admin::AccessAdminHandler;
 use anyhow::{Context, Result};
 use authentication::AuthenticationHandler;
-use security_rpc::authentication_server::AuthenticationServer;
 use database::Database;
 use gateway_auth::GatewayAuth;
 use registry::service_registry_server::ServiceRegistryServer;
 use registry_handler::RegistryHandler;
+use security_rpc::access_administration_server::AccessAdministrationServer;
+use security_rpc::authentication_server::AuthenticationServer;
 use std::{env, time::Duration};
 use tonic::transport::Server;
 use tonic_health::{ServingStatus, server::health_reporter};
@@ -66,8 +69,12 @@ async fn main() -> Result<()> {
         RegistryHandler::new(db.clone()),
         gateway_auth.clone(),
     );
-    let authentication_service =
-        AuthenticationServer::with_interceptor(AuthenticationHandler::new(db.clone()), gateway_auth);
+    let authentication_service = AuthenticationServer::with_interceptor(
+        AuthenticationHandler::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let access_service =
+        AccessAdministrationServer::with_interceptor(AccessAdminHandler::new(db.clone()), gateway_auth);
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
     #[cfg(unix)]
@@ -141,6 +148,7 @@ async fn main() -> Result<()> {
         .add_service(health_service)
         .add_service(registry_service)
         .add_service(authentication_service)
+        .add_service(access_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     let grace_expired = async {
