@@ -33,20 +33,54 @@ pub(super) async fn list_catalog(
 ) -> Result<Response<CatalogPage>, Status> {
     let mut s = d.session(&req, Some(ACCESS), false).await?;
     let q = req.into_inner();
-    let mut items = sqlx::query(if kind(q.kind)?==CatalogKind::Role { "SELECT id,code,name,is_active,is_system,NULL::bigint AS service_id,revision FROM roles WHERE id>$1 ORDER BY id LIMIT 21" } else { "SELECT id,code,name,is_active,is_system,service_id,revision FROM permissions WHERE id>$1 ORDER BY id LIMIT 21" })
-    .bind(after(q.after_id)?)
+    let query = if kind(q.kind)? == CatalogKind::Role {
+        "SELECT id,code,name,is_active,is_system,NULL::bigint AS service_id,revision FROM roles
+         WHERE id>$1 ORDER BY id LIMIT 21"
+    } else {
+        "SELECT id,code,name,is_active,is_system,service_id,revision FROM permissions
+         WHERE id>$1 ORDER BY id LIMIT 21"
+    };
+    let rows = sqlx::query(query)
+        .bind(after(q.after_id)?)
+        .fetch_all(&mut *s.tx)
+        .await
+        .map_err(db_err)?;
+    s.finish(catalog_page(rows)).await
+}
+
+pub(super) async fn list_service_permissions(
+    d: &AccountDirectory,
+    req: Request<ServicePermissionsQuery>,
+) -> Result<Response<CatalogPage>, Status> {
+    let mut s = d.session(&req, Some(ACCESS), false).await?;
+    let q = req.into_inner();
+    let service = id(q.service_id)?;
+    let cursor = after(q.after_id)?;
+    sqlx::query("SELECT id FROM services WHERE id=$1 FOR KEY SHARE")
+        .bind(service)
+        .fetch_optional(&mut *s.tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(missing)?;
+    let rows = sqlx::query(
+        "SELECT id,code,name,is_active,is_system,service_id,revision FROM permissions
+         WHERE service_id=$1 AND id>$2 ORDER BY id LIMIT 21",
+    )
+    .bind(service)
+    .bind(cursor)
     .fetch_all(&mut *s.tx)
     .await
-    .map_err(db_err)?
-    .into_iter()
-    .map(entry)
-    .collect();
+    .map_err(db_err)?;
+    s.finish(catalog_page(rows)).await
+}
+
+fn catalog_page(rows: Vec<PgRow>) -> CatalogPage {
+    let mut items = rows.into_iter().map(entry).collect();
     let next_after_id = page(&mut items, |r| r.id);
-    s.finish(CatalogPage {
+    CatalogPage {
         items,
         next_after_id,
-    })
-    .await
+    }
 }
 pub(super) async fn get_catalog(
     d: &AccountDirectory,

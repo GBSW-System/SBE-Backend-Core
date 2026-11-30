@@ -3,7 +3,7 @@ mod initialize_db;
 mod tests;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use sqlx::{PgPool, query_scalar};
+use sqlx::PgPool;
 
 #[derive(Clone)]
 pub struct Database {
@@ -107,11 +107,12 @@ impl Database {
 
             ReadQuery::EnrolledCount(year) => {
                 // COUNT(*)는 조건을 만족하는 행이 없어도 값 0인 한 행을 반환한다.
-                let count = sqlx::query_scalar("SELECT COUNT(*) FROM enrollments
-                                                                   WHERE academic_year = $1 AND status = 'ENROLLED'")
-                    .bind(year)
-                    .fetch_one(&self.pool)
-                    .await?;
+                let count = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM enrollments WHERE academic_year = $1 AND status = 'ENROLLED'",
+                )
+                .bind(year)
+                .fetch_one(&self.pool)
+                .await?;
 
                 Ok(ReadResult::EnrolledCount(count))
             }

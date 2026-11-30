@@ -1,0 +1,952 @@
+# SBE 코어 API 레퍼런스 · Java 서브 백엔드용
+
+급식·시간표 등 Java 서브 백엔드가 **Spring `RestClient`로 코어 REST API를 호출하는 방법**을 정리합니다. 각 API 표에서 경로·인증·요청 필드와 Java 응답 타입을 확인할 수 있습니다.
+
+Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 95개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
+
+## 목차
+
+1. [Java 빠른 시작 · 공통 Starter와 위임 검증](#java) · [급식·시간표 API 입력과 반환값](#subservices)
+2. [호출 방법, 타입 표기, 오류](#common)
+3. [계정·인증·권한](#identity) — [로그인·비밀번호](#login) · [개인정보·환경설정](#profiles) · [권한 등록·조회·부여](#permissions)
+4. [서비스 등록·서비스 계정·설정 이력·포트](#services) — [서비스 등록·계정 발급](#registration) · [설정·리비전 복원](#configuration) · [포트 보고·조회](#ports)
+5. [학사·조직·동아리](#academics) — [학적·배정 이력](#enrollment) · [명단·동아리·일괄 배정](#academic-catalog)
+6. [학적 연동·사용자 위임](#bridge)
+7. [서비스 운영·감사·모니터링](#operations) — [계정 유지보수·점검](#maintenance) · [설정 스키마·플래그](#flags) · [감사·지표](#audit)
+8. [이벤트·작업 실행](#events)
+9. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
+
+<a id="java"></a>
+
+## Java 서브 백엔드에서 시작하기
+
+코어 REST의 로컬 기본 주소는 `http://127.0.0.1:8080/api/sbe`입니다. 코어 API 표의 상대 경로는 이 주소를 기준으로 합니다. 예를 들어 `GET /me`의 전체 경로는 `GET /api/sbe/me`입니다. 서비스 간 gRPC 메서드는 기존 Protobuf 계약을 사용합니다.
+
+### 1. 새 Java 서비스의 필수 연결 코드
+
+모든 서비스는 `/api/{서비스 코드}/{리소스}` 형식의 HTTP 경로를 사용합니다. 서비스 코드는 코어에 등록한 `code`입니다. 영문 소문자로 시작하고 소문자·숫자·하이픈·밑줄을 포함해 최대 64자까지 쓸 수 있습니다.
+
+예를 들어 코어의 포트 목록은 `GET /api/sbe/admin/ops/ports`, 급식 조회는 `GET /api/slbe/schools/{schoolId}/meals`입니다. [급식·시간표 서비스의 요청과 응답](#subservices)
+
+`SBE/SBackEnd`, `SBE/SLBE`, `SBE/STBE`를 같은 상위 폴더에 둡니다. 새 서브 백엔드의 `settings.gradle.kts`와 `build.gradle.kts`에는 각각 아래 한 줄을 넣으세요.
+
+```kotlin
+// settings.gradle.kts
+includeBuild("../SBackEnd/sbe-spring-boot-starter")
+```
+
+```kotlin
+// build.gradle.kts 의 dependencies 안
+implementation("com.mirukusora26.sbe:sbe-spring-boot-starter:0.1.0")
+```
+
+Spring 설정에 서비스 식별 빈을 한 번 등록합니다. Starter가 이 코드로 서블릿의 전체 경로를 설정하므로 컨트롤러에는 `/schools`처럼 리소스 경로만 적습니다.
+
+```java
+import com.mirukusora26.sbe.starter.SubBackend;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration(proxyBeanMethods = false)
+class ServiceConfig {
+    @Bean
+    SubBackend subBackend() {
+        return new SubBackend("slbe");
+    }
+}
+```
+
+| 개발자가 연결할 위치 | 함수 또는 동작 |
+| --- | --- |
+| 애플리케이션 시작 | Spring Boot `main`이 스캔하는 설정에 `SubBackend` 빈을 등록합니다. `serviceCode()`는 등록 코드, `apiPrefix()`는 공개 경로를 반환합니다. |
+| 사용자 대신 실행하는 API | 주입받은 `CoreDelegationClient.requireUser(authorization, "meals.manage")`로 요청 헤더를 검증한 뒤 업무를 실행합니다. scope는 각 핸들러에 고정합니다. 반환값은 코어가 확인한 사용자 ID(`long`)입니다. |
+| 학생 본인의 주간 시간표 | `requireTimetableWeek(authorization, monday)`가 돌려준 날짜별 학급으로 데이터를 조회합니다. 주중 반 이동이 있으면 해당 날짜의 학급을 사용합니다. |
+| 포트 보고 | 서비스 토큰에 `ports.report`를 부여하면 Starter가 실제로 열린 포트를 자동 보고하고 기본 30초마다 갱신합니다. 보고 주기(`SBE_PORT_REPORT_INTERVAL`)는 90초보다 짧게 설정합니다. 마지막 보고 후 90초가 지나면 코어 목록에서 빠집니다. |
+
+`SBE_API_URL`에는 코어 주소, `SBE_SERVICE_ID`와 `SBE_SERVICE_TOKEN`에는 해당 서비스에 발급한 값을 넣습니다. 원격 코어는 HTTPS를 사용합니다. 컨테이너 내부 수신 포트와 공개 포트가 다르면 `SBE_PUBLISHED_HTTP_PORT`에 외부 포트를 설정하세요. [서비스 등록·실행 가이드](HowToContain.md)
+
+### 2. 관리 기능에서 모든 페이지 읽기
+
+다음은 관리자 전용 기능의 예입니다. `GET /admin/services/{serviceId}/permissions`는 `core.access.manage` 사용자 세션이 필요합니다.
+
+`adminSession`에는 로그인 응답의 `accessToken` 원문을 전달하세요.
+
+`setBearerAuth`가 `Bearer ` 접두사를 붙입니다.
+
+<!-- file: AdminPermissionReader.java -->
+```java
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import org.springframework.web.client.RestClient;
+
+public record AdminPermissionReader(RestClient core) {
+    public record Permission(long id, String code, String name, boolean active,
+                             boolean system, Long serviceId, long revision) {}
+    public record Page(List<Permission> items, Long nextAfterId) {}
+
+    public List<Permission> listAll(long serviceId, String adminSession) {
+        var result = new ArrayList<Permission>();
+        Long cursor = null;
+        do {
+            String path = "/admin/services/{id}/permissions";
+            var request = core.get();
+            var page = Objects.requireNonNull((cursor == null
+                    ? request.uri(path, serviceId)
+                    : request.uri(path + "?afterId={cursor}", serviceId, cursor))
+                    .headers(h -> h.setBearerAuth(adminSession))
+                    .retrieve()
+                    .body(Page.class));
+            result.addAll(page.items());
+            cursor = page.nextAfterId();
+        } while (cursor != null);
+        return List.copyOf(result);
+    }
+}
+```
+
+호출은 `permissionReader.listAll(serviceId, adminSession)`입니다.
+
+반환 타입은 `List<AdminPermissionReader.Permission>`입니다.
+빈 서비스는 빈 리스트를 반환합니다.
+
+한 페이지는 최대 20개이며, 마지막 페이지의 `nextAfterId`는 null이므로 DTO에는 `Long`을 씁니다.
+
+예를 들어 서비스 12에 대한 첫 페이지의 **실제 HTTP 본문 형태**는 다음과 같습니다.
+
+```json
+{"items":[{"id":101,"code":"service.12.meals.publish","name":"식단 게시","active":true,"system":false,"serviceId":12,"revision":0}],"nextAfterId":null}
+```
+
+이 관리자 예제에는 코어 기본 주소(`/api/sbe` 포함)로 만든 Spring `RestClient`를 전달하세요. `listAll`은 각 요청에 관리자의 로그인 토큰을 붙입니다.
+
+<a id="subservices"></a>
+
+### 3. 급식·시간표 서비스의 요청과 응답
+
+급식은 기본 포트 `8081`, 시간표는 `8082`에서 아래 **전체 경로**를 받습니다. 위임이 필요한 요청에는 사용자가 코어의 `POST /api/sbe/me/delegations`에서 해당 서비스 ID와 scope로 발급받은 `token`을 `Authorization: Bearer <token>`으로 보냅니다. 날짜는 `YYYY-MM-DD` 문자열입니다.
+
+| 서비스 | HTTP 경로 | 권한 | 요청 필드와 Java 타입 | 성공 응답 |
+| --- | --- | --- | --- | --- |
+| 급식 | `POST /api/slbe/schools` | `meals.manage` | JSON `{name?: String, educationOfficeCode?: String, schoolCode?: String}`. 정확한 학교명 또는 두 코드가 필요합니다. 교육청 코드를 학교명과 함께 보내면 검색 범위를 좁힙니다. | `200 School`. 같은 학교를 다시 등록하면 같은 ID를 받습니다. |
+| 급식 | `GET /api/slbe/schools/{schoolId}/meals` | 공개 | 경로 `schoolId: long`은 SLBE 학교 ID. 쿼리 `date: LocalDate` 필수 | `200 List<Meal>`. 식단이 없으면 `[]`입니다. |
+| 시간표 | `GET /api/stbe/me/week` | `timetable.self` | 쿼리 `date?: LocalDate`. 생략하면 한국 시간 오늘이 속한 주를 조회합니다. | `200 {weekStart: LocalDate, lessons: List<Lesson>}`. 주 시작은 월요일이며, 날짜별로 본인에게 배정된 학급의 수업만 포함합니다. |
+| 시간표 | `PUT /api/stbe/classes/{classId}/lessons/{date}/{period}` | `timetable.manage` | 경로 `classId: long`(양수), `date: LocalDate`, `period: int`(1~20). JSON `{expectedRevision: long, subject?: String ∪ null, room?: String ∪ null}` | `200 {revision: long}`. 첫 저장은 `expectedRevision: 0`, 다음 저장은 직전 응답의 리비전을 사용합니다. |
+
+- `School`은 `{id: long, name: String, location: String, educationOfficeCode: String, schoolCode: String}`입니다. 학교 코드의 앞자리 0을 유지하려면 문자열로 보내세요.
+- `Meal`은 `{mealType: String, caloriesKcal: BigDecimal ∪ null, items: List<MealItem>}`, `MealItem`은 `{name: String, allergenCodes: List<Integer>}`입니다. 끼니는 `BREAKFAST`, `LUNCH`, `DINNER` 순서입니다.
+- `Lesson`은 `{date: LocalDate, classId: long, period: int, subject: String, room: String ∪ null, revision: long}`입니다. 시간표 저장 시 과목은 최대 120자, 교실은 최대 80자입니다. 과목과 교실을 모두 `null`로 보내면 그 교시를 비우는 새 리비전이 저장됩니다.
+- 학교명 검색 결과가 여러 곳이면 `409`의 `candidates`에서 코드를 골라 등록합니다. 일치하는 학교가 없으면 `404`입니다. 시간표의 리비전이 오래되면 `409`입니다. 위임이 필요한 세 경로는 토큰이 없으면 `401`, 코어가 권한을 거절하면 `403`을 반환합니다.
+
+<a id="common"></a>
+
+## 호출 방법과 공통 타입
+
+로컬 REST 기본 주소는 `http://127.0.0.1:8080/api/sbe`입니다. 표의 경로를 이 주소 뒤에 붙입니다. JSON 본문에는 `Content-Type: application/json`을 사용합니다.
+
+| 호출자 | 헤더 및 식별 방법 |
+| --- | --- |
+| 사용자 또는 관리자 | `Authorization: Bearer <사용자 accessToken>`. 로그인 응답에서 받습니다. 관리자 작업은 표에 명시한 권한도 필요합니다. |
+| 서비스 계정 | `Authorization: Bearer <서비스 계정 accessToken>`. 해당 계정에 부여한 scope를 검사합니다. 자신의 서비스 리소스를 다루는 API는 토큰에서 소유 서비스를 식별합니다. |
+| 사용자 위임 | 사용자가 위임 토큰을 발급받고, 서브 백엔드가 **서비스 계정 토큰을 헤더에**, **사용자의 위임 토큰을 본문에** 넣어 코어에 확인합니다. |
+| 요청 추적 | Java가 각 HTTP 요청에 UUID를 생성합니다. 응답 헤더 `X-Request-ID`와 오류 본문의 `requestId`로 같은 요청을 찾을 수 있습니다. |
+
+**타입 읽는 법.** 아래 REST 표는 `JSON 필드명: Java 타입` 순서로 읽습니다. 예를 들어 `{serviceId: long, nextAfterId: Long ∪ null}`은 Java에서 `record PageInfo(long serviceId, Long nextAfterId) {}`로 받을 수 있습니다. 대문자로 시작하는 응답 모델 이름은 서브 백엔드가 정의할 DTO의 예시입니다.
+
+| REST 값 | Java DTO에서 사용할 타입·처리 |
+| --- | --- |
+| 필수 정수·참거짓 | 64비트는 `long`, 32비트는 `int`, 참거짓은 `boolean`입니다. 생략 가능하거나 null이 될 수 있으면 `Long`, `Integer`, `Boolean`을 씁니다. |
+| 문자열·배열 | `String`, `List<T>`입니다. 숫자 배열은 `List<Long>`처럼 래퍼를 씁니다. 제네릭 응답을 직접 역직렬화할 때는 `body(new ParameterizedTypeReference<List<MyDto>>() {})`로 원소 타입을 전달합니다. |
+| 날짜·시간·UUID | 날짜 문자열은 `LocalDate`(`YYYY-MM-DD`), 오프셋이 있는 시각 문자열은 `OffsetDateTime`, UUID 문자열은 `UUID`입니다. **Unix 초로 명시된 필드**의 JSON 값은 정수이고 Java 타입은 `long` 또는 `Long`입니다. |
+| 임의 JSON·JSON 객체 | Spring Boot 4의 Jackson 3에서는 `tools.jackson.databind.JsonNode`, 객체만 허용할 때는 `tools.jackson.databind.node.ObjectNode`를 쓸 수 있습니다. 실제 요청에는 구조화된 JSON을 보냅니다. |
+| 생략·null | `field?: T`는 키 생략 가능, `T ∪ null`은 명시적 JSON null 허용입니다. 두 상태를 구분해야 하는 PATCH는 `ObjectNode`로 작성합니다. 변경할 키만 넣고, 명시적으로 비울 때는 `putNull("필드명")`을 사용합니다. 응답에서 `node.has("필드명")`와 `node.path("필드명").isNull()`로 구분할 수 있습니다. |
+
+`{id}`는 경로 변수, `afterId` 같은 커서는 쿼리 파라미터입니다. 명시된 예외 외에 숫자 리소스 ID는 양의 `long`입니다.
+
+**리비전과 페이지.** 변경할 때 요구하는 `expectedRevision`은 **변경할 대상**의 현재 리비전입니다. 예를 들어 서비스 계정의 리비전과 서비스 설정의 리비전은 별개입니다. 페이지 조회는 첫 요청에서 커서를 생략하고, 응답의 다음 커서를 같은 경로의 대응하는 쿼리에 넣습니다. 다음 커서가 null이거나 생략되면 마지막 페이지입니다.
+
+### 오류 응답
+
+코어가 매핑한 오류 본문은 Java의 `record ApiError(String code, String requestId) {}`로 받을 수 있습니다. Spring의 `retrieve()`는 4xx·5xx에서 `RestClientResponseException`을 던집니다. 예외의 `getStatusCode()`와 응답 헤더 `X-Request-ID`로 추적하고, 본문이 코어 JSON일 때 `getResponseBodyAs(ApiError.class)`로 원인을 읽습니다. 항상 본문이 없는 `204` 호출에는 `retrieve().toBodilessEntity()`를 씁니다. 작업 수령처럼 `200`과 `204`가 모두 정상인 경우에는 `toEntity(Delivery.class)`의 상태 코드를 먼저 확인합니다. 아래는 공통 매핑이며, 각 기능의 예외 코드는 해당 절을 참조하세요.
+
+| HTTP | 대표 `code` | 의미 |
+| --- | --- | --- |
+| 400 | `INVALID_ARGUMENT`, `INVALID_REQUEST_BODY` | 입력값, JSON 형식 또는 필수 필드 확인 |
+| 401 | `AUTHENTICATION_REQUIRED` | 토큰 누락·만료·폐기 등 인증 오류. `WWW-Authenticate: Bearer`가 함께 올 수 있습니다. |
+| 403 | `PERMISSION_DENIED` | 인증은 유효하지만 작업에 필요한 권한 부족 |
+| 404 | 대상별 코드 | 서비스·계정·리비전 등 요청 대상이 없음 |
+| 409 | `REVISION_CONFLICT` 등 | 오래된 리비전, 중복 또는 상태 충돌. 대상의 현재 값을 다시 조회합니다. |
+| 429 | `RESOURCE_EXHAUSTED` | 동시 작업 등 처리 한도 도달 |
+| 502 / 503 / 504 | `UPSTREAM_ERROR` / `UPSTREAM_UNAVAILABLE` / `UPSTREAM_TIMEOUT` | 내부 호출 오류 / 코어 사용 불가 / 내부 호출 시간 초과 |
+
+컨트롤러가 별도로 처리하는 경우(예: 로그인 본문 크기 초과)에는 다른 코드가 반환됩니다. Spring이 요청 매핑이나 HTTP 파싱 단계에서 직접 생성한 오류는 다른 본문 형식일 수 있습니다. [공통 오류 매핑](../src/main/java/com/mirukusora26/sbe/web/ApiError.java)
+
+<a id="identity"></a>
+
+## 계정과 인증
+
+모든 경로 변수(`userId`, `serviceId`, `roleId`, `permissionId`, `entryId`, `sessionId`)는 필수 양의 `long`다. 권한 열의 **본인**은 유효한 사용자 세션, **계정**은 `core.accounts.manage`, **개인정보**는 `core.private.manage`, **권한관리**는 `core.access.manage`, **권한감사**는 `core.access.audit.read`가 있는 사용자 세션이다. **공개** 경로는 사용자 세션 헤더 없이 호출한다. `204`와 이 절의 `202` 응답에는 본문이 없다.
+
+<a id="login"></a>
+
+### 로그인·세션·비밀번호
+
+| 메서드·경로 | 권한 | 입력 | 성공 응답과 용도 |
+| --- | --- | --- | --- |
+| `POST /auth/login` | 공개 | 본문 `{loginId: String, password: String}` | `200 SessionToken` · 로그인 후 8시간 세션 발급 |
+| `POST /auth/logout` | 본인 | 없음 | `204` · 요청에 쓴 세션 폐기 |
+| `GET /me/sessions` | 본인 | 쿼리 `afterId?: Long` | `200 Page<SessionView>` · 만료·폐기되지 않은 내 세션 목록 |
+| `DELETE /me/sessions/{sessionId}` | 본인 | 경로의 세션 ID | `204` · 내 세션 한 개 폐기 |
+| `DELETE /admin/users/{userId}/sessions` | 계정 | 경로의 사용자 ID | `204` · 대상의 모든 세션 폐기 |
+| `POST /admin/users/{userId}/invitations` | 계정 | 본문 `{loginId: String}` | `201 Ticket` · 로그인 자격증명이 아직 없는 PENDING 또는 ACTIVE 계정에 초대 티켓 발급 |
+| `POST /auth/activate` | 공개 | 본문 `{token: String, newPassword: String}` | `204` · 초대 티켓 사용, 로그인 자격증명 설정 및 계정 활성화 |
+| `POST /auth/password-reset/requests` | 공개 | 본문 `{loginId: String}` | `202` · 관리자에게 재설정 요청. 형식이 유효한 미등록 아이디에도 같은 응답 |
+| `GET /admin/password-reset/requests` | 계정 | 쿼리 `afterId?: Long` | `200 Page<User>` · 재설정을 요청한 계정 목록 |
+| `POST /admin/users/{userId}/password-resets` | 계정 | 경로의 사용자 ID | `201 Ticket` · 로그인 자격증명이 있는 ACTIVE 계정에 재설정 티켓 발급 |
+| `POST /auth/password-reset/complete` | 공개 | 본문 `{token: String, newPassword: String}` | `204` · 재설정 티켓 사용, 비밀번호 변경 및 기존 세션 폐기 |
+| `POST /me/password` | 본인 | 본문 `{currentPassword: String, newPassword: String}` | `204` · 현재 비밀번호 대조 후 변경. 현재 세션을 포함한 기존 세션 폐기 |
+
+- `SessionToken` = `{accessToken: String, expiresAtUnixSeconds: long}`. `Ticket` = `{token: String, expiresAt: long}`. `SessionView` = `{id: long, createdAt: long, expiresAt: long, current: boolean}`. 시간은 Unix 초다. 로그인 응답의 `accessToken`은 후속 요청의 Bearer 값이고, `Ticket.token`은 초대·재설정 완료 본문에 넣는다. 티켓은 일회용이며 유효시간은 15분이다. 같은 사용자의 티켓을 재발급하면 이전 티켓이 교체된다.
+- 로그인 아이디는 최대 100자이며 비밀번호는 UTF-8 최대 1,024바이트다. 새 비밀번호는 최소 12자이며 NUL은 허용하지 않는다. 로그인 본문이 16 KiB를 초과하면 `413 LOGIN_BODY_TOO_LARGE`, 유효하지 않은 자격증명·잠긴 계정·만료된 티켓은 `401`이다. 로그인 5회 실패 시 15분 동안 잠긴다. 로그인·티켓 발급 응답에는 `Cache-Control: no-store`가 적용된다.
+- 시스템 권한을 보유한 대상의 티켓 발급, 계정 변경, 전체 세션 폐기에는 담당자의 `core.access.manage` 권한도 확인한다.
+
+<a id="profiles"></a>
+
+### 사용자·개인정보·환경설정
+
+| 메서드·경로 | 권한 | 입력 | 성공 응답과 용도 |
+| --- | --- | --- | --- |
+| `GET /me` | 본인 | 없음 | `200 User` · 내 기본 정보 |
+| `GET /admin/users` | 계정 | 쿼리 `afterId?: Long, query?: String` | `200 Page<User>` · ID순 목록. query는 이름 부분 검색(최대 100자) |
+| `GET /admin/users/{userId}` | 계정 | 경로의 사용자 ID | `200 User` · 특정 사용자 기본 정보 |
+| `PATCH /admin/users/{userId}` | 계정 | 본문 `{expectedRevision: long, name?: String, status?: String}` | `200 User` · 이름·상태 중 하나 이상 변경. 상태가 바뀌면 세션 폐기 |
+| `GET /me/preferences` | 본인 | 없음 | `200 Settings` · 내 환경설정과 revision |
+| `PATCH /me/preferences` | 본인 | 본문 `PreferencesPatch` | `200 Settings` · 지정 필드만 변경 |
+| `GET /me/private-profile` | 본인 | 없음 | `200 Profile` · 내 비공개 프로필 |
+| `PATCH /me/private-profile` | 본인 | 본문 `ProfilePatch` | `200 Profile` · 내 비공개 프로필 변경 |
+| `GET /admin/users/{userId}/private-profile` | 개인정보 | 경로의 사용자 ID | `200 Profile` · 대상 사용자 비공개 프로필 |
+| `PATCH /admin/users/{userId}/private-profile` | 개인정보 | 본문 `ProfilePatch` | `200 Profile` · 대상 사용자 비공개 프로필 변경 |
+| `GET /me/history` | 본인 | 쿼리 `afterId?: Long` | `200 Page<History>` · 내 계정 변경 이력 |
+| `GET /admin/users/{userId}/history` | 계정 | 쿼리 `afterId?: Long` | `200 Page<History>` · 대상 사용자 계정 변경 이력 |
+
+- `User` = `{id: long, name: String, accountType: String, status: String, revision: long}`. `accountType`은 `STUDENT`, `TEACHER`, `OTHER`, `OFFICIAL` 중 하나다. `status`는 `PENDING`, `ACTIVE`, `INACTIVE`, `STOPPED` 중 하나다.
+- `Settings` = `{theme: String, language: String, timezone: String, notifications: boolean, emailNotifications: boolean, revision: long}`. 초기값은 순서대로 `SYSTEM`, `ko-KR`, `Asia/Seoul`, `true`, `true`, `0`이다.
+- `PreferencesPatch` = `{expectedRevision: long, theme?: String, language?: String, timezone?: String, notifications?: Boolean, emailNotifications?: Boolean}`. 변경 필드를 하나 이상 보낸다. 테마는 `LIGHT`, `DARK`, `SYSTEM` 중 하나다. 언어 코드는 영문·숫자·하이픈 최대 16자, 시간대는 PostgreSQL에서 인식하는 시간대 이름이다.
+- `Profile` = `{schoolEmail: String ∪ null, phoneNumber: String ∪ null, birthDate: LocalDate ∪ null, revision: long}`. `ProfilePatch` = `{expectedRevision: long, schoolEmail?: String ∪ null, phoneNumber?: String ∪ null, birthDate?: LocalDate ∪ null}`. 변경 필드를 하나 이상 보내며 명시적인 `null`은 값을 지운다. 날짜는 `YYYY-MM-DD` 형식이다.
+- `History` = `{id: long, eventType: String, actorUserId: Long ∪ null, recordedAt: long}`. `recordedAt`은 Unix 초다.
+
+<a id="permissions"></a>
+
+### 역할·권한·감사
+
+| 메서드·경로 | 권한 | 입력 | 성공 응답과 용도 |
+| --- | --- | --- | --- |
+| `GET /admin/roles` | 권한관리 | 쿼리 `afterId?: Long` | `200 Page<Entry>` · 역할 목록 |
+| `GET /admin/permissions` | 권한관리 | 쿼리 `afterId?: Long` | `200 Page<Entry>` · 전체 권한 목록 |
+| `GET /admin/services/{serviceId}/permissions` | 권한관리 | 쿼리 `afterId?: Long` | `200 Page<Entry>` · 해당 서비스의 활성·비활성 권한. 미등록 서비스는 404, 등록된 권한이 없으면 빈 목록 |
+| `GET /admin/roles/{entryId}` | 권한관리 | 경로의 역할 ID | `200 Entry` · 역할 한 개 |
+| `GET /admin/permissions/{entryId}` | 권한관리 | 경로의 권한 ID | `200 Entry` · 권한 한 개 |
+| `POST /admin/roles` | 권한관리 | 본문 `{code: String, name: String, active?: Boolean}` | `201 Entry` · 역할 등록, 기본 active=true |
+| `POST /admin/permissions` | 권한관리 | 본문 `{code: String, name: String, serviceId?: Long, active?: Boolean}` | `201 Entry` · 전체 또는 서비스별 권한 등록, 기본 active=true |
+| `PATCH /admin/roles/{entryId}` | 권한관리 | 본문 `EntryPatch` | `200 Entry` · 역할 이름·활성 여부 변경 |
+| `PATCH /admin/permissions/{entryId}` | 권한관리 | 본문 `EntryPatch` | `200 Entry` · 권한 이름·활성 여부 변경 |
+| `GET /admin/roles/{roleId}/permissions` | 권한관리 | 쿼리 `afterId?: Long` | `200 Page<Entry>` · 역할에 연결된 권한 |
+| `PUT /admin/roles/{roleId}/permissions/{permissionId}` | 권한관리 | 쿼리 `expectedRevision: long` (역할 revision) | `200 Entry` · 권한 연결 후 해당 역할 반환 |
+| `DELETE /admin/roles/{roleId}/permissions/{permissionId}` | 권한관리 | 쿼리 `expectedRevision: long` (역할 revision) | `200 Entry` · 연결 해제 후 해당 역할 반환 |
+| `PUT /admin/users/{userId}/roles/{roleId}` | 권한관리 | 쿼리 `expiresAtUnixSeconds?: Long` | `204` · 사용자에게 역할 부여 |
+| `DELETE /admin/users/{userId}/roles/{roleId}` | 권한관리 | 경로의 사용자·역할 ID | `204` · 사용자 역할 회수 |
+| `PUT /admin/users/{userId}/permissions/{permissionId}` | 권한관리 | 본문 `{effect: String, expiresAtUnixSeconds?: Long}` | `204` · 사용자 직접 권한을 `ALLOW` 또는 `DENY`로 지정 |
+| `DELETE /admin/users/{userId}/permissions/{permissionId}` | 권한관리 | 경로의 사용자·권한 ID | `204` · 직접 재정의 제거, 역할 기반 권한 적용 |
+| `GET /me/permissions` | 본인 | 쿼리 `afterId?: Long` | `200 Page<Effective>` · 내 최종 권한 |
+| `GET /admin/users/{userId}/effective-permissions` | 권한관리 | 쿼리 `afterId?: Long` | `200 Page<Effective>` · 대상 사용자의 최종 권한 |
+| `GET /admin/access/audit` | 권한감사 | 쿼리 `userId?: Long, beforeId?: Long` | `200 AccessAuditPage` · 성공한 사용자 역할·직접 권한 변경을 최신 ID순으로 조회 |
+
+- `Entry` = `{id: long, code: String, name: String, active: boolean, system: boolean, serviceId: Long ∪ null, revision: long}`. `EntryPatch` = `{expectedRevision: long, name?: String, active?: Boolean}`. 두 변경 필드 중 하나 이상 지정하며 시스템 항목 변경은 403이다.
+- 코드 첫 글자는 영문 소문자이고 나머지에는 영문 소문자·숫자·점·밑줄·하이픈을 쓸 수 있다. 역할은 최대 64자, 권한은 128자다. `core.`와 `service-account.`는 예약 접두사다. 서비스 전용 권한은 `serviceId`와 코드 `service.<동일 ID>.<기능 코드>`를 함께 보낸다. 표시 이름은 최대 100자다.
+- `Effective` = `{id: long, code: String, serviceId: Long ∪ null, effect: String, source: String, expiresAt: Long ∪ null}`. 직접 지정한 `USER` 결과가 역할에서 온 `ROLE` 결과에 우선한다. `effect`는 `ALLOW` 또는 `DENY`, `expiresAt`은 Unix 초다.
+- `Page<T>` = `{items: List<T>, nextAfterId: Long ∪ null}`. 이 절의 해당 응답은 한 페이지 최대 20개다. 다음 요청의 `afterId`에 직전 응답의 `nextAfterId`를 전달한다.
+- `AccessAuditPage` = `{entries: List<AccessAuditEntry>, nextBeforeId?: Long}`. 최대 20개이며 마지막 페이지에서는 `nextBeforeId` 필드를 생략한다. `AccessAuditEntry` = `{id: long, actorUserId: long, userId: long, action: String, resourceType: String, resourceId: long, requestId: String, occurredAtUnixSeconds: long}`.
+- 사용자 역할·권한에 만료 시각을 지정하면 미래의 Unix 초여야 한다. 비활성 항목 부여는 `409 ACCESS_TARGET_INACTIVE`, 지원하지 않는 직접 권한 효과는 `400 INVALID_PERMISSION_EFFECT`이다. 계정 디렉터리 API에서 대상 누락은 `404 ACCOUNT_TARGET_NOT_FOUND`, revision 충돌은 `409 REVISION_CONFLICT`, 중복 카탈로그 코드 등은 `409 ACCOUNT_CONFLICT`이다.
+
+구현 근거는 [인증·권한 컨트롤러](../src/main/java/com/mirukusora26/sbe/access/SecurityController.java), [계정 디렉터리 컨트롤러](../src/main/java/com/mirukusora26/sbe/access/AccountDirectoryController.java), [Rust 계정·권한 처리](../backend-rust/src/account_directory.rs)에서 확인할 수 있다.
+
+<a id="services"></a>
+
+## 서비스 등록, 계정, 설정 이력, 포트
+
+<a id="registration"></a>
+
+### 서비스와 서비스 계정
+
+| 메서드·경로 | 권한 | 입력 | 성공 응답과 기능 |
+| --- | --- | --- | --- |
+| `POST /admin/services` | `core.services.manage` | 본문 `{code: String, name: String, requiredServiceIds?: List<Long>}` | `201 ServiceSummary`. 비활성 상태로 등록합니다. |
+| `GET /admin/services/{id}` | `core.services.manage` | 경로 `id: long` | `200 ServiceSummary`. 상태, 리비전, 필수 의존 서비스를 조회합니다. |
+| `PUT /admin/services/{id}/status` | `core.services.manage` | 경로 `id: long`, 본문 `{expectedRevision: long, active: boolean}` | `200 ServiceSummary`. 활성화 또는 비활성화합니다. 필수 의존 서비스의 상태가 충돌하면 `409`입니다. |
+| `POST /admin/services/{id}/accounts` | `core.services.manage` | 경로 `id: long`, 본문 `{name: String, scopes: List<String>}` | `201 {accountId: long, accessToken: String}`. 활성 서비스에 계정과 토큰을 발급합니다. 평문 토큰은 이 응답에서 보관하세요. |
+| `DELETE /admin/services/{id}/accounts/{accountId}` | `core.services.manage` | 경로 `id: long, accountId: long` | `204`. 해당 서비스 계정의 토큰을 폐기합니다. |
+| `GET /service-account/configuration` | 서비스 `configuration.read` | 경로·쿼리·본문 없음 | `200 {serviceId: long, configurationRevision: long, configuration?: JsonNode}`. 호출 계정이 소속된 서비스의 설정입니다. |
+
+`ServiceSummary` = `{id: long, code: String, name: String, status: String, revision: long, requiredServiceIds: List<Long>}`. 등록 코드는 영문 소문자로 시작하며 소문자·숫자·하이픈·밑줄로 최대 64자입니다. 서비스와 계정의 이름은 비어 있지 않은 최대 100자, 필수 의존 ID는 최대 64개입니다. 활성화 요청은 `ACTIVE`, 비활성화 요청은 `INACTIVE`를 설정합니다. 서비스 목록·계정 scope 변경·토큰 교체는 [서비스 운영](#operations)에 있습니다.
+
+발급 가능한 서비스 계정 scope는 `configuration.read`, `events.consume`, `jobs.schedule`, `ports.report`, `ports.read`, `academic.roster.read`, `roster.delegated`, `timetable.self`, `meals.read`, `dormitory.self`, `oj.self`, `timetable.manage`, `meals.manage`, `dormitory.manage`, `oj.manage`입니다. 발급에는 한 개 이상 필요합니다. `service.<id>.*` 사용자 권한은 [계정·권한 카탈로그](#identity)에서 다룹니다.
+
+<a id="configuration"></a>
+
+### 사용자 세션으로 서비스 설정 조회·변경
+
+아래 **읽기**는 `service.<id>.configuration.read`, **쓰기**는 `service.<id>.configuration.write` 권한입니다. `id`는 서비스 ID입니다. 읽기 응답 `Configuration`은 `{configurationRevision: long, configuration?: JsonNode}`, 쓰기 응답 `Saved`는 `{configurationRevision: long}`입니다.
+
+| 메서드·경로 | 권한 | 입력 | 성공 응답과 기능 |
+| --- | --- | --- | --- |
+| `GET /services/{id}/configuration` | 읽기 | 경로 `id: long` | `200 Configuration`. 현재 설정과 리비전을 조회합니다. |
+| `PUT /services/{id}/configuration` | 쓰기 | 경로 `id: long`, 본문 `{expectedRevision: long, configuration: JsonNode}` | `200 Saved`. 마지막으로 읽은 리비전과 일치하면 새 설정을 저장합니다. |
+| `GET /services/{id}/configuration/revisions` | 읽기 | 경로 `id: long`, 쿼리 `beforeRevision?: Long` (>0) | `200 {revisions: List<Long>, nextBeforeRevision?: Long}`. 최신순 최대 20개, 다음 페이지는 반환된 번호 미만입니다. |
+| `GET /services/{id}/configuration/revisions/{revision}` | 읽기 | 경로 `id: long, revision: long` (≥1) | `200 Configuration`. 해당 이력이 없으면 `404 REVISION_NOT_FOUND`입니다. |
+| `POST /services/{id}/configuration/revisions/{revision}/restore` | 쓰기 | 경로 `id: long, revision: long` (복원할 과거 번호 ≥1), 본문 `{expectedRevision: long}` (현재 번호 ≥0) | `200 Saved`. 과거 값을 복사해 **새 리비전**을 만들며 대상이 없으면 `404 RESTORE_TARGET_NOT_FOUND`입니다. |
+
+`configuration` 필드가 빠진 수정 요청은 `400 MISSING_CONFIGURATION`입니다. 명시한 `null`은 JSON null로 저장됩니다. DB의 SQL NULL은 조회 응답에서 필드를 생략합니다. 기대 리비전의 최초 값은 `0`도 유효합니다. [설정 REST 컨트롤러](../src/main/java/com/mirukusora26/sbe/configuration/ServiceConfigurationController.java)
+
+<a id="ports"></a>
+
+### 실행 중인 포트
+
+| 메서드·경로 | 권한 | 입력 | 성공 응답과 기능 |
+| --- | --- | --- | --- |
+| `PUT /service-account/ports` | 서비스 `ports.report` | 본문 `{instanceId: String, ports: List<Port>}` | `200 {expiresAt: long}`(Unix 초). 이 인스턴스의 포트 전체를 교체하고 90초간 유지합니다. 빈 배열은 보고 철회이며 `expiresAt: 0`을 반환합니다. |
+| `GET /service-account/ports` | 서비스 `ports.read` | 쿼리 `afterId?: Long` (>0) | `200 PortInventory`. 코어와 보고가 유효한 서비스 인스턴스를 페이지당 최대 20개 조회합니다. |
+| `GET /admin/ops/ports` | 사용자 `core.ops.read` | 쿼리 `afterId?: Long` (>0) | `200 PortInventory`. 운영자가 같은 목록을 조회합니다. |
+
+- `Port` = `{name: String, port: int}`. 이름은 `http`, `https`, `grpc`, `grpcs`, `postgresql`, `redis`, `tcp`, `udp` 중 하나, 번호는 1~65535입니다. 보고당 최대 16개이며 같은 이름·번호 쌍은 한 번만 보냅니다.
+- `PortInstance` = `{serviceId: long, serviceCode: String, instanceId: String, ports: List<Port>, expiresAt: long}`. `instanceId`는 영문·숫자로 시작하고 이후 `.`, `_`, `-`도 사용 가능하며 최대 64자입니다. 다른 계정이 같은 서비스의 활성 인스턴스 ID를 사용 중이면 `409 PORT_INSTANCE_IN_USE`입니다.
+- `PortInventory` = `{corePorts: List<Port>, instances: List<PortInstance>, nextAfterId: Long ∪ null}`. 기본 로컬 구성의 코어 포트는 HTTP `8080`, gRPC `50051`, PostgreSQL `5432`입니다. 응답에는 현재 연결에서 확인한 포트가 들어갑니다.
+
+<a id="academics"></a>
+
+## 학사와 조직
+
+아래 API는 사용자 세션으로 호출합니다. **학사 관리자**는 `core.academics.manage` 권한이 있는 사용자입니다. 경로의 `userId`, `studentId`, `classId`, `clubId`, 카탈로그·학적의 `id`는 양의 `long`, `year`는 `int`(1–9999)입니다. 일괄 작업의 `id`만 UUID 문자열입니다. `LocalDate`는 `YYYY-MM-DD` 문자열에, `OffsetDateTime`은 UTC 오프셋을 포함한 날짜·시간 문자열에 대응합니다.
+
+<a id="enrollment"></a>
+
+### 사용자 프로필·학년도·학적
+
+| 메서드·경로 | 기능·호출 권한 | 입력(경로 외) | 성공 반환 |
+| --- | --- | --- | --- |
+| `POST /academic/users` | 학생·교사의 활성 계정과 학사 프로필 생성 · 학사 관리자 | 본문 `{name: String, accountType: String, profileNumber: String}` | `201 {id: long}` |
+| `GET /academic/users/{userId}` | 학사 프로필 조회 · 본인 또는 학사 관리자 | 없음 | `200 AcademicProfile` |
+| `POST /academic/years` | 학년도 생성 · 학사 관리자 | 본문 `{year: int, startDate: LocalDate, endDate: LocalDate}` | `201 {id: long}`. 값은 학년도 번호 |
+| `POST /academic/years/{year}/semesters` | 학기 생성 · 학사 관리자 | 본문 `{number: int, startDate: LocalDate, endDate: LocalDate}` | `201 {id: long}` |
+| `POST /academic/years/{year}/classes` | 학급 생성 · 학사 관리자 | 본문 `{grade: int, number: int, name?: String, homeroomTeacherId?: Long}` | `201 {id: long}` |
+| `PUT /academic/students/{studentId}/years/{year}/placement` | 학적 최초 생성·반 이동 · 학사 관리자 | 본문 `{classId: long, studentNumber?: Integer, expectedRevision: long, effectiveDate: LocalDate}` | `200 {enrollmentId: long, revision: long}` |
+| `PUT /academic/students/{studentId}/years/{year}/status` | 해당 학년도의 학적 상태 변경 · 학사 관리자 | 본문 `{status: EnrollmentStatus, expectedRevision: long, effectiveDate: LocalDate}` | `200 {enrollmentId: long, revision: long}` |
+| `GET /academic/students/{studentId}/years/{year}/placements` | 배정·상태 이력 조회 · 본인 또는 학사 관리자 | 쿼리 `beforeRevision?: Long`(양수) | `200 {placements: List<PlacementHistory>, nextBeforeRevision?: Long}`, 최신순 20건 |
+
+- `AcademicProfile` = `{id: long, name: String, accountType: String, status: String, version: long, profileNumber?: String}`. 생성 시 `accountType`은 `STUDENT` 또는 `TEACHER`, `name`은 최대 100자, `profileNumber`는 학번 또는 교직원 번호로 최대 32자입니다. 로그인 자격 증명은 별도로 설정합니다. 조회 시 기존 `OTHER`, `OFFICIAL` 계정도 가능하며 계정 `status`는 `PENDING`, `ACTIVE`, `INACTIVE`, `STOPPED` 중 하나입니다.
+- `EnrollmentStatus`는 문자열 `ENROLLED`, `LEAVE_OF_ABSENCE`, `TRANSFERRED`, `WITHDRAWN`, `COMPLETED`, `GRADUATED` 중 하나입니다. `PlacementHistory` = `{revision: long, status: EnrollmentStatus, recordedAt: OffsetDateTime, correctsRevision?: Long, classId?: Long, studentNumber?: Integer, effectiveDate?: LocalDate}`.
+- 학기는 1–2, 학년은 1–3, 반·출석 번호는 1–65535입니다. 학기 기간은 해당 학년도 안에 있어야 하고 종료일은 시작일 이후여야 합니다. 반 배정 시 `studentNumber`를 생략하면 출석 번호가 비워집니다. 최초 배정의 `expectedRevision`은 0, 이후에는 최신 학적 리비전입니다. 적용일은 해당 학년도 안의 오늘(서울) 또는 과거 날짜입니다.
+
+<a id="academic-catalog"></a>
+
+### 학사 카탈로그·명단·동아리
+
+**세션**은 유효한 사용자 세션, **동아리 담당자**는 학사 관리자 또는 해당 동아리의 활성 지도교사입니다. `학사페이지<T>`는 `{items: List<T>, nextAfterId: Long ∪ null}`이며 한 번에 최대 50건입니다. `목록 쿼리`는 `afterId?: Long = 0`, `year?: Integer`입니다. 부서·동아리는 학년도 없는 카탈로그이므로 목록 조회 시 `year`를 생략하세요. 카탈로그 변경용 `PATCH`는 양수 `expectedRevision: long`와 표에 명시한 수정 필드 중 하나 이상이 필요합니다.
+
+| 메서드·경로 | 기능·호출 권한 | 입력(경로 외) | 성공 반환 |
+| --- | --- | --- | --- |
+| `GET /me/placement` | 내 기준일 학적 · 본인 | 쿼리 `date?: LocalDate` | `200 Placement` |
+| `GET /academic/students/{studentId}/placement` | 학생의 기준일 학적 · 본인 또는 학사 관리자 | 쿼리 `date?: LocalDate` | `200 Placement` |
+| `GET /academic/classes/{classId}/roster` | 기준일 재학생 명단 · 해당 반의 활성 담임 또는 학사 관리자 | 쿼리 `date?: LocalDate, afterId?: Long = 0` | `200 {classId: long, date: LocalDate, items: List<StudentRow>, nextAfterId: Long ∪ null}` |
+| `GET /academic/years` | 학년도 목록 · 세션 | 목록 쿼리 | `200 학사페이지<Year>` |
+| `GET /academic/semesters` | 학기 목록 · 세션 | 목록 쿼리 | `200 학사페이지<Semester>` |
+| `GET /academic/classes` | 학급 목록 · 세션 | 목록 쿼리 | `200 학사페이지<Class>` |
+| `GET /academic/departments` | 부서 목록 · 세션 | 목록 쿼리 | `200 학사페이지<Department>` |
+| `GET /academic/clubs` | 동아리 목록 · 세션 | 목록 쿼리 | `200 학사페이지<Club>` |
+| `GET /academic/years/{id}` | 학년도 상세 · 세션 | 경로의 `id`는 학년도 번호 | `200 Year` |
+| `GET /academic/semesters/{id}` | 학기 상세 · 세션 | 없음 | `200 Semester` |
+| `GET /academic/classes/{id}` | 학급 상세 · 세션 | 없음 | `200 Class` |
+| `GET /academic/departments/{id}` | 부서 상세 · 세션 | 없음 | `200 Department` |
+| `GET /academic/clubs/{id}` | 동아리 상세 · 세션 | 없음 | `200 Club` |
+| `GET /academic/years/current` | 서울 오늘 날짜를 포함하는 학년도 · 세션 | 없음 | `200 Year` |
+| `GET /academic/semesters/current` | 서울 오늘 날짜를 포함하는 학기 · 세션 | 없음 | `200 Semester` |
+| `POST /academic/departments` | 부서 생성 · 학사 관리자 | 본문 `{code: String, name: String, type?: DepartmentType, description?: String ∪ null, active?: Boolean}` | `201 Department` |
+| `POST /academic/clubs` | 동아리 생성 · 학사 관리자 | 본문 `{code: String, name: String, advisorId?: Long ∪ null, description?: String ∪ null, active?: Boolean}` | `201 Club` |
+| `PATCH /academic/years/{id}` | 학년도 수정 · 학사 관리자 | 본문 `PeriodPatch`; 경로의 `id`는 학년도 번호 | `200 Year` |
+| `PATCH /academic/semesters/{id}` | 학기 수정 · 학사 관리자 | 본문 `PeriodPatch` | `200 Semester` |
+| `PATCH /academic/classes/{id}` | 학급 수정 · 학사 관리자 | 본문 `{expectedRevision: long, grade?: Integer, number?: Integer, name?: String ∪ null, homeroomTeacherId?: Long ∪ null, departmentId?: Long ∪ null}` | `200 Class` |
+| `PATCH /academic/departments/{id}` | 부서 수정 · 학사 관리자 | 본문 `expectedRevision: long` + 부서 생성 필드 중 변경분(모두 선택) | `200 Department` |
+| `PATCH /academic/clubs/{id}` | 동아리 수정 · 학사 관리자 | 본문 `expectedRevision: long` + 동아리 생성 필드 중 변경분(모두 선택) | `200 Club` |
+| `PUT /academic/classes/{id}/homeroom` | 담임 지정·해제 · 학사 관리자 | 본문 `{expectedRevision: long, homeroomTeacherId: Long ∪ null}`. 두 키 모두 필수 | `200 Class` |
+| `GET /academic/clubs/{clubId}/years/{year}/members` | 현재 회원 명단 · 동아리 담당자 | 쿼리 `afterId?: Long = 0` | `200 학사페이지<Member>` |
+| `GET /academic/clubs/{clubId}/years/{year}/applications` | 대기 중인 신청 목록 · 동아리 담당자 | 쿼리 `afterId?: Long = 0` | `200 학사페이지<Application>` |
+| `POST /academic/clubs/{clubId}/years/{year}/applications` | 활성 동아리에 가입 신청 · 본인(활성 학생) | 없음 | `200 ClubChange` |
+| `PUT /academic/clubs/{clubId}/years/{year}/members/{userId}` | 대기 중인 가입 신청 승인 · 동아리 담당자 | 없음 | `200 ClubChange` |
+| `POST /academic/clubs/{clubId}/years/{year}/applications/{userId}/rejection` | 대기 중인 가입 신청 거절 · 동아리 담당자 | 없음 | `200 ClubChange` |
+| `DELETE /academic/clubs/{clubId}/years/{year}/members/{userId}` | 신청 취소 또는 탈퇴 · 본인 또는 동아리 담당자 | 없음 | `200 ClubChange` |
+| `GET /academic/clubs/{clubId}/years/{year}/members/{userId}/history` | 한 회원의 처리 이력 · 본인 또는 동아리 담당자 | 쿼리 `afterId?: Long = 0` | `200 학사페이지<ClubHistory>` |
+| `POST /academic/enrollments/{id}/corrections` | 기존 학적 이력 정정 · 학사 관리자 | 본문 `Correction` | `200 {enrollmentId: long, revision: long, correctsRevision: long}` |
+| `POST /academic/batches/preview` | 입학·진급 일괄 배정 미리보기 · 학사 관리자 | 본문 `{kind: BatchKind, year: int, entries: List<BatchEntry>}` | `200 {batchId: UUID, count: int, expiresAt: OffsetDateTime, kind: BatchKind}` |
+| `POST /academic/batches/{id}/apply` | 미리보기 적용 · 미리보기를 만든 학사 관리자 | 경로 `id: UUID`, 본문 없음 | `200 {batchId: UUID, items: List<BatchResult>}` |
+
+| 학사 모델 | 필드·타입 |
+| --- | --- |
+| `Year` / `Semester` | `Year = {year: int, startDate: LocalDate, endDate: LocalDate, status: PeriodStatus, revision: long}`. `Semester`는 이 필드와 `id: long, number: int`를 반환 |
+| `PeriodStatus` / `PeriodPatch` | 문자열 `PLANNED`, `ACTIVE`, `COMPLETED`. 수정 본문 `{expectedRevision: long, startDate?: LocalDate, endDate?: LocalDate, status?: PeriodStatus}` |
+| `Class` | `{id: long, year: int, grade: int, number: int, name: String ∪ null, departmentId: Long ∪ null, homeroomTeacherId: Long ∪ null, revision: long}` |
+| `Department` | `{id: long, code: String, name: String, type: DepartmentType, description: String ∪ null, active: boolean, revision: long}`. `DepartmentType`은 문자열 `ACADEMIC`(기본값), `ADMINISTRATIVE`, `OTHER` |
+| `Club` | `{id: long, code: String, name: String, advisorId: Long ∪ null, description: String ∪ null, active: boolean, revision: long}`. 부서·동아리 생성 시 기본 `active=true`. 코드 32자, 이름 100자, 설명 2000자 이하 |
+| `Placement` | `{studentId: long, year: int, enrollmentId: long, classId: Long ∪ null, studentNumber: Integer ∪ null, status: EnrollmentStatus, effectiveDate: LocalDate ∪ null, revision: long, currentRevision: long}`. 조회 기준일의 리비전과 현재 학적 리비전을 각각 제공 |
+| `StudentRow` | `{studentId: long, name: String, studentNumber: Integer ∪ null, revision: long}`. 기준일 학적·명단은 기본값이 서울 오늘이며 미래 날짜는 `400` |
+| `Member` / `Application` | `Member = {userId: long, name: String, role: String, joinedAt: OffsetDateTime}`(역할 `MEMBER`, `VICE_LEADER`, `LEADER`, `ADVISOR`). `Application = {userId: long, name: String, appliedAt: OffsetDateTime}` |
+| `ClubChange` / `ClubHistory` | `ClubChange = {userId: long, action: String, revision: long}`, `ClubHistory = {id: long, action: String, recordedAt: OffsetDateTime}`. 동작은 `APPLY`, `APPROVE`, `REJECT`, `LEAVE` |
+| `Correction` | `{targetRevision: long, expectedRevision: long, reason: String, effectiveDate: LocalDate, classId?: Long ∪ null, studentNumber?: Integer ∪ null}`. 두 리비전은 양수, 사유는 1–500자. 선택 필드를 생략하면 기존 값 유지, 명시적 `null`은 해당 값 해제 |
+| `BatchKind` / `BatchEntry` | 문자열 `INTAKE` 또는 `PROMOTION`. 행은 `{studentId?: Long ∪ null, name?: String ∪ null, profileNumber?: String ∪ null, classId: long, studentNumber?: Integer ∪ null, effectiveDate: LocalDate, expectedRevision: long, sourceRevision?: Long ∪ null}` |
+| `BatchResult` | `{studentId: long, enrollmentId: long, revision: long}` |
+
+일괄 배정은 1–100명이며 대상 학년도의 `expectedRevision`은 0입니다. 입학은 1학년 반에 기존 `studentId` 또는 새 학생의 `name`과 `profileNumber`를 지정합니다. 진급은 기존 `studentId`와 이전 학년도의 양수 `sourceRevision`이 필요합니다. 미리보기 기본 유효시간은 15분입니다. 적용이 완료된 같은 배치를 다시 호출하면 기존 결과를 돌려줍니다.
+
+학사 오류 코드는 대상 없음 `404 ACADEMIC_NOT_FOUND`, 중복 `409 ACADEMIC_DUPLICATE`, 리비전 불일치 `409 REVISION_CONFLICT`, 처리할 수 없는 상태·기간 `409 ACADEMIC_STATE_CONFLICT`입니다.
+
+<a id="bridge"></a>
+
+## 학적 연동과 사용자 위임
+
+사용자 세션 또는 서비스 계정 토큰을 `Authorization: Bearer …`로 보내며, 어느 토큰이 필요한지는 각 행에 표시했습니다. 서비스에 허용된 명단은 학급별로 승인합니다. 경로의 `serviceId`, `classId`는 양의 `long`, `snapshotId`는 UUID 문자열입니다.
+
+| 메서드·경로 | 기능·호출 권한 | 입력(경로 외) | 성공 반환 |
+| --- | --- | --- | --- |
+| `GET /admin/services/{serviceId}/roster-scopes` | 승인된 학급 조회 · 사용자 `core.academics.manage` | 쿼리 `afterClassId?: Long = 0` | `200 {revision: long, classIds: List<Long>, hasMore: boolean}`. 최대 100개, 다음 요청에는 마지막 학급 ID 사용 |
+| `PUT /admin/services/{serviceId}/roster-scopes/{classId}` | 학급 승인 · 사용자 `core.academics.manage` | 본문 `{expectedRevision: long}`(0 이상) | `200 {revision: long}` |
+| `DELETE /admin/services/{serviceId}/roster-scopes/{classId}` | 학급 승인 해제 · 사용자 `core.academics.manage` | 쿼리 `expectedRevision: long`(필수, 0 이상) | `200 {revision: long}` |
+| `POST /service-account/roster/snapshots` | 승인된 학급 재학생 명단의 스냅샷 시작 · 서비스 `academic.roster.read` | 없음 | `200 {snapshotId: UUID, changeCursor: long, expiresAt: OffsetDateTime}` |
+| `GET /service-account/roster/snapshots/{snapshotId}` | 스냅샷 명단 읽기 · 서비스 `academic.roster.read` | 쿼리 `after?: Long = 0, limit?: Integer = 50` | `200 RosterPage` |
+| `GET /service-account/roster/snapshots/{snapshotId}/changes` | 스냅샷 이후 변동 조회 · 서비스 `academic.roster.read` | 쿼리 `after: long` 필수, `limit?: Integer = 50` | `200 RosterPage` |
+| `POST /me/delegations` | 서비스 한 곳의 작업용 위임 토큰 발급 · 사용자 세션 | 본문 `{serviceId: long, scope: DelegationScope, classId?: Long}` | `200 {token: String, expiresAt: OffsetDateTime}` |
+| `POST /service-account/delegations/resolve` | 위임 대상과 현재 권한 확인 · 해당 scope의 서비스 계정 | 본문 `{token: String, scope: DelegationScope, classId?: Long, weekOf?: LocalDate}` | `200 {userId: long, serviceId: long, classId?: Long, days?: List<DayClass>}` |
+| `POST /service-account/delegations/roster` | 위임으로 담당 학급의 현재 재학생 명단 조회 · 서비스 `roster.delegated` | 본문 `{token: String, scope: "roster.delegated", classId: long}`. 쿼리 `after?: Long = 0, limit?: Integer = 50` | `200 RosterPage` |
+
+- `RosterPage = {entries: List<RosterEntry>, nextCursor: long, hasMore: boolean}`. `RosterEntry = {enrollmentId: long, revision: long, operation: String, studentId?: Long, academicYear?: Integer, classId?: Long, studentNumber?: Integer, status?: EnrollmentStatus}`. `operation`은 저장·갱신 `UPSERT` 또는 삭제 `REMOVE`입니다. `after`는 0 이상, `limit`은 1–100입니다.
+- 스냅샷의 최초 목록은 `after=0`에서 시작합니다. 변경 내역의 최초 `after`에는 **스냅샷 생성 응답의 `changeCursor`**를 쓰고, 이후에는 변경 내역의 `nextCursor`를 사용합니다. 승인 범위가 바뀌거나 스냅샷이 만료되어 `404 RESOURCE_NOT_FOUND`가 오면 새 스냅샷을 요청합니다. 새 스냅샷은 기본 7일간 유효합니다. 승인 변경의 `expectedRevision` 불일치는 `409 SCOPE_REVISION_CONFLICT`입니다.
+- `DelegationScope`는 문자열 `roster.delegated`, `timetable.self`, `meals.read`, `dormitory.self`, `oj.self`, `timetable.manage`, `meals.manage`, `dormitory.manage`, `oj.manage` 중 하나입니다. `roster.delegated`는 승인된 학급의 현재 담임과 양수 `classId`가 필요합니다. 다른 scope는 `classId`를 생략합니다. `.manage`에는 사용자 권한 `school.<scope>`도 필요합니다. 대상 서비스와 해당 scope를 가진 서비스 계정이 활성 상태여야 합니다.
+- 위임 토큰은 최대 5분이고 원래 사용자 세션이 먼저 만료되면 함께 만료됩니다. 서비스가 확인할 때도 사용자 세션, 대상 서비스, scope 및 현재 권한을 다시 검사합니다. `weekOf`는 `timetable.self`에서만 사용하며, 해당 주 월요일부터 일요일까지 `DayClass = {date: LocalDate, classId?: Long}`를 반환합니다.
+
+<a id="operations"></a>
+
+## 서비스 운영과 감사
+
+아래 두 절은 모두 `Authorization: Bearer <토큰>` 헤더가 필요하다. **관리**는 `core.services.manage`가 있는 사용자 세션, **계정**은 해당 서비스 계정 토큰이다. 경로의 `{serviceId}`, `{accountId}`, `{windowId}`, `{jobId}`는 모두 양의 `long`다. 별도 입력이 없는 GET·DELETE·claim 요청에는 본문을 보내지 않는다.
+
+**운영 목록의 페이지 규칙** — `이전ID페이지<T>` 응답은 `{items: List<T>, nextBeforeId: Long ∪ null}`이다. ID 내림차순으로 최대 20건을 반환한다. 표의 **목록 쿼리**는 `beforeId?: Long`를 뜻한다. 첫 페이지에서는 생략하고, 다음 페이지에서는 응답의 `nextBeforeId`를 쓴다. 시각을 나타내는 `long` 값은 Unix 초다.
+
+<a id="maintenance"></a>
+
+### 서비스·계정·점검
+
+| 메서드와 경로 | 기능 | 인증 | 입력 | 성공 응답 |
+|---|---|---|---|---|
+| `GET /admin/services` | 등록된 서비스 목록 | 관리 | 목록 쿼리 | 200 `이전ID페이지<서비스목록항목>` |
+| `PUT /admin/services/{serviceId}/metadata` | 이름과 설명 교체 | 관리 | 본문 `{expectedRevision: long, name: String, description?: String ∪ null}`. 서비스 revision, 이름 1~100자, 설명 최대 2,000자. 설명 생략·null은 기존 설명 삭제 | 200 `버전` |
+| `PUT /admin/services/{serviceId}/dependencies` | 필수 의존 서비스 목록 전체 교체 | 관리 | 본문 `{expectedRevision: long, requiredServiceIds: List<Long>}`. 서비스 revision, 최대 64개, 빈 배열로 해제 | 200 `버전` |
+| `GET /admin/services/{serviceId}/accounts` | 서비스 계정과 scope 목록 | 관리 | 목록 쿼리 | 200 `이전ID페이지<계정목록항목>` |
+| `PUT /admin/services/{serviceId}/accounts/{accountId}/scopes` | 계정의 scope 전체 교체 | 관리 | 본문 `{expectedRevision: long, scopes: List<String>}`. **계정** revision과 유지할 전체 목록, 빈 배열로 모두 해제 | 200 `버전` |
+| `POST /admin/services/{serviceId}/accounts/{accountId}/rotate` | 새 토큰 발급 및 기존 토큰 즉시 무효화 | 관리 | 본문 `{expectedRevision: long}`. **계정** revision | 200 `{accountId: long, accessToken: String, revision: long}` |
+| `GET /admin/services/{serviceId}/maintenance` | 서비스 점검 일정 목록 | 관리 | 목록 쿼리 | 200 `이전ID페이지<점검>` |
+| `POST /admin/services/{serviceId}/maintenance` | 점검 구간 예약 | 관리 | 본문 `{startAt: long, endAt: long, reason: String}`. 종료는 시작 이후이자 현재보다 미래. 사유 1~2,000자 | 200 `버전` (점검 ID, 초기 revision 1) |
+| `PUT /admin/services/{serviceId}/maintenance/{windowId}/status` | 점검 상태 전환 | 관리 | 본문 `{expectedRevision: long, status: String}`. 점검 revision. `SCHEDULED → RUNNING/CANCELLED`, `RUNNING → COMPLETED/CANCELLED`. 시작은 예약 구간 안에서 가능 | 200 `버전` |
+| `GET /admin/services/{serviceId}/readiness` | 서비스 상태·필수 의존성·점검 여부로 준비 상태 계산 | 관리 | 경로만 | 200 `{serviceId: long, serviceStatus: String, catalogReady: boolean, inactiveDependencies: List<Long>, underMaintenance: boolean}` |
+
+| 응답 타입 | JSON 필드 |
+|---|---|
+| 버전 | `{id: long, revision: long}`. 수정한 리소스의 ID와 새 revision |
+| 서비스목록항목 | `{id: long, code: String, name: String, description: String ∪ null, status: String, revision: long}`. DB 상태값은 `ACTIVE`, `INACTIVE`, `MAINTENANCE`, `DEPRECATED` |
+| 계정목록항목 | `{id: long, name: String, status: String, revision: long, createdAt: long, scopes: List<String>}`. 상태값은 `ACTIVE`, `INACTIVE`, `REVOKED` |
+| 점검 | `{id: long, startAt: long, endAt: long, reason: String, status: String, revision: long}` |
+
+<a id="flags"></a>
+
+### 설정 스키마·기능 플래그
+
+| 메서드와 경로 | 기능 | 인증 | 입력 | 성공 응답 |
+|---|---|---|---|---|
+| `GET /admin/services/{serviceId}/configuration/schema` | 설정 스키마 조회 | 관리 | 경로만 | 200 `{revision: long, schema: 설정스키마 ∪ null}` |
+| `PUT /admin/services/{serviceId}/configuration/schema` | 스키마 지정 또는 제거 | 관리 | 본문 `{expectedRevision: long, schema: 설정스키마 ∪ null}`. **스키마** revision, 필드 필수, null이면 해제 | 200 `버전` (서비스 ID, 새 스키마 revision) |
+| `POST /admin/services/{serviceId}/configuration/validate` | 현재 스키마로 후보 설정 검증 | 관리 | 본문 `{configuration: JsonNode}`. 필드 필수, null 포함 모든 JSON 타입, 직렬화 후 최대 1 MiB | 200 `{valid: boolean, schemaRevision: long}`. 규칙 불일치는 `valid: false` |
+| `GET /admin/services/{serviceId}/features` | 지정 서비스의 기능 플래그 조회 | 관리 | 목록 쿼리 | 200 `이전ID페이지<기능>` |
+| `GET /service-account/features` | 호출 계정 소속 서비스의 기능 플래그 조회 | 계정 `configuration.read` | 목록 쿼리 | 200 `이전ID페이지<기능>` |
+| `PUT /admin/services/{serviceId}/features/{code}` | 플래그 생성·변경 | 관리 | 경로 `code: String` (1~128자, 영문 소문자·숫자·점·밑줄·하이픈). 본문 `{expectedRevision: long, name: String, enabled: boolean}`. 새 코드면 revision 0, 기존이면 플래그 revision. 이름 1~100자 | 200 `버전` (플래그 ID와 revision) |
+
+**설정스키마**는 최대 65,536바이트의 JSON 객체다.
+
+필수 필드 `type: String`의 값은 `"object"`다.
+
+선택 필드는 `properties?: Map<String, PropertyType>`, `required?: List<String>`, `additionalProperties?: Boolean`이다.
+
+`PropertyType = {type: String}`이며 속성의 `type`은 `object`, `array`, `string`, `integer`, `number`, `boolean`, `null` 중 하나다.
+
+**기능**은 `{id: long, code: String, name: String, enabled: boolean, revision: long}`다.
+
+<a id="audit"></a>
+
+### 감사·운영 지표
+
+| 메서드와 경로 | 기능 | 인증 | 입력 | 성공 응답 |
+|---|---|---|---|---|
+| `GET /admin/audit` | 일반 감사 기록 조회 | 사용자 `core.audit.read` | 감사 쿼리 | 200 `이전ID페이지<감사기록>` |
+| `GET /admin/privacy/access` | 개인정보 프로필 열람 기록 조회 | 사용자 `core.privacy.audit.read` | 감사 쿼리 | 200 `이전ID페이지<감사기록>` |
+| `GET /admin/ops/metrics` | 작업·이벤트 대기열과 DB 풀 지표 | 사용자 `core.ops.read` | 없음 | 200 `운영지표` |
+| `GET /admin/ops/readiness` | 코어의 DB 연결을 사용하는 요청이 처리되는지 확인 | 사용자 `core.ops.read` | 없음 | 200 `{databaseReady: boolean}`. 성공 시 true |
+
+- **감사 쿼리** — `beforeId?: Long`, `actorUserId?: Long`, `targetUserId?: Long`, `serviceId?: Long`, `requestId?: String`(UUID), `from?: Long`, `until?: Long`. 시각 범위는 `from ≤ occurredAt < until`. 양쪽을 지정하면 `from < until`이어야 한다.
+- **감사기록** — `{id: long, actorType: String, actorUserId: Long ∪ null, serviceId: Long ∪ null, action: String, result: String, resourceType: String ∪ null, resourceId: String ∪ null, requestId: String ∪ null, occurredAt: long}`. `result`는 `SUCCESS`, `FAILURE`, `DENIED` 중 하나다.
+- **운영지표** — `{waitingJobs: long, runningJobs: long, deadLetterJobs: long, waitingEvents: long, deadLetterEvents: long, oldestReadyJobAgeSeconds: long, poolSize: long, idleConnections: long}`.
+- 버전 불일치는 `409 REVISION_CONFLICT`. 순환 의존, 닫혔거나 겹치는 점검 구간, 기존 설정과 새 스키마의 충돌 등은 `409 OPERATION_PRECONDITION_FAILED`다. 계정 scope 교체와 토큰 교체에는 활성 서비스와 활성 계정이 필요하다.
+
+<a id="events"></a>
+
+## 이벤트와 작업 실행
+
+구독 관리와 실패 작업 재실행에는 관리자 세션을, 예약과 수령에는 서비스 계정 토큰을 사용한다. **목록 쿼리**와 **이전ID페이지**는 [운영 목록 규칙](#operations)을 따른다.
+
+| 메서드와 경로 | 기능 | 인증 | 입력 | 성공 응답 |
+|---|---|---|---|---|
+| `GET /admin/events/types` | 구독 가능한 이벤트와 스키마 버전 조회 | 관리 | 없음 | 200 `List<EventType>` (`EventType = {type: String, version: int}`) |
+| `GET /admin/services/{serviceId}/subscriptions` | 서비스가 구독한 이벤트 유형 조회 | 관리 | 경로만 | 200 `List<String>` |
+| `GET /service-account/subscriptions` | 호출 계정 소속 서비스의 구독 조회 | 계정 `events.consume` | 없음 | 200 `List<String>` |
+| `PUT /admin/services/{serviceId}/subscriptions/{eventType}` | 활성 서비스의 이벤트 구독 시작 | 관리 | 경로 `eventType: String`. 현재 `academic.student.class_changed` 지원 | 204 본문 없음 |
+| `DELETE /admin/services/{serviceId}/subscriptions/{eventType}` | 구독 해제 및 해당 구독의 대기·실행 중 작업 취소 | 관리 | 경로 `eventType: String` | 204 본문 없음 |
+| `POST /service-account/jobs` | 서비스 작업 예약 | 계정 `jobs.schedule` | 본문 `{taskKey: String, runAtUnixSeconds: long, idempotencyKey: String}`. 키는 영문자·숫자와 `._-:`를 허용하고 길이는 각각 1~64자, 1~128자. 예약 시각 0~253402300799 | 200 `{jobId: long}`. 같은 서비스에서 같은 키·작업·예약 시각으로 재요청하면 같은 ID |
+| `DELETE /service-account/jobs/{jobId}` | 소속 서비스의 예약 작업 취소 | 계정 `jobs.schedule` | 경로만 | 204 본문 없음. 이미 취소된 작업도 204 |
+| `GET /service-account/jobs/{jobId}` | 소속 서비스 작업 상태 확인 | 계정 `events.consume` | 경로만 | 200 `{jobId: long, status: String, attempts: long, maxAttempts: long, availableAtUnixSeconds: long}` |
+| `POST /service-account/jobs/claim` | 현재 실행 가능한 작업 1건을 리스로 수령 | 계정 `events.consume` | 없음 | 200 `작업전달`, 수령할 작업이 없으면 204 본문 없음 |
+| `POST /service-account/jobs/{jobId}/ack` | 작업 완료 확정 | 계정 `events.consume` | 본문 `{leaseToken: String}`. claim으로 받은 UUID | 204 본문 없음 |
+| `POST /service-account/jobs/{jobId}/nack` | 실패를 알리고 재시도 또는 최종 실패로 전환 | 계정 `events.consume` | 본문 `{leaseToken: String}`. claim으로 받은 UUID | 204 본문 없음 |
+| `GET /service-account/jobs` | 소속 서비스의 작업 목록 | 계정 `events.consume` | 목록 쿼리, `status?: String` | 200 `이전ID페이지<작업>` |
+| `GET /service-account/jobs/{jobId}/attempts` | 소속 서비스 작업의 시도 이력 | 계정 `events.consume` | 목록 쿼리 | 200 `이전ID페이지<작업시도>` |
+| `GET /admin/services/{serviceId}/jobs` | 지정 서비스의 작업 목록 | 관리 | 목록 쿼리, `status?: String` | 200 `이전ID페이지<작업>` |
+| `GET /admin/services/{serviceId}/jobs/{jobId}/attempts` | 지정 서비스 작업의 시도 이력 | 관리 | 목록 쿼리 | 200 `이전ID페이지<작업시도>` |
+| `POST /admin/services/{serviceId}/jobs/{jobId}/redrive` | 활성 서비스의 최종 실패 작업을 다시 대기열에 넣기 | 관리 | 본문 `{expectedAttempts: long}`. 현재 시도 횟수 0 이상 | 200 `{id: long, revision: long}`. 여기서 `revision`은 재실행 요청 시의 시도 횟수 |
+
+| 응답 타입 | JSON 필드 |
+|---|---|
+| 작업 | `{id: long, type: String, status: String, attempts: long, maxAttempts: long, availableAt: long, errorCode: String ∪ null}`. 목록의 `type`은 예약이면 `service.task`, 학사 이벤트 전달이면 `school.event.delivery` |
+| 작업시도 | `{id: long, number: long, status: String, startedAt: long, finishedAt: Long ∪ null, errorCode: String ∪ null}`. 시도 상태는 `RUNNING`, `SUCCESS`, `FAILED`, `TIMEOUT`, `CANCELLED` |
+| 작업전달 | `{jobId: long, eventId: String ∪ null, eventType: String, eventVersion: int, payload: ObjectNode, attempt: long, leaseToken: String, leaseUntilUnixSeconds: long}`. 예약은 `eventId=null`. 이벤트 ID와 리스 토큰은 UUID 문자열 |
+
+- 작업의 `status` 응답·목록 필터 값은 `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`, `DEAD_LETTER`다. 오류 코드는 `LEASE_EXPIRED`, `WORKER_RETRY`, `OTHER` 또는 null이다.
+- **전달 payload** — `academic.student.class_changed` v1은 `{student_id: long, academic_year: int, previous_class_id: Long ∪ null, class_id: long, revision: long}`, `service.task` v1은 `{taskKey: String}`이다. 재전달되는 학사 이벤트는 동일한 `eventId`를 유지한다.
+- 구독 시작을 비활성 서비스에 요청하면 `409 SERVICE_INACTIVE`다. 같은 멱등 키로 예약 내용을 바꾸거나, 만료·교체된 리스를 제출하면 `409 JOB_CONFLICT`다. 소속 서비스에서 찾을 수 없는 단건 작업은 `404 JOB_OR_SERVICE_NOT_FOUND`다.
+
+<a id="grpc"></a>
+
+## 부록 · 코어 내부 gRPC 계약
+
+일반 서브 백엔드의 호출 경로는 Java → REST 게이트웨이입니다. 아래 표는 게이트웨이와 Rust 사이의 **protobuf 원본 타입**입니다. 게이트웨이의 Java 코드를 개발할 때는 `int64` → `long`, `int32` → `int`, `string` → `String`, `bool` → `boolean`으로 읽습니다. 생성된 메시지는 `get…()`, 명시적 optional 필드는 `has…()`, repeated 필드는 `get…List()`를 제공합니다.
+
+Rust 기본 수신 주소는 `127.0.0.1:50051`입니다. 아래 11개 업무 서비스에는 게이트웨이 메타데이터 `x-sbe-gateway-token: string`이 필요합니다. 사용자·서비스 인증이 필요한 업무는 `authorization: Bearer <token>`도 받습니다. Java는 `x-request-id: string`을 전달합니다. 업무 권한과 JSON 내용은 각 REST 절에 설명된 것과 같습니다.
+
+메서드 경로는 `/<패키지>.<서비스>/<메서드>`입니다. 예를 들어 목록 조회는 `/sbe.directory.v1.AccountDirectory/ListServicePermissions`입니다. 요청·응답 타입을 선택하면 같은 패키지의 필드 표로 이동합니다.
+
+protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 repeated, `oneof`는 선택 그룹입니다. proto3 스칼라를 생략하면 타입의 기본값이 전달됩니다. 핸들러가 별도로 요구하는 ID·리비전·토큰은 업무 계약에 맞춰 채워야 합니다. `*_json: string`에는 JSON을 직렬화한 문자열을 넣습니다. [원본 .proto 목록](../contract/proto)
+
+| 내부 서비스 | REST 설명 |
+| --- | --- |
+| [sbe.security.v1.Authentication](#grpc-authentication) | [대응 기능](#identity) |
+| [sbe.security.v1.AccessAdministration](#grpc-accessadministration) | [대응 기능](#identity) |
+| [sbe.directory.v1.AccountDirectory](#grpc-accountdirectory) | [대응 기능](#identity) |
+| [sbe.services.v1.SchoolServices](#grpc-schoolservices) | [대응 기능](#services) |
+| [sbe.registry.v1.ServiceRegistry](#grpc-serviceregistry) | [대응 기능](#services) |
+| [sbe.ports.v1.ServicePorts](#grpc-serviceports) | [대응 기능](#services) |
+| [sbe.academics.v1.Academics](#grpc-academics) | [대응 기능](#academics) |
+| [sbe.school.v1.AcademicDirectory](#grpc-academicdirectory) | [대응 기능](#academics) |
+| [sbe.bridge.v1.SchoolBridge](#grpc-schoolbridge) | [대응 기능](#bridge) |
+| [sbe.ops.v1.Operations](#grpc-operations) | [대응 기능](#operations) |
+| [sbe.execution.v1.EventExecution](#grpc-eventexecution) | [대응 기능](#events) |
+| [grpc.health.v1.Health](#grpc-health) | 코어 준비 상태와 상태 변화 구독 |
+
+<a id="pb-google-protobuf-empty"></a>
+
+`google.protobuf.Empty`는 입력 또는 반환 필드가 없는 메시지입니다.
+
+<a id="grpc-authentication"></a>
+
+### sbe.security.v1.Authentication
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `Login` | [`LoginRequest`](#pb-sbe-security-v1-loginrequest) | [`LoginResponse`](#pb-sbe-security-v1-loginresponse) | 로그인 및 세션 발급 |
+| `Logout` | [`LogoutRequest`](#pb-sbe-security-v1-logoutrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 호출 세션 폐기 |
+
+<a id="grpc-accessadministration"></a>
+
+### sbe.security.v1.AccessAdministration
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `SetUserRole` | [`SetUserRoleRequest`](#pb-sbe-security-v1-setuserrolerequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 사용자 역할 부여·회수 |
+| `SetUserPermission` | [`SetUserPermissionRequest`](#pb-sbe-security-v1-setuserpermissionrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 사용자 권한 ALLOW·DENY·재정의 해제 |
+| `ListAccessAudit` | [`ListAccessAuditRequest`](#pb-sbe-security-v1-listaccessauditrequest) | [`ListAccessAuditResponse`](#pb-sbe-security-v1-listaccessauditresponse) | 권한 변경 감사 이력 조회 |
+
+**sbe.security.v1 메시지 필드** · [계약 파일](../contract/proto/security.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-security-v1-loginrequest"></a>`LoginRequest` | `login_id: string`, `password: string` |
+| <a id="pb-sbe-security-v1-loginresponse"></a>`LoginResponse` | `access_token: string`, `expires_at_unix_seconds: int64` |
+| <a id="pb-sbe-security-v1-logoutrequest"></a>`LogoutRequest` | 필드 없음 |
+| <a id="pb-sbe-security-v1-setuserrolerequest"></a>`SetUserRoleRequest` | `user_id: int64`, `role_id: int64`, `assigned?: bool`, `expires_at_unix_seconds?: int64` |
+| <a id="pb-sbe-security-v1-setuserpermissionrequest"></a>`SetUserPermissionRequest` | `user_id: int64`, `permission_id: int64`, `effect: PermissionOverride`, `expires_at_unix_seconds?: int64` |
+| <a id="pb-sbe-security-v1-listaccessauditrequest"></a>`ListAccessAuditRequest` | `before_id?: int64`, `user_id?: int64` |
+| <a id="pb-sbe-security-v1-accessauditentry"></a>`AccessAuditEntry` | `id: int64`, `actor_user_id: int64`, `user_id: int64`, `action: string`, `resource_type: string`, `resource_id: int64`, `request_id: string`, `occurred_at_unix_seconds: int64` |
+| <a id="pb-sbe-security-v1-listaccessauditresponse"></a>`ListAccessAuditResponse` | `entries: AccessAuditEntry[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-security-v1-permissionoverride"></a>`PermissionOverride` | `PERMISSION_OVERRIDE_UNSPECIFIED=0`, `PERMISSION_OVERRIDE_ALLOW=1`, `PERMISSION_OVERRIDE_DENY=2`, `PERMISSION_OVERRIDE_CLEAR=3` |
+
+<a id="grpc-accountdirectory"></a>
+
+### sbe.directory.v1.AccountDirectory
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `IssueTicket` | [`IssueTicketRequest`](#pb-sbe-directory-v1-issueticketrequest) | [`IssuedTicket`](#pb-sbe-directory-v1-issuedticket) | 초대·재설정 티켓 발급 |
+| `RedeemTicket` | [`RedeemTicketRequest`](#pb-sbe-directory-v1-redeemticketrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 티켓 사용 및 비밀번호 설정 |
+| `RequestPasswordReset` | [`ResetRequest`](#pb-sbe-directory-v1-resetrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 비밀번호 재설정 요청 접수 |
+| `ListResetRequests` | [`PageRequest`](#pb-sbe-directory-v1-pagerequest) | [`UserPage`](#pb-sbe-directory-v1-userpage) | 재설정 요청 목록 조회 |
+| `ChangePassword` | [`PasswordChange`](#pb-sbe-directory-v1-passwordchange) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 본인 비밀번호 변경 |
+| `GetUser` | [`UserTarget`](#pb-sbe-directory-v1-usertarget) | [`UserSummary`](#pb-sbe-directory-v1-usersummary) | 사용자 요약 조회 |
+| `ListUsers` | [`PageRequest`](#pb-sbe-directory-v1-pagerequest) | [`UserPage`](#pb-sbe-directory-v1-userpage) | 사용자 목록 조회 |
+| `UpdateUser` | [`UserChange`](#pb-sbe-directory-v1-userchange) | [`UserSummary`](#pb-sbe-directory-v1-usersummary) | 사용자 필드 변경 |
+| `ListSessions` | [`SessionPageRequest`](#pb-sbe-directory-v1-sessionpagerequest) | [`SessionPage`](#pb-sbe-directory-v1-sessionpage) | 사용자의 활성 세션 목록 |
+| `RevokeSessions` | [`RevokeRequest`](#pb-sbe-directory-v1-revokerequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 선택한 세션 또는 대상 사용자의 세션 폐기 |
+| `GetPreferences` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`Preferences`](#pb-sbe-directory-v1-preferences) | 본인 설정 조회 |
+| `UpdatePreferences` | [`PreferenceChange`](#pb-sbe-directory-v1-preferencechange) | [`Preferences`](#pb-sbe-directory-v1-preferences) | 본인 설정 변경 |
+| `GetPrivateProfile` | [`UserTarget`](#pb-sbe-directory-v1-usertarget) | [`PrivateProfile`](#pb-sbe-directory-v1-privateprofile) | 본인·지정 사용자 개인정보 조회 |
+| `UpdatePrivateProfile` | [`PrivateChange`](#pb-sbe-directory-v1-privatechange) | [`PrivateProfile`](#pb-sbe-directory-v1-privateprofile) | 본인·지정 사용자 개인정보 변경 |
+| `ListCatalog` | [`CatalogQuery`](#pb-sbe-directory-v1-catalogquery) | [`CatalogPage`](#pb-sbe-directory-v1-catalogpage) | 역할·권한 카탈로그 목록 |
+| `ListServicePermissions` | [`ServicePermissionsQuery`](#pb-sbe-directory-v1-servicepermissionsquery) | [`CatalogPage`](#pb-sbe-directory-v1-catalogpage) | 지정 서비스에 등록된 권한 목록 |
+| `GetCatalog` | [`CatalogTarget`](#pb-sbe-directory-v1-catalogtarget) | [`CatalogEntry`](#pb-sbe-directory-v1-catalogentry) | 역할·권한 항목 상세 |
+| `SaveCatalog` | [`CatalogChange`](#pb-sbe-directory-v1-catalogchange) | [`CatalogEntry`](#pb-sbe-directory-v1-catalogentry) | 역할·권한 항목 생성·수정 |
+| `BindRolePermission` | [`RoleBinding`](#pb-sbe-directory-v1-rolebinding) | [`CatalogEntry`](#pb-sbe-directory-v1-catalogentry) | 역할과 권한 연결·해제 |
+| `ListRolePermissions` | [`RolePageRequest`](#pb-sbe-directory-v1-rolepagerequest) | [`CatalogPage`](#pb-sbe-directory-v1-catalogpage) | 역할에 연결된 권한 목록 |
+| `EffectivePermissions` | [`UserPageRequest`](#pb-sbe-directory-v1-userpagerequest) | [`EffectivePage`](#pb-sbe-directory-v1-effectivepage) | 사용자의 권한별 판정과 출처 조회 |
+| `UserHistory` | [`UserPageRequest`](#pb-sbe-directory-v1-userpagerequest) | [`HistoryPage`](#pb-sbe-directory-v1-historypage) | 사용자 변경 이력 조회 |
+
+**sbe.directory.v1 메시지 필드** · [계약 파일](../contract/proto/account_directory.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-directory-v1-issueticketrequest"></a>`IssueTicketRequest` | `user_id: int64`, `purpose: TicketPurpose`, `login_id?: string` |
+| <a id="pb-sbe-directory-v1-issuedticket"></a>`IssuedTicket` | `token: string`, `expires_at: int64` |
+| <a id="pb-sbe-directory-v1-redeemticketrequest"></a>`RedeemTicketRequest` | `token: string`, `purpose: TicketPurpose`, `new_password: string` |
+| <a id="pb-sbe-directory-v1-resetrequest"></a>`ResetRequest` | `login_id: string` |
+| <a id="pb-sbe-directory-v1-passwordchange"></a>`PasswordChange` | `current_password: string`, `new_password: string` |
+| <a id="pb-sbe-directory-v1-usertarget"></a>`UserTarget` | `user_id?: int64` |
+| <a id="pb-sbe-directory-v1-pagerequest"></a>`PageRequest` | `after_id?: int64`, `query?: string` |
+| <a id="pb-sbe-directory-v1-userpagerequest"></a>`UserPageRequest` | `user_id?: int64`, `after_id?: int64` |
+| <a id="pb-sbe-directory-v1-userchange"></a>`UserChange` | `user_id: int64`, `expected_revision?: int64`, `name?: string`, `status?: string` |
+| <a id="pb-sbe-directory-v1-usersummary"></a>`UserSummary` | `id: int64`, `name: string`, `account_type: string`, `status: string`, `revision: int64` |
+| <a id="pb-sbe-directory-v1-userpage"></a>`UserPage` | `items: UserSummary[]`, `next_after_id?: int64` |
+| <a id="pb-sbe-directory-v1-sessionpagerequest"></a>`SessionPageRequest` | `after_id?: int64` |
+| <a id="pb-sbe-directory-v1-sessionsummary"></a>`SessionSummary` | `id: int64`, `created_at: int64`, `expires_at: int64`, `current: bool` |
+| <a id="pb-sbe-directory-v1-sessionpage"></a>`SessionPage` | `items: SessionSummary[]`, `next_after_id?: int64` |
+| <a id="pb-sbe-directory-v1-revokerequest"></a>`RevokeRequest` | `user_id?: int64`, `session_id?: int64` |
+| <a id="pb-sbe-directory-v1-preferences"></a>`Preferences` | `theme: string`, `language: string`, `timezone: string`, `notifications: bool`, `email_notifications: bool`, `revision: int64` |
+| <a id="pb-sbe-directory-v1-preferencechange"></a>`PreferenceChange` | `expected_revision?: int64`, `theme?: string`, `language?: string`, `timezone?: string`, `notifications?: bool`, `email_notifications?: bool` |
+| <a id="pb-sbe-directory-v1-privateprofile"></a>`PrivateProfile` | `school_email?: string`, `phone_number?: string`, `birth_date?: string`, `revision: int64` |
+| <a id="pb-sbe-directory-v1-privatechange"></a>`PrivateChange` | `user_id?: int64`, `expected_revision?: int64`, `school_email?: string`, `phone_number?: string`, `birth_date?: string` |
+| <a id="pb-sbe-directory-v1-catalogquery"></a>`CatalogQuery` | `kind: CatalogKind`, `after_id?: int64` |
+| <a id="pb-sbe-directory-v1-servicepermissionsquery"></a>`ServicePermissionsQuery` | `service_id: int64`, `after_id?: int64` |
+| <a id="pb-sbe-directory-v1-catalogtarget"></a>`CatalogTarget` | `kind: CatalogKind`, `id: int64` |
+| <a id="pb-sbe-directory-v1-catalogchange"></a>`CatalogChange` | `kind: CatalogKind`, `id?: int64`, `expected_revision?: int64`, `code?: string`, `name?: string`, `active?: bool`, `service_id?: int64` |
+| <a id="pb-sbe-directory-v1-catalogentry"></a>`CatalogEntry` | `id: int64`, `code: string`, `name: string`, `active: bool`, `system: bool`, `service_id?: int64`, `revision: int64` |
+| <a id="pb-sbe-directory-v1-catalogpage"></a>`CatalogPage` | `items: CatalogEntry[]`, `next_after_id?: int64` |
+| <a id="pb-sbe-directory-v1-rolebinding"></a>`RoleBinding` | `role_id: int64`, `permission_id: int64`, `expected_revision?: int64`, `assigned?: bool` |
+| <a id="pb-sbe-directory-v1-rolepagerequest"></a>`RolePageRequest` | `role_id: int64`, `after_id?: int64` |
+| <a id="pb-sbe-directory-v1-effectivepermission"></a>`EffectivePermission` | `id: int64`, `code: string`, `service_id?: int64`, `effect: string`, `source: string`, `expires_at?: int64` |
+| <a id="pb-sbe-directory-v1-effectivepage"></a>`EffectivePage` | `items: EffectivePermission[]`, `next_after_id?: int64` |
+| <a id="pb-sbe-directory-v1-historyentry"></a>`HistoryEntry` | `id: int64`, `event_type: string`, `actor_user_id?: int64`, `recorded_at: int64` |
+| <a id="pb-sbe-directory-v1-historypage"></a>`HistoryPage` | `items: HistoryEntry[]`, `next_after_id?: int64` |
+| <a id="pb-sbe-directory-v1-ticketpurpose"></a>`TicketPurpose` | `TICKET_PURPOSE_UNSPECIFIED=0`, `TICKET_PURPOSE_INVITE=1`, `TICKET_PURPOSE_RESET=2` |
+| <a id="pb-sbe-directory-v1-catalogkind"></a>`CatalogKind` | `CATALOG_KIND_UNSPECIFIED=0`, `CATALOG_KIND_ROLE=1`, `CATALOG_KIND_PERMISSION=2` |
+
+<a id="grpc-schoolservices"></a>
+
+### sbe.services.v1.SchoolServices
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `RegisterService` | [`RegisterServiceRequest`](#pb-sbe-services-v1-registerservicerequest) | [`ServiceInfo`](#pb-sbe-services-v1-serviceinfo) | 서비스 등록 |
+| `GetService` | [`ServiceId`](#pb-sbe-services-v1-serviceid) | [`ServiceInfo`](#pb-sbe-services-v1-serviceinfo) | 서비스 상세 조회 |
+| `SetServiceStatus` | [`SetServiceStatusRequest`](#pb-sbe-services-v1-setservicestatusrequest) | [`ServiceInfo`](#pb-sbe-services-v1-serviceinfo) | 서비스 활성·비활성 전환 |
+| `IssueServiceAccount` | [`IssueServiceAccountRequest`](#pb-sbe-services-v1-issueserviceaccountrequest) | [`IssuedServiceAccount`](#pb-sbe-services-v1-issuedserviceaccount) | 서비스 계정 발급 |
+| `RevokeServiceAccount` | [`RevokeServiceAccountRequest`](#pb-sbe-services-v1-revokeserviceaccountrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 서비스 계정 폐기 |
+| `GetOwnConfiguration` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`OwnConfiguration`](#pb-sbe-services-v1-ownconfiguration) | 호출 계정 소속 서비스의 설정 조회 |
+
+**sbe.services.v1 메시지 필드** · [계약 파일](../contract/proto/school_services.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-services-v1-serviceid"></a>`ServiceId` | `id: int64` |
+| <a id="pb-sbe-services-v1-registerservicerequest"></a>`RegisterServiceRequest` | `code: string`, `name: string`, `required_service_ids: int64[]` |
+| <a id="pb-sbe-services-v1-setservicestatusrequest"></a>`SetServiceStatusRequest` | `id: int64`, `active?: bool`, `expected_revision?: int64` |
+| <a id="pb-sbe-services-v1-serviceinfo"></a>`ServiceInfo` | `id: int64`, `code: string`, `name: string`, `status: string`, `revision: int64`, `required_service_ids: int64[]` |
+| <a id="pb-sbe-services-v1-issueserviceaccountrequest"></a>`IssueServiceAccountRequest` | `service_id: int64`, `name: string`, `scopes: string[]` |
+| <a id="pb-sbe-services-v1-issuedserviceaccount"></a>`IssuedServiceAccount` | `account_id: int64`, `access_token: string` |
+| <a id="pb-sbe-services-v1-revokeserviceaccountrequest"></a>`RevokeServiceAccountRequest` | `service_id: int64`, `account_id: int64` |
+| <a id="pb-sbe-services-v1-ownconfiguration"></a>`OwnConfiguration` | `service_id: int64`, `configuration_revision: int64`, `configuration_json?: string` |
+
+<a id="grpc-serviceregistry"></a>
+
+### sbe.registry.v1.ServiceRegistry
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `GetServiceConfiguration` | [`GetServiceConfigurationRequest`](#pb-sbe-registry-v1-getserviceconfigurationrequest) | [`GetServiceConfigurationResponse`](#pb-sbe-registry-v1-getserviceconfigurationresponse) | 현재 서비스 설정 조회 |
+| `GetServiceConfigurationAtRevision` | [`GetServiceConfigurationAtRevisionRequest`](#pb-sbe-registry-v1-getserviceconfigurationatrevisionrequest) | [`GetServiceConfigurationResponse`](#pb-sbe-registry-v1-getserviceconfigurationresponse) | 과거 리비전 설정 조회 |
+| `ListServiceConfigurationRevisions` | [`ListServiceConfigurationRevisionsRequest`](#pb-sbe-registry-v1-listserviceconfigurationrevisionsrequest) | [`ListServiceConfigurationRevisionsResponse`](#pb-sbe-registry-v1-listserviceconfigurationrevisionsresponse) | 설정 리비전 목록 조회 |
+| `UpdateServiceConfiguration` | [`UpdateServiceConfigurationRequest`](#pb-sbe-registry-v1-updateserviceconfigurationrequest) | [`UpdateServiceConfigurationResponse`](#pb-sbe-registry-v1-updateserviceconfigurationresponse) | 기대 리비전으로 설정 수정·지우기 |
+| `RestoreServiceConfiguration` | [`RestoreServiceConfigurationRequest`](#pb-sbe-registry-v1-restoreserviceconfigurationrequest) | [`RestoreServiceConfigurationResponse`](#pb-sbe-registry-v1-restoreserviceconfigurationresponse) | 과거 설정을 새 리비전으로 복원 |
+
+**sbe.registry.v1 메시지 필드** · [계약 파일](../contract/proto/service_configuration.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-registry-v1-getserviceconfigurationrequest"></a>`GetServiceConfigurationRequest` | `service_id: int64` |
+| <a id="pb-sbe-registry-v1-getserviceconfigurationatrevisionrequest"></a>`GetServiceConfigurationAtRevisionRequest` | `service_id: int64`, `revision: int64` |
+| <a id="pb-sbe-registry-v1-getserviceconfigurationresponse"></a>`GetServiceConfigurationResponse` | `configuration_json?: string`, `configuration_revision: int64` |
+| <a id="pb-sbe-registry-v1-listserviceconfigurationrevisionsrequest"></a>`ListServiceConfigurationRevisionsRequest` | `service_id: int64`, `before_revision?: int64` |
+| <a id="pb-sbe-registry-v1-listserviceconfigurationrevisionsresponse"></a>`ListServiceConfigurationRevisionsResponse` | `revisions: int64[]`, `next_before_revision?: int64` |
+| <a id="pb-sbe-registry-v1-updateserviceconfigurationrequest"></a>`UpdateServiceConfigurationRequest` | `service_id: int64`, `expected_revision?: int64`, `configuration_json: string` (oneof change), `clear_configuration: google.protobuf.Empty` (oneof change) |
+| <a id="pb-sbe-registry-v1-updateserviceconfigurationresponse"></a>`UpdateServiceConfigurationResponse` | `configuration_revision: int64` |
+| <a id="pb-sbe-registry-v1-restoreserviceconfigurationrequest"></a>`RestoreServiceConfigurationRequest` | `service_id: int64`, `expected_revision?: int64`, `source_revision: int64` |
+| <a id="pb-sbe-registry-v1-restoreserviceconfigurationresponse"></a>`RestoreServiceConfigurationResponse` | `configuration_revision: int64` |
+
+<a id="grpc-serviceports"></a>
+
+### sbe.ports.v1.ServicePorts
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `ReportPorts` | [`ReportPortsRequest`](#pb-sbe-ports-v1-reportportsrequest) | [`PortLease`](#pb-sbe-ports-v1-portlease) | 인스턴스 포트 보고·철회 |
+| `ListPorts` | [`ListPortsRequest`](#pb-sbe-ports-v1-listportsrequest) | [`PortInventory`](#pb-sbe-ports-v1-portinventory) | 코어 및 서비스 인스턴스 포트 목록 조회 |
+
+**sbe.ports.v1 메시지 필드** · [계약 파일](../contract/proto/service_ports.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-ports-v1-serviceport"></a>`ServicePort` | `protocol: string`, `port: int32` |
+| <a id="pb-sbe-ports-v1-reportportsrequest"></a>`ReportPortsRequest` | `instance_id: string`, `ports: ServicePort[]` |
+| <a id="pb-sbe-ports-v1-portlease"></a>`PortLease` | `expires_at: int64` |
+| <a id="pb-sbe-ports-v1-listportsrequest"></a>`ListPortsRequest` | `service_caller: bool`, `after_id?: int64` |
+| <a id="pb-sbe-ports-v1-instanceports"></a>`InstancePorts` | `service_id: int64`, `service_code: string`, `instance_id: string`, `ports: ServicePort[]`, `expires_at: int64` |
+| <a id="pb-sbe-ports-v1-portinventory"></a>`PortInventory` | `core_ports: ServicePort[]`, `instances: InstancePorts[]`, `next_after_id?: int64` |
+
+<a id="grpc-academics"></a>
+
+### sbe.academics.v1.Academics
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `CreateUser` | [`CreateUserRequest`](#pb-sbe-academics-v1-createuserrequest) | [`AcademicId`](#pb-sbe-academics-v1-academicid) | 사용자와 학사 프로필 생성 |
+| `GetProfile` | [`ProfileRequest`](#pb-sbe-academics-v1-profilerequest) | [`AcademicProfile`](#pb-sbe-academics-v1-academicprofile) | 학사 사용자 프로필 조회 |
+| `CreateYear` | [`CreateYearRequest`](#pb-sbe-academics-v1-createyearrequest) | [`AcademicId`](#pb-sbe-academics-v1-academicid) | 학년도 생성 |
+| `CreateSemester` | [`CreateSemesterRequest`](#pb-sbe-academics-v1-createsemesterrequest) | [`AcademicId`](#pb-sbe-academics-v1-academicid) | 학기 생성 |
+| `CreateClass` | [`CreateClassRequest`](#pb-sbe-academics-v1-createclassrequest) | [`AcademicId`](#pb-sbe-academics-v1-academicid) | 학급 생성 |
+| `SetPlacement` | [`SetPlacementRequest`](#pb-sbe-academics-v1-setplacementrequest) | [`PlacementResult`](#pb-sbe-academics-v1-placementresult) | 학년 배정 등록·변경 |
+| `SetEnrollmentStatus` | [`SetEnrollmentStatusRequest`](#pb-sbe-academics-v1-setenrollmentstatusrequest) | [`PlacementResult`](#pb-sbe-academics-v1-placementresult) | 재적 상태 변경 |
+| `ListPlacements` | [`ListPlacementsRequest`](#pb-sbe-academics-v1-listplacementsrequest) | [`PlacementPage`](#pb-sbe-academics-v1-placementpage) | 배정 이력 페이지 조회 |
+
+**sbe.academics.v1 메시지 필드** · [계약 파일](../contract/proto/academics.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-academics-v1-academicid"></a>`AcademicId` | `id: int64` |
+| <a id="pb-sbe-academics-v1-createuserrequest"></a>`CreateUserRequest` | `name: string`, `account_type: string`, `profile_number: string` |
+| <a id="pb-sbe-academics-v1-profilerequest"></a>`ProfileRequest` | `user_id: int64` |
+| <a id="pb-sbe-academics-v1-academicprofile"></a>`AcademicProfile` | `id: int64`, `name: string`, `account_type: string`, `profile_number?: string`, `version: int64`, `status: string` |
+| <a id="pb-sbe-academics-v1-createyearrequest"></a>`CreateYearRequest` | `year: int32`, `start_date: string`, `end_date: string` |
+| <a id="pb-sbe-academics-v1-createsemesterrequest"></a>`CreateSemesterRequest` | `year: int32`, `number: int32`, `start_date: string`, `end_date: string` |
+| <a id="pb-sbe-academics-v1-createclassrequest"></a>`CreateClassRequest` | `year: int32`, `grade: int32`, `number: int32`, `name?: string`, `homeroom_teacher_id?: int64` |
+| <a id="pb-sbe-academics-v1-setplacementrequest"></a>`SetPlacementRequest` | `student_id: int64`, `year: int32`, `class_id: int64`, `expected_revision?: int64`, `effective_date: string`, `student_number?: int32` |
+| <a id="pb-sbe-academics-v1-placementresult"></a>`PlacementResult` | `enrollment_id: int64`, `revision: int64` |
+| <a id="pb-sbe-academics-v1-listplacementsrequest"></a>`ListPlacementsRequest` | `student_id: int64`, `year: int32`, `before_revision?: int64` |
+| <a id="pb-sbe-academics-v1-placementrecord"></a>`PlacementRecord` | `revision: int64`, `class_id?: int64`, `student_number?: int32`, `effective_date?: string`, `recorded_at: string`, `status: string`, `corrects_revision?: int64` |
+| <a id="pb-sbe-academics-v1-placementpage"></a>`PlacementPage` | `placements: PlacementRecord[]`, `next_before_revision?: int64` |
+| <a id="pb-sbe-academics-v1-setenrollmentstatusrequest"></a>`SetEnrollmentStatusRequest` | `student_id: int64`, `year: int32`, `status: string`, `expected_revision?: int64`, `effective_date: string` |
+
+<a id="grpc-academicdirectory"></a>
+
+### sbe.school.v1.AcademicDirectory
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `GetPlacement` | [`DirectoryPlacementRequest`](#pb-sbe-school-v1-directoryplacementrequest) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 학생의 지정일 배정 조회 |
+| `GetRoster` | [`DirectoryRosterRequest`](#pb-sbe-school-v1-directoryrosterrequest) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 학급 명단 페이지 조회 |
+| `ReadCatalog` | [`SchoolCatalogRead`](#pb-sbe-school-v1-schoolcatalogread) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 학사 카탈로그 목록·상세·현재 값 조회 |
+| `SaveCatalog` | [`SchoolCatalogWrite`](#pb-sbe-school-v1-schoolcatalogwrite) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 학사 카탈로그 생성·수정 |
+| `ClubMembership` | [`ClubMembershipRequest`](#pb-sbe-school-v1-clubmembershiprequest) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 동아리 회원 조회·추가·탈퇴 |
+| `CorrectPlacement` | [`PlacementCorrectionRequest`](#pb-sbe-school-v1-placementcorrectionrequest) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 배정 이력 정정 |
+| `PreviewBatch` | [`SchoolBatchPreview`](#pb-sbe-school-v1-schoolbatchpreview) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 일괄 변경 사전 검토 |
+| `ApplyBatch` | [`SchoolBatchApply`](#pb-sbe-school-v1-schoolbatchapply) | [`SchoolDocument`](#pb-sbe-school-v1-schooldocument) | 검토한 일괄 변경 적용 |
+
+**sbe.school.v1 메시지 필드** · [계약 파일](../contract/proto/academic_directory.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-school-v1-schooldocument"></a>`SchoolDocument` | `json: string` |
+| <a id="pb-sbe-school-v1-directoryplacementrequest"></a>`DirectoryPlacementRequest` | `student_id?: int64`, `date?: string` |
+| <a id="pb-sbe-school-v1-directoryrosterrequest"></a>`DirectoryRosterRequest` | `class_id: int64`, `date?: string`, `after_student_id: int64` |
+| <a id="pb-sbe-school-v1-schoolcatalogread"></a>`SchoolCatalogRead` | `catalog: SchoolCatalog`, `id?: int64`, `current: bool`, `year?: int32`, `after_id: int64` |
+| <a id="pb-sbe-school-v1-schoolcatalogwrite"></a>`SchoolCatalogWrite` | `catalog: SchoolCatalog`, `id?: int64`, `fields_json: string` |
+| <a id="pb-sbe-school-v1-clubmembershiprequest"></a>`ClubMembershipRequest` | `club_id: int64`, `year: int32`, `user_id?: int64`, `action: MembershipAction`, `after_id: int64` |
+| <a id="pb-sbe-school-v1-placementcorrectionrequest"></a>`PlacementCorrectionRequest` | `enrollment_id: int64`, `fields_json: string` |
+| <a id="pb-sbe-school-v1-schoolbatchpreview"></a>`SchoolBatchPreview` | `fields_json: string` |
+| <a id="pb-sbe-school-v1-schoolbatchapply"></a>`SchoolBatchApply` | `batch_id: string` |
+| <a id="pb-sbe-school-v1-schoolcatalog"></a>`SchoolCatalog` | `SCHOOL_CATALOG_UNSPECIFIED=0`, `YEARS=1`, `SEMESTERS=2`, `CLASSES=3`, `DEPARTMENTS=4`, `CLUBS=5` |
+| <a id="pb-sbe-school-v1-membershipaction"></a>`MembershipAction` | `MEMBERSHIP_ACTION_UNSPECIFIED=0`, `APPLY=1`, `APPROVE=2`, `LEAVE=3`, `HISTORY=4`, `MEMBERS=5`, `REJECT=6`, `APPLICATIONS=7` |
+
+<a id="grpc-schoolbridge"></a>
+
+### sbe.bridge.v1.SchoolBridge
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `ListRosterScopes` | [`ScopeListRequest`](#pb-sbe-bridge-v1-scopelistrequest) | [`ScopeList`](#pb-sbe-bridge-v1-scopelist) | 학급 명단 공개 범위 조회 |
+| `SetRosterScope` | [`RosterScope`](#pb-sbe-bridge-v1-rosterscope) | [`ScopeVersion`](#pb-sbe-bridge-v1-scopeversion) | 학급 공개 범위 변경 |
+| `StartSnapshot` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`Snapshot`](#pb-sbe-bridge-v1-snapshot) | 명단 스냅샷 생성 |
+| `ReadSnapshot` | [`PageRequest`](#pb-sbe-bridge-v1-pagerequest) | [`RosterPage`](#pb-sbe-bridge-v1-rosterpage) | 명단 스냅샷 페이지 조회 |
+| `ReadChanges` | [`PageRequest`](#pb-sbe-bridge-v1-pagerequest) | [`RosterPage`](#pb-sbe-bridge-v1-rosterpage) | 스냅샷 이후 변경분 조회 |
+| `Delegate` | [`DelegationRequest`](#pb-sbe-bridge-v1-delegationrequest) | [`Delegation`](#pb-sbe-bridge-v1-delegation) | 사용자 위임 토큰 발급 |
+| `Resolve` | [`ResolveRequest`](#pb-sbe-bridge-v1-resolverequest) | [`Subject`](#pb-sbe-bridge-v1-subject) | 위임 토큰과 대상 업무 권한 확인 |
+| `DelegatedRoster` | [`ResolveRequest`](#pb-sbe-bridge-v1-resolverequest) | [`RosterPage`](#pb-sbe-bridge-v1-rosterpage) | 위임 범위의 학급 명단 조회 |
+
+**sbe.bridge.v1 메시지 필드** · [계약 파일](../contract/proto/school_bridge.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-bridge-v1-rosterscope"></a>`RosterScope` | `service_id: int64`, `class_id: int64`, `granted: bool`, `expected_revision?: int64` |
+| <a id="pb-sbe-bridge-v1-scopeversion"></a>`ScopeVersion` | `revision: int64` |
+| <a id="pb-sbe-bridge-v1-snapshot"></a>`Snapshot` | `snapshot_id: string`, `change_cursor: int64`, `expires_at: string` |
+| <a id="pb-sbe-bridge-v1-pagerequest"></a>`PageRequest` | `snapshot_id: string`, `after: int64`, `limit: int32` |
+| <a id="pb-sbe-bridge-v1-rosterrow"></a>`RosterRow` | `enrollment_id: int64`, `revision: int64`, `student_id?: int64`, `academic_year?: int32`, `class_id?: int64`, `student_number?: int32`, `status?: string`, `operation: string` |
+| <a id="pb-sbe-bridge-v1-rosterpage"></a>`RosterPage` | `entries: RosterRow[]`, `next_cursor: int64`, `has_more: bool` |
+| <a id="pb-sbe-bridge-v1-delegationrequest"></a>`DelegationRequest` | `service_id: int64`, `scope: string`, `class_id?: int64` |
+| <a id="pb-sbe-bridge-v1-delegation"></a>`Delegation` | `token: string`, `expires_at: string` |
+| <a id="pb-sbe-bridge-v1-resolverequest"></a>`ResolveRequest` | `token: string`, `scope: string`, `class_id?: int64`, `after: int64`, `limit: int32`, `week_of?: string` |
+| <a id="pb-sbe-bridge-v1-subject"></a>`Subject` | `user_id: int64`, `service_id: int64`, `class_id?: int64`, `days: DayClass[]` |
+| <a id="pb-sbe-bridge-v1-scopelistrequest"></a>`ScopeListRequest` | `service_id: int64`, `after_class_id: int64` |
+| <a id="pb-sbe-bridge-v1-scopelist"></a>`ScopeList` | `revision: int64`, `class_ids: int64[]`, `has_more: bool` |
+| <a id="pb-sbe-bridge-v1-dayclass"></a>`DayClass` | `date: string`, `class_id?: int64` |
+
+<a id="grpc-operations"></a>
+
+### sbe.ops.v1.Operations
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `ListServices` | [`PageRequest`](#pb-sbe-ops-v1-pagerequest) | [`ServicePage`](#pb-sbe-ops-v1-servicepage) | 서비스 목록 조회 |
+| `UpdateMetadata` | [`MetadataChange`](#pb-sbe-ops-v1-metadatachange) | [`Revision`](#pb-sbe-ops-v1-revision) | 서비스 이름·설명 변경 |
+| `SetDependencies` | [`DependencyChange`](#pb-sbe-ops-v1-dependencychange) | [`Revision`](#pb-sbe-ops-v1-revision) | 필수 의존 서비스 목록 교체 |
+| `ListAccounts` | [`ServicePageRequest`](#pb-sbe-ops-v1-servicepagerequest) | [`AccountPage`](#pb-sbe-ops-v1-accountpage) | 서비스 계정 목록 조회 |
+| `SetAccountScopes` | [`AccountScopeChange`](#pb-sbe-ops-v1-accountscopechange) | [`Revision`](#pb-sbe-ops-v1-revision) | 계정 scope 전체 교체 |
+| `RotateAccount` | [`RotationRequest`](#pb-sbe-ops-v1-rotationrequest) | [`Credential`](#pb-sbe-ops-v1-credential) | 서비스 계정 토큰 교체 |
+| `ListMaintenance` | [`ServicePageRequest`](#pb-sbe-ops-v1-servicepagerequest) | [`MaintenancePage`](#pb-sbe-ops-v1-maintenancepage) | 점검 일정 조회 |
+| `ScheduleMaintenance` | [`MaintenanceRequest`](#pb-sbe-ops-v1-maintenancerequest) | [`Revision`](#pb-sbe-ops-v1-revision) | 점검 일정 등록 |
+| `ChangeMaintenance` | [`MaintenanceState`](#pb-sbe-ops-v1-maintenancestate) | [`Revision`](#pb-sbe-ops-v1-revision) | 점검 상태 변경 |
+| `GetReadiness` | [`ServiceKey`](#pb-sbe-ops-v1-servicekey) | [`CatalogReadiness`](#pb-sbe-ops-v1-catalogreadiness) | 서비스 준비 상태 조회 |
+| `GetSchema` | [`ServiceKey`](#pb-sbe-ops-v1-servicekey) | [`ConfigSchema`](#pb-sbe-ops-v1-configschema) | 설정 스키마 조회 |
+| `SetSchema` | [`SchemaChange`](#pb-sbe-ops-v1-schemachange) | [`Revision`](#pb-sbe-ops-v1-revision) | 설정 스키마 변경 |
+| `ValidateConfiguration` | [`ValidationRequest`](#pb-sbe-ops-v1-validationrequest) | [`Validation`](#pb-sbe-ops-v1-validation) | 설정 후보값 검사 |
+| `ListFlags` | [`ServicePageRequest`](#pb-sbe-ops-v1-servicepagerequest) | [`FlagPage`](#pb-sbe-ops-v1-flagpage) | 기능 플래그 조회 |
+| `SetFlag` | [`FlagChange`](#pb-sbe-ops-v1-flagchange) | [`Revision`](#pb-sbe-ops-v1-revision) | 기능 플래그 변경 |
+| `EventTypes` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`EventTypesResponse`](#pb-sbe-ops-v1-eventtypesresponse) | 이벤트 유형 조회 |
+| `Subscriptions` | [`ServiceKey`](#pb-sbe-ops-v1-servicekey) | [`SubscriptionsResponse`](#pb-sbe-ops-v1-subscriptionsresponse) | 지정 서비스 구독 조회 |
+| `OwnSubscriptions` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`SubscriptionsResponse`](#pb-sbe-ops-v1-subscriptionsresponse) | 호출 서비스의 구독 조회 |
+| `ListJobs` | [`JobQuery`](#pb-sbe-ops-v1-jobquery) | [`JobPage`](#pb-sbe-ops-v1-jobpage) | 지정 또는 호출 서비스 작업 목록 |
+| `ListAttempts` | [`AttemptQuery`](#pb-sbe-ops-v1-attemptquery) | [`AttemptPage`](#pb-sbe-ops-v1-attemptpage) | 작업 시도 이력 조회 |
+| `RedriveJob` | [`RedriveRequest`](#pb-sbe-ops-v1-redriverequest) | [`Revision`](#pb-sbe-ops-v1-revision) | 최종 실패 작업 재실행 |
+| `SearchAudit` | [`AuditQuery`](#pb-sbe-ops-v1-auditquery) | [`AuditPage`](#pb-sbe-ops-v1-auditpage) | 감사·개인정보 접근 이력 조회 |
+| `GetMetrics` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`Metrics`](#pb-sbe-ops-v1-metrics) | 운영 지표 조회 |
+| `CoreReadiness` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`CoreHealth`](#pb-sbe-ops-v1-corehealth) | 코어 준비 상태 조회 |
+
+**sbe.ops.v1 메시지 필드** · [계약 파일](../contract/proto/operations.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-ops-v1-pagerequest"></a>`PageRequest` | `before_id?: int64` |
+| <a id="pb-sbe-ops-v1-servicekey"></a>`ServiceKey` | `service_id: int64` |
+| <a id="pb-sbe-ops-v1-servicepagerequest"></a>`ServicePageRequest` | `service_id: int64`, `before_id?: int64` |
+| <a id="pb-sbe-ops-v1-revision"></a>`Revision` | `id: int64`, `revision: int64` |
+| <a id="pb-sbe-ops-v1-service"></a>`Service` | `id: int64`, `code: string`, `name: string`, `description?: string`, `status: string`, `revision: int64` |
+| <a id="pb-sbe-ops-v1-servicepage"></a>`ServicePage` | `services: Service[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-ops-v1-metadatachange"></a>`MetadataChange` | `service_id: int64`, `expected_revision?: int64`, `name: string`, `description?: string` |
+| <a id="pb-sbe-ops-v1-dependencychange"></a>`DependencyChange` | `service_id: int64`, `expected_revision?: int64`, `required_service_ids: int64[]` |
+| <a id="pb-sbe-ops-v1-account"></a>`Account` | `id: int64`, `name: string`, `status: string`, `revision: int64`, `created_at: int64`, `scopes: string[]` |
+| <a id="pb-sbe-ops-v1-accountpage"></a>`AccountPage` | `accounts: Account[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-ops-v1-accountscopechange"></a>`AccountScopeChange` | `service_id: int64`, `account_id: int64`, `expected_revision?: int64`, `scopes: string[]` |
+| <a id="pb-sbe-ops-v1-rotationrequest"></a>`RotationRequest` | `service_id: int64`, `account_id: int64`, `expected_revision?: int64` |
+| <a id="pb-sbe-ops-v1-credential"></a>`Credential` | `account_id: int64`, `access_token: string`, `revision: int64` |
+| <a id="pb-sbe-ops-v1-maintenance"></a>`Maintenance` | `id: int64`, `start_at: int64`, `end_at: int64`, `reason: string`, `status: string`, `revision: int64` |
+| <a id="pb-sbe-ops-v1-maintenancepage"></a>`MaintenancePage` | `windows: Maintenance[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-ops-v1-maintenancerequest"></a>`MaintenanceRequest` | `service_id: int64`, `start_at?: int64`, `end_at?: int64`, `reason: string` |
+| <a id="pb-sbe-ops-v1-maintenancestate"></a>`MaintenanceState` | `service_id: int64`, `window_id: int64`, `expected_revision?: int64`, `status: string` |
+| <a id="pb-sbe-ops-v1-catalogreadiness"></a>`CatalogReadiness` | `service_id: int64`, `service_status: string`, `catalog_ready: bool`, `inactive_dependencies: int64[]`, `under_maintenance: bool` |
+| <a id="pb-sbe-ops-v1-configschema"></a>`ConfigSchema` | `revision: int64`, `schema_json?: string` |
+| <a id="pb-sbe-ops-v1-schemachange"></a>`SchemaChange` | `service_id: int64`, `expected_revision?: int64`, `schema_json?: string` |
+| <a id="pb-sbe-ops-v1-validationrequest"></a>`ValidationRequest` | `service_id: int64`, `configuration_json: string` |
+| <a id="pb-sbe-ops-v1-validation"></a>`Validation` | `valid: bool`, `schema_revision: int64` |
+| <a id="pb-sbe-ops-v1-flag"></a>`Flag` | `id: int64`, `code: string`, `name: string`, `enabled: bool`, `revision: int64` |
+| <a id="pb-sbe-ops-v1-flagpage"></a>`FlagPage` | `features: Flag[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-ops-v1-flagchange"></a>`FlagChange` | `service_id: int64`, `code: string`, `name: string`, `enabled?: bool`, `expected_revision?: int64` |
+| <a id="pb-sbe-ops-v1-eventtype"></a>`EventType` | `type: string`, `version: int32` |
+| <a id="pb-sbe-ops-v1-eventtypesresponse"></a>`EventTypesResponse` | `events: EventType[]` |
+| <a id="pb-sbe-ops-v1-subscriptionsresponse"></a>`SubscriptionsResponse` | `event_types: string[]` |
+| <a id="pb-sbe-ops-v1-jobquery"></a>`JobQuery` | `service_id?: int64`, `status?: string`, `before_id?: int64` |
+| <a id="pb-sbe-ops-v1-job"></a>`Job` | `id: int64`, `type: string`, `status: string`, `attempts: int64`, `max_attempts: int64`, `available_at: int64`, `error_code?: string` |
+| <a id="pb-sbe-ops-v1-jobpage"></a>`JobPage` | `jobs: Job[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-ops-v1-attemptquery"></a>`AttemptQuery` | `service_id?: int64`, `job_id: int64`, `before_id?: int64` |
+| <a id="pb-sbe-ops-v1-attempt"></a>`Attempt` | `id: int64`, `number: int64`, `status: string`, `started_at: int64`, `finished_at?: int64`, `error_code?: string` |
+| <a id="pb-sbe-ops-v1-attemptpage"></a>`AttemptPage` | `attempts: Attempt[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-ops-v1-redriverequest"></a>`RedriveRequest` | `service_id: int64`, `job_id: int64`, `expected_attempts?: int64` |
+| <a id="pb-sbe-ops-v1-auditquery"></a>`AuditQuery` | `before_id?: int64`, `actor_user_id?: int64`, `target_user_id?: int64`, `service_id?: int64`, `request_id?: string`, `from_time?: int64`, `until_time?: int64`, `privacy: bool` |
+| <a id="pb-sbe-ops-v1-auditrecord"></a>`AuditRecord` | `id: int64`, `actor_type: string`, `actor_user_id?: int64`, `service_id?: int64`, `action: string`, `result: string`, `resource_type?: string`, `resource_id?: string`, `request_id?: string`, `occurred_at: int64` |
+| <a id="pb-sbe-ops-v1-auditpage"></a>`AuditPage` | `entries: AuditRecord[]`, `next_before_id?: int64` |
+| <a id="pb-sbe-ops-v1-metrics"></a>`Metrics` | `waiting_jobs: int64`, `running_jobs: int64`, `dead_letter_jobs: int64`, `waiting_events: int64`, `dead_letter_events: int64`, `oldest_ready_job_age_seconds: int64`, `pool_size: int64`, `idle_connections: int64` |
+| <a id="pb-sbe-ops-v1-corehealth"></a>`CoreHealth` | `database_ready: bool` |
+
+<a id="grpc-eventexecution"></a>
+
+### sbe.execution.v1.EventExecution
+
+| 메서드 | 요청 | 반환 | 기능 |
+| --- | --- | --- | --- |
+| `SetSubscription` | [`SetSubscriptionRequest`](#pb-sbe-execution-v1-setsubscriptionrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 서비스 이벤트 구독 설정 |
+| `ScheduleTask` | [`ScheduleTaskRequest`](#pb-sbe-execution-v1-scheduletaskrequest) | [`JobId`](#pb-sbe-execution-v1-jobid) | 작업 예약 |
+| `CancelTask` | [`JobId`](#pb-sbe-execution-v1-jobid) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 작업 취소 |
+| `ClaimJob` | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | [`ClaimJobResponse`](#pb-sbe-execution-v1-claimjobresponse) | 작업 수령 및 lease 발급 |
+| `AckJob` | [`JobReceipt`](#pb-sbe-execution-v1-jobreceipt) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 수령한 작업 완료 처리 |
+| `NackJob` | [`JobReceipt`](#pb-sbe-execution-v1-jobreceipt) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 수령한 작업 실패 처리 |
+| `GetJob` | [`JobId`](#pb-sbe-execution-v1-jobid) | [`JobStatus`](#pb-sbe-execution-v1-jobstatus) | 작업 상태 조회 |
+
+**sbe.execution.v1 메시지 필드** · [계약 파일](../contract/proto/event_execution.proto)
+
+| 메시지·열거형 | 필드명과 protobuf 타입 |
+| --- | --- |
+| <a id="pb-sbe-execution-v1-setsubscriptionrequest"></a>`SetSubscriptionRequest` | `service_id: int64`, `event_type: string`, `enabled?: bool` |
+| <a id="pb-sbe-execution-v1-scheduletaskrequest"></a>`ScheduleTaskRequest` | `task_key: string`, `run_at_unix_seconds?: int64`, `idempotency_key: string` |
+| <a id="pb-sbe-execution-v1-jobid"></a>`JobId` | `job_id: int64` |
+| <a id="pb-sbe-execution-v1-jobreceipt"></a>`JobReceipt` | `job_id: int64`, `lease_token: string` |
+| <a id="pb-sbe-execution-v1-jobdelivery"></a>`JobDelivery` | `job_id: int64`, `event_id?: string`, `event_type: string`, `event_version: int32`, `payload_json: string`, `attempt: int64`, `lease_token: string`, `lease_until_unix_seconds: int64` |
+| <a id="pb-sbe-execution-v1-claimjobresponse"></a>`ClaimJobResponse` | `job?: JobDelivery` |
+| <a id="pb-sbe-execution-v1-jobstatus"></a>`JobStatus` | `job_id: int64`, `status: string`, `attempts: int64`, `max_attempts: int64`, `available_at_unix_seconds: int64` |
+
+<a id="grpc-health"></a>
+
+### grpc.health.v1.Health
+
+Rust가 별도로 등록한 표준 상태 확인 서비스입니다. 이 서버는 전체 상태를 빈 서비스 이름(`""`)으로 등록하고 DB 준비 여부를 5초 주기로 갱신합니다. 업무 RPC용 게이트웨이 토큰 인터셉터는 이 서비스에 적용되지 않습니다.
+
+| 메서드 | 입력 | 반환 타입과 동작 |
+| --- | --- | --- |
+| `Check` | `HealthCheckRequest {service: string}` | 단일 `HealthCheckResponse {status: ServingStatus}`. 현재 전체 상태 조회에는 `service=""`를 보냅니다. |
+| `Watch` | `HealthCheckRequest {service: string}` | 서버 스트림 `HealthCheckResponse {status: ServingStatus}`. 현재 상태와 이후 변경을 전달합니다. |
+
+`ServingStatus`는 `UNKNOWN=0`, `SERVING=1`, `NOT_SERVING=2`, `SERVICE_UNKNOWN=3`입니다. 이 코어가 등록한 전체 상태는 모니터 시작 직전과 종료 시 `NOT_SERVING`, DB 확인 성공 시 `SERVING`입니다.

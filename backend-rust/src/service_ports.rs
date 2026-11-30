@@ -1,0 +1,249 @@
+use crate::database::Database;
+use crate::rpc::ports::{
+    InstancePorts, ListPortsRequest, PortInventory, PortLease, ReportPortsRequest, ServicePort,
+    service_ports_server::ServicePorts,
+};
+use crate::school_services::{ServiceCredential, require_service, require_service_account};
+use crate::security_support::{bearer_hash, require_global};
+use sqlx::{FromRow, PgConnection};
+use std::collections::HashSet;
+use tonic::{Request, Response, Status};
+
+const PAGE_SIZE: usize = 20;
+const LEASE_SECONDS: i32 = 90;
+
+pub(crate) struct PortRegistry {
+    db: Database,
+}
+
+impl PortRegistry {
+    pub(crate) fn new(db: Database) -> Self {
+        Self { db }
+    }
+}
+
+fn db_error(error: sqlx::Error) -> Status {
+    crate::telemetry::log_db_error("service.ports", None, None, &error);
+    Status::internal("서비스 포트를 처리할 수 없습니다.")
+}
+
+fn validate(input: &ReportPortsRequest) -> Result<(), Status> {
+    let id = input.instance_id.as_bytes();
+    if id.len() > 64
+        || !id.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !id
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    {
+        return Err(Status::invalid_argument("올바른 인스턴스 ID가 필요합니다."));
+    }
+
+    let mut seen = HashSet::new();
+    if input.ports.len() > 16
+        || input.ports.iter().any(|port| {
+            !matches!(
+                port.protocol.as_str(),
+                "http" | "https" | "grpc" | "grpcs" | "postgresql" | "redis" | "tcp" | "udp"
+            ) || !(1..=65535).contains(&port.port)
+                || !seen.insert((&port.protocol, port.port))
+        })
+    {
+        return Err(Status::invalid_argument(
+            "포트 이름, 번호 또는 중복 항목을 확인하세요.",
+        ));
+    }
+    Ok(())
+}
+
+async fn withdraw(
+    db: &mut PgConnection,
+    actor: &ServiceCredential,
+    instance: &str,
+) -> Result<PortLease, Status> {
+    let owner: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT account_id, expires_at > clock_timestamp() FROM service_port_leases
+         WHERE service_id=$1 AND instance_id=$2 FOR UPDATE",
+    )
+    .bind(actor.service_id)
+    .bind(instance)
+    .fetch_optional(&mut *db)
+    .await
+    .map_err(db_error)?;
+    if let Some((account_id, live)) = owner {
+        if live && account_id != actor.account_id {
+            return Err(occupied());
+        }
+        sqlx::query("DELETE FROM service_port_leases WHERE service_id=$1 AND instance_id=$2")
+            .bind(actor.service_id)
+            .bind(instance)
+            .execute(db)
+            .await
+            .map_err(db_error)?;
+    }
+    Ok(PortLease { expires_at: 0 })
+}
+
+fn occupied() -> Status {
+    Status::already_exists("다른 서비스 계정이 이 인스턴스 ID를 사용 중입니다.")
+}
+
+async fn renew(
+    db: &mut PgConnection,
+    actor: &ServiceCredential,
+    input: &ReportPortsRequest,
+) -> Result<PortLease, Status> {
+    let (id, expires_at): (i64, i64) = sqlx::query_as(
+        "INSERT INTO service_port_leases
+             (service_id, instance_id, account_id, credential_revision, lifecycle_revision, expires_at)
+         VALUES ($1, $2, $3, $4, $5, clock_timestamp() + $6 * interval '1 second')
+         ON CONFLICT (service_id, instance_id) DO UPDATE
+         SET account_id = EXCLUDED.account_id,
+             credential_revision = EXCLUDED.credential_revision,
+             lifecycle_revision = EXCLUDED.lifecycle_revision,
+             expires_at = clock_timestamp() + $6 * interval '1 second'
+         WHERE service_port_leases.account_id = EXCLUDED.account_id
+            OR service_port_leases.expires_at <= clock_timestamp()
+         RETURNING id, floor(extract(epoch FROM expires_at))::bigint",
+    )
+    .bind(actor.service_id)
+    .bind(&input.instance_id)
+    .bind(actor.account_id)
+    .bind(actor.credential_revision)
+    .bind(actor.lifecycle_revision)
+    .bind(LEASE_SECONDS)
+    .fetch_optional(&mut *db)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(occupied)?;
+    sqlx::query("DELETE FROM service_instance_ports WHERE lease_id=$1")
+        .bind(id)
+        .execute(&mut *db)
+        .await
+        .map_err(db_error)?;
+    let (protocols, ports): (Vec<_>, Vec<_>) = input
+        .ports
+        .iter()
+        .map(|p| (p.protocol.as_str(), p.port))
+        .unzip();
+    sqlx::query(
+        "INSERT INTO service_instance_ports(lease_id, protocol, port)
+         SELECT $1, protocol, port FROM unnest($2::text[], $3::integer[]) AS r(protocol, port)",
+    )
+    .bind(id)
+    .bind(protocols)
+    .bind(ports)
+    .execute(db)
+    .await
+    .map_err(db_error)?;
+    Ok(PortLease { expires_at })
+}
+
+#[derive(FromRow)]
+struct InstanceRow {
+    id: i64,
+    service_id: i64,
+    service_code: String,
+    instance_id: String,
+    expires_at: i64,
+    protocols: Vec<String>,
+    ports: Vec<i32>,
+}
+
+impl From<InstanceRow> for InstancePorts {
+    fn from(row: InstanceRow) -> Self {
+        let ports = row
+            .protocols
+            .into_iter()
+            .zip(row.ports)
+            .map(|(protocol, port)| ServicePort { protocol, port })
+            .collect();
+        Self {
+            service_id: row.service_id,
+            service_code: row.service_code,
+            instance_id: row.instance_id,
+            ports,
+            expires_at: row.expires_at,
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl ServicePorts for PortRegistry {
+    async fn report_ports(
+        &self,
+        request: Request<ReportPortsRequest>,
+    ) -> Result<Response<PortLease>, Status> {
+        let hash = bearer_hash(request.metadata())?;
+        let mut tx = self.db.pool().begin().await.map_err(db_error)?;
+        let actor = require_service_account(&mut tx, &hash, "ports.report").await?;
+        let input = request.into_inner();
+        validate(&input)?;
+        let lease = if input.ports.is_empty() {
+            withdraw(&mut tx, &actor, &input.instance_id).await?
+        } else {
+            renew(&mut tx, &actor, &input).await?
+        };
+        // 사라진 인스턴스는 조회 시 즉시 제외하고, 다음 보고에서 작은 단위로 정리한다.
+        sqlx::query(
+            "DELETE FROM service_port_leases WHERE id IN (
+                 SELECT id FROM service_port_leases WHERE expires_at <= statement_timestamp()
+                 ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
+             )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Response::new(lease))
+    }
+
+    async fn list_ports(
+        &self,
+        request: Request<ListPortsRequest>,
+    ) -> Result<Response<PortInventory>, Status> {
+        let hash = bearer_hash(request.metadata())?;
+        let grpc = request.local_addr().map(|addr| addr.port());
+        let input = request.into_inner();
+        let mut tx = self.db.pool().begin().await.map_err(db_error)?;
+        if input.service_caller {
+            require_service(&mut tx, &hash, "ports.read").await?;
+        } else {
+            require_global(&mut tx, &hash, "core.ops.read").await?;
+        }
+        if input.after_id.is_some_and(|cursor| cursor <= 0) {
+            return Err(Status::invalid_argument("조회 커서는 양수여야 합니다."));
+        }
+        let mut rows: Vec<InstanceRow> = sqlx::query_as(include_str!("service_ports/list.sql"))
+            .bind(input.after_id.unwrap_or(0))
+            .bind(PAGE_SIZE as i64 + 1)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let next_after_id = (rows.len() > PAGE_SIZE).then(|| rows[PAGE_SIZE - 1].id);
+        rows.truncate(PAGE_SIZE);
+        tx.commit().await.map_err(db_error)?;
+
+        // 동적 포트(0)로 기동해도 요청을 수신한 실제 gRPC 포트를 반환한다.
+        let grpc_port =
+            grpc.ok_or_else(|| Status::unavailable("gRPC 수신 포트를 확인할 수 없습니다."))?;
+        // SQLx의 접속 대상은 Docker 매핑 포트 또는 PostgreSQL 소켓 이름의 포트 번호이다.
+        let core_ports = vec![
+            ServicePort {
+                protocol: "grpc".into(),
+                port: i32::from(grpc_port),
+            },
+            ServicePort {
+                protocol: "postgresql".into(),
+                port: i32::from(self.db.pool().connect_options().get_port()),
+            },
+        ];
+        Ok(Response::new(PortInventory {
+            core_ports,
+            instances: rows.into_iter().map(Into::into).collect(),
+            next_after_id,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

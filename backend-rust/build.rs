@@ -10,6 +10,7 @@ fn main() -> std::io::Result<()> {
         "../contract/proto/academic_directory.proto",
         "../contract/proto/operations.proto",
         "../contract/proto/school_bridge.proto",
+        "../contract/proto/service_ports.proto",
     ];
 
     // 계약 파일이 바뀌면 Cargo가 이 빌드 스크립트를 다시 실행하도록 알린다.

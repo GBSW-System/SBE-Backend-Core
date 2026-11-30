@@ -1,6 +1,6 @@
 use crate::{
     database::Database,
-    directory_rpc::*,
+    rpc::directory::*,
     security_support::{bearer_hash, global_actor},
     telemetry,
 };
@@ -256,6 +256,12 @@ impl account_directory_server::AccountDirectory for AccountDirectory {
         req: Request<CatalogQuery>,
     ) -> Result<Response<CatalogPage>, Status> {
         catalog::list_catalog(self, req).await
+    }
+    async fn list_service_permissions(
+        &self,
+        req: Request<ServicePermissionsQuery>,
+    ) -> Result<Response<CatalogPage>, Status> {
+        catalog::list_service_permissions(self, req).await
     }
     async fn get_catalog(
         &self,

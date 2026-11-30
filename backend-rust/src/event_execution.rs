@@ -3,7 +3,7 @@ pub use dispatch::run;
 
 use crate::{
     database::Database,
-    execution_rpc::{event_execution_server::EventExecution as ExecutionRpc, *},
+    rpc::execution::{event_execution_server::EventExecution as ExecutionRpc, *},
     school_services::require_service,
     security_support::{bearer_hash, require_global},
     telemetry,

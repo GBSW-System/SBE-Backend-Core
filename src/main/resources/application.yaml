@@ -3,23 +3,14 @@ spring:
     import: "optional:file:./.env[.properties]"
   application:
     name: SBackEnd
-  ai:
-    model:
-      chat: none
-      embedding: none
-      image: none
-      moderation: none
-      decision: none
-      audio:
-        speech: none
-        transcription: none
-  webservices:
-    path: /soap
-  datasource:
-    url: "${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/sbe}"
-    username: "${SPRING_DATASOURCE_USERNAME:postgres}"
-    password: "${SPRING_DATASOURCE_PASSWORD:1234}"
-    driver-class-name: org.postgresql.Driver
+  docker:
+    compose:
+      enabled: "${SPRING_DOCKER_COMPOSE_ENABLED:true}"
+      lifecycle-management: start-only
+
+server:
+  servlet:
+    context-path: /api/sbe
 
 sbe:
   grpc:

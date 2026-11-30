@@ -1,6 +1,9 @@
 //! 시간표 서비스 전용 DB에 승인된 학급 명단만 동기화한다.
 //! SBE_API_URL, SBE_SERVICE_TOKEN, TIMETABLE_DATABASE_URL을 설정한다.
 //! cargo run --example roster_consumer -- --once 는 스냅샷과 변경분의 마지막 페이지까지 처리한다.
+#[path = "support/core_url.rs"]
+mod core_url;
+
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use reqwest::{Client, Method, StatusCode, Url};
@@ -256,22 +259,7 @@ async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let once = args.as_slice() == ["--once"];
     ensure!(once || args.is_empty(), "사용법: roster_consumer [--once]");
-    let mut base = Url::parse(&env::var("SBE_API_URL")?)?;
-    let local = matches!(base.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-        || matches!(base.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback())
-        || base.host_str() == Some("localhost");
-    ensure!(
-        (base.scheme() == "https" || local && base.scheme() == "http")
-            && base.username().is_empty()
-            && base.password().is_none()
-            && base.query().is_none()
-            && base.fragment().is_none(),
-        "유효한 HTTPS API 주소를 지정하세요."
-    );
-    if !base.path().ends_with('/') {
-        let path = format!("{}/", base.path());
-        base.set_path(&path);
-    }
+    let base = core_url::core_api_base(&env::var("SBE_API_URL")?)?;
     let token = env::var("SBE_SERVICE_TOKEN").context("서비스 토큰이 필요합니다.")?;
     ensure!(
         !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
@@ -330,14 +318,31 @@ mod tests {
         json!({"operation":"UPSERT","enrollmentId":id,"revision":rev,"studentId":id+100,"academicYear":2026,
             "classId":7,"studentNumber":4,"status":"ENROLLED"})
     }
+    #[test]
+    fn core_urls_keep_the_api_namespace_and_proxy_prefix() -> Result<()> {
+        for base in [
+            "https://school.test/proxy",
+            "https://school.test/proxy/api/sbe/",
+        ] {
+            let url = core_url::core_api_base(base)?.join("service-account/ports")?;
+            assert_eq!(
+                url.as_str(),
+                "https://school.test/proxy/api/sbe/service-account/ports"
+            );
+        }
+        assert!(core_url::core_api_base("http://school.test").is_err());
+        assert!(core_url::core_api_base("https://school.test/?key=example").is_err());
+        Ok(())
+    }
+
     fn mock_feed(server: &MockServer) -> Feed {
         Feed {
-            base: Url::parse(&server.uri()).unwrap(),
+            base: core_url::core_api_base(&server.uri()).unwrap(),
             token: "fixture".into(),
             client: Client::new(),
         }
     }
-    const START: &str = "/service-account/roster/snapshots";
+    const START: &str = "/api/sbe/service-account/roster/snapshots";
     async fn mount_page(server: &MockServer, url: &str, after: i64, response: ResponseTemplate) {
         Mock::given(method("GET"))
             .and(path(url))

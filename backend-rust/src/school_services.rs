@@ -1,6 +1,6 @@
 use crate::database::Database;
 use crate::security_support::{bearer_hash, require_global};
-use crate::services_rpc::{
+use crate::rpc::services::{
     IssueServiceAccountRequest, IssuedServiceAccount, OwnConfiguration, RegisterServiceRequest,
     RevokeServiceAccountRequest, ServiceId, ServiceInfo, SetServiceStatusRequest,
     school_services_server::SchoolServices as SchoolServicesApi,
@@ -20,6 +20,8 @@ pub(crate) const SCOPES: &[&str] = &[
     "configuration.read",
     "events.consume",
     "jobs.schedule",
+    "ports.report",
+    "ports.read",
     "academic.roster.read",
     "roster.delegated",
     "timetable.self",
@@ -131,8 +133,23 @@ pub(crate) async fn require_service(
     hash: &[u8; 32],
     scope: &str,
 ) -> Result<i64, Status> {
-    let result: Option<(i64, bool)> = sqlx::query_as(
-        "SELECT a.service_id, EXISTS(
+    Ok(require_service_account(db, hash, scope).await?.service_id)
+}
+
+pub(crate) struct ServiceCredential {
+    pub(crate) service_id: i64,
+    pub(crate) account_id: i64,
+    pub(crate) credential_revision: i64,
+    pub(crate) lifecycle_revision: i64,
+}
+
+pub(crate) async fn require_service_account(
+    db: &mut PgConnection,
+    hash: &[u8; 32],
+    scope: &str,
+) -> Result<ServiceCredential, Status> {
+    let result: Option<(i64, i64, i64, i64, bool)> = sqlx::query_as(
+        "SELECT a.service_id, a.id, a.credential_revision, s.lifecycle_revision, EXISTS(
               SELECT 1 FROM service_account_permissions g JOIN permissions p ON p.id=g.permission_id
               WHERE g.service_account_id=a.id AND p.code=$2 AND p.service_id IS NULL AND p.is_system AND p.is_active)
          FROM service_accounts a JOIN services s ON s.id=a.service_id
@@ -144,8 +161,15 @@ pub(crate) async fn require_service(
     .await
     .map_err(db_error)?;
     match result {
-        Some((id, true)) => Ok(id),
-        Some((_, false)) => Err(Status::permission_denied(
+        Some((service_id, account_id, credential_revision, lifecycle_revision, true)) => {
+            Ok(ServiceCredential {
+                service_id,
+                account_id,
+                credential_revision,
+                lifecycle_revision,
+            })
+        }
+        Some(_) => Err(Status::permission_denied(
             "이 서비스 계정의 권한이 부족합니다.",
         )),
         None => Err(Status::unauthenticated(

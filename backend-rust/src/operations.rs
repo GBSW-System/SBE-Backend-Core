@@ -4,7 +4,7 @@ mod monitoring;
 mod tests;
 
 use crate::database::Database;
-use crate::ops_rpc::{operations_server::Operations as OperationsApi, *};
+use crate::rpc::ops::{operations_server::Operations as OperationsApi, *};
 use crate::school_services::{record, require_service};
 use crate::security_support::{bearer_hash, require_global};
 use crate::telemetry;

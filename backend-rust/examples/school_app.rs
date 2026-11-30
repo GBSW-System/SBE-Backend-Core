@@ -1,7 +1,10 @@
 //! 같은 실행 파일을 서비스마다 별도 프로세스로 실행한다.
 //! SCHOOL_APP=timetable|meals|dormitory|oj, SCHOOL_APP_LISTEN, SBE_API_URL, SBE_SERVICE_TOKEN과
 //! <서비스명 대문자>_DATABASE_URL을 설정하고 cargo run --example school_app 으로 실행한다.
-//! 사용자는 /me/delegations에서 받은 짧은 토큰을 이 서비스의 Authorization 헤더로 보낸다.
+//! 사용자는 /api/sbe/me/delegations에서 받은 짧은 토큰을 이 서비스의 Authorization 헤더로 보낸다.
+#[path = "support/core_url.rs"]
+mod core_url;
+
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -171,13 +174,7 @@ async fn main() -> Result<()> {
         ),
         _ => anyhow::bail!("지원하지 않는 SCHOOL_APP입니다."),
     };
-    let url = Url::parse(&env::var("SBE_API_URL")?)?;
-    let local = matches!(url.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-        || matches!(url.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback());
-    ensure!(
-        url.scheme() == "https" || (local && url.scheme() == "http"),
-        "원격 코어 연결에는 HTTPS가 필요합니다."
-    );
+    let url = core_url::core_api_base(&env::var("SBE_API_URL")?)?;
     let service_token = env::var("SBE_SERVICE_TOKEN")?;
     let db = PgPoolOptions::new()
         .max_connections(6)

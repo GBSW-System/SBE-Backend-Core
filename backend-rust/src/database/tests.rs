@@ -1,6 +1,6 @@
-use super::{ConfigRestoreError, ConfigUpdateError, Database, ReadQuery, ReadResult};
-use crate::registry::service_registry_server::ServiceRegistry;
-use crate::registry::{
+use super::{ConfigRestoreError, ConfigUpdateError, Database, ReadMode, ReadQuery, ReadResult};
+use crate::rpc::registry::service_registry_server::ServiceRegistry;
+use crate::rpc::registry::{
     GetServiceConfigurationAtRevisionRequest, ListServiceConfigurationRevisionsRequest,
     RestoreServiceConfigurationRequest,
 };
@@ -8,6 +8,36 @@ use crate::registry_handler::RegistryHandler;
 use serde_json::json;
 use sqlx::PgPool;
 use tonic::{Code, Request};
+
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn batched_selects_keep_input_order_in_both_modes(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool };
+    for mode in [ReadMode::Sequential, ReadMode::Parallel] {
+        let results = db
+            .read_many(
+                vec![
+                    ReadQuery::ServiceName("dorm".into()),
+                    ReadQuery::EnrolledCount(2026),
+                    ReadQuery::ServiceName("missing".into()),
+                    ReadQuery::ServiceConfigurationAt { service_id: 101, revision: 1 },
+                    ReadQuery::ServiceName("oj".into()),
+                ],
+                mode,
+            )
+            .await?;
+        assert!(matches!(
+            results.as_slice(),
+            [
+                ReadResult::ServiceName(Some(dorm)),
+                ReadResult::EnrolledCount(0),
+                ReadResult::ServiceName(None),
+                ReadResult::ServiceConfiguration(Some(version)),
+                ReadResult::ServiceName(Some(oj)),
+            ] if dorm == "기숙사" && version.configuration_revision == 1 && oj == "OJ"
+        ));
+    }
+    Ok(())
+}
 
 // SQLx가 테스트용 DB를 준비하고 마이그레이션을 적용한 뒤 풀을 넘겨준다.
 #[sqlx::test(migrations = "./migrations")]
@@ -310,7 +340,7 @@ async fn restore_errors_leave_state_unchanged(pool: PgPool) -> anyhow::Result<()
     assert!(matches!(
         db.restore_service_configuration(102, 1, 2, 1).await,
         Err(ConfigRestoreError::SourceRevisionNotFound {
-            service_id: i32,
+            service_id: 102,
             revision: 2
         })
     ));

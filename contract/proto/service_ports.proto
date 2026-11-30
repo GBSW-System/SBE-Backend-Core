@@ -1,0 +1,26 @@
+syntax = "proto3";
+package sbe.ports.v1;
+option java_package = "com.mirukusora26.sbe.grpc.ports.v1";
+option java_multiple_files = true;
+
+service ServicePorts {
+  rpc ReportPorts(ReportPortsRequest) returns (PortLease);
+  rpc ListPorts(ListPortsRequest) returns (PortInventory);
+}
+
+message ServicePort { string protocol = 1; int32 port = 2; }
+message ReportPortsRequest { string instance_id = 1; repeated ServicePort ports = 2; }
+message PortLease { int64 expires_at = 1; }
+message ListPortsRequest { bool service_caller = 1; optional int64 after_id = 2; }
+message InstancePorts {
+  int64 service_id = 1;
+  string service_code = 2;
+  string instance_id = 3;
+  repeated ServicePort ports = 4;
+  int64 expires_at = 5;
+}
+message PortInventory {
+  repeated ServicePort core_ports = 1;
+  repeated InstancePorts instances = 2;
+  optional int64 next_after_id = 3;
+}

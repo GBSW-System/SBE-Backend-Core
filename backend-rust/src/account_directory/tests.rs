@@ -280,6 +280,77 @@ async fn preferences_private_scope_audit_and_account_revision(pool: PgPool) -> a
     Ok(())
 }
 #[sqlx::test(migrations = "./migrations")]
+async fn service_permission_pages_only_include_the_requested_service(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let directory = setup(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO services(id,code,name) VALUES
+             (71,'meals','급식'), (72,'timetable','시간표'), (73,'empty','신규 서비스');
+         INSERT INTO permissions(service_id,code,name,is_active)
+         SELECT service_id, format('service.%s.test.%s',service_id,n), '테스트 권한', n<>2
+         FROM generate_series(1,21) AS n CROSS JOIN (VALUES (71),(72)) AS services(service_id)
+         ORDER BY n, service_id;",
+    )
+    .execute(&pool)
+    .await?;
+    let list = |service_id, after_id| {
+        directory.list_service_permissions(request(
+            ADMIN,
+            ServicePermissionsQuery {
+                service_id,
+                after_id,
+            },
+        ))
+    };
+    let first = list(71, None).await?.into_inner();
+    assert_eq!(first.items.len(), 20);
+    assert_eq!(first.next_after_id, first.items.last().map(|p| p.id));
+    let second = list(71, first.next_after_id).await?.into_inner();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.next_after_id, None);
+    for (index, permission) in first.items.iter().chain(&second.items).enumerate() {
+        assert_eq!(permission.service_id, Some(71));
+        assert_eq!(permission.code, format!("service.71.test.{}", index + 1));
+        assert_eq!(permission.active, index != 1);
+    }
+
+    let empty = list(73, None).await?.into_inner();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_after_id, None);
+    assert_eq!(list(999, None).await.unwrap_err().code(), Code::NotFound);
+    assert_eq!(
+        list(0, None).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        list(71, Some(0)).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let query = ServicePermissionsQuery {
+        service_id: 999,
+        after_id: None,
+    };
+    assert_eq!(
+        directory
+            .list_service_permissions(request(USER, query.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        directory
+            .list_service_permissions(Request::new(query))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn catalog_role_links_direct_deny_and_expiry(pool: PgPool) -> anyhow::Result<()> {
     let d = setup(&pool).await?;
     let create = |k, code: &str| {
@@ -446,7 +517,7 @@ async fn full_shared_hash_budget_rejects_login_and_redeem_without_consuming_tick
 ) -> anyhow::Result<()> {
     use crate::{
         authentication::AuthenticationHandler,
-        security_rpc::{LoginRequest, authentication_server::Authentication},
+        rpc::security::{LoginRequest, authentication_server::Authentication},
     };
     let directory = setup(&pool).await?;
     let login = AuthenticationHandler::new(directory.db.clone(), directory.hash_slots.clone());

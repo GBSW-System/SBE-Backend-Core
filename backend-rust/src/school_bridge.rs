@@ -1,6 +1,6 @@
-use crate::bridge_rpc::school_bridge_server as bridge_rpc_impl;
+use crate::rpc::bridge::school_bridge_server as bridge_rpc_impl;
 use crate::{
-    bridge_rpc::*,
+    rpc::bridge::*,
     database::Database,
     school_services::require_service,
     security_support::{bearer_hash, require_global},

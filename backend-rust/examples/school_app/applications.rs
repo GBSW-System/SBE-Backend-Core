@@ -1,10 +1,13 @@
 use super::*;
 pub(super) fn routes() -> Router<App> {
-    Router::new()
-        .route("/dormitory/applications", get(mine).post(apply))
-        .route("/dormitory/applications/{id}/withdraw", post(withdraw))
-        .route("/dormitory/admin/applications", get(inbox))
-        .route("/dormitory/admin/applications/{id}/decision", put(decide))
+    Router::new().nest(
+        "/api/dorm",
+        Router::new()
+            .route("/applications", get(mine).post(apply))
+            .route("/applications/{id}/withdraw", post(withdraw))
+            .route("/admin/applications", get(inbox))
+            .route("/admin/applications/{id}/decision", put(decide)),
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

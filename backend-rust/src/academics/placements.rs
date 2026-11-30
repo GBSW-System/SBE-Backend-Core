@@ -1,5 +1,5 @@
 use super::{date, db_error};
-use crate::academics_rpc::{
+use crate::rpc::academics::{
     ListPlacementsRequest, PlacementPage, PlacementRecord, PlacementResult,
     SetEnrollmentStatusRequest, SetPlacementRequest,
 };

@@ -1,6 +1,6 @@
 use crate::{
     database::Database,
-    school_rpc::{academic_directory_server::AcademicDirectory as DirectoryService, *},
+    rpc::school::{academic_directory_server::AcademicDirectory as DirectoryService, *},
     security_support::{bearer_hash, global_actor},
 };
 use chrono::NaiveDate;
