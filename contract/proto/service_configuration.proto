@@ -25,6 +25,10 @@ service ServiceRegistry {
   // 호출자가 읽었던 리비전을 기준으로 설정을 저장하거나 지운다.
   rpc UpdateServiceConfiguration(UpdateServiceConfigurationRequest)
       returns (UpdateServiceConfigurationResponse);
+
+  // 같은 서비스의 과거 설정을 복사해 새 리비전을 만든다.
+  rpc RestoreServiceConfiguration(RestoreServiceConfigurationRequest)
+      returns (RestoreServiceConfigurationResponse);
 }
 
 message GetServiceConfigurationRequest {
@@ -84,5 +88,20 @@ message UpdateServiceConfigurationRequest {
 
 message UpdateServiceConfigurationResponse {
   // DB가 실제 저장을 마친 뒤 반환한 새 리비전.
+  int64 configuration_revision = 1;
+}
+
+message RestoreServiceConfigurationRequest {
+  int64 service_id = 1;
+
+  // 호출자가 마지막으로 확인한 현재 리비전, 생략과 0을 구분한다.
+  optional int64 expected_revision = 2;
+
+  // 복사할 과거 리비전 번호로, 첫 이력은 1이다.
+  int64 source_revision = 3;
+}
+
+message RestoreServiceConfigurationResponse {
+  // 복원이 커밋되면서 새로 만들어진 리비전 번호이다.
   int64 configuration_revision = 1;
 }
