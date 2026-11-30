@@ -24,7 +24,10 @@ async fn setup(pool: &PgPool) -> anyhow::Result<AccountDirectory> {
         .execute(pool).await?;
     session(pool, 11, ADMIN).await?;
     session(pool, 12, USER).await?;
-    Ok(AccountDirectory::new(Database::from_pool(pool.clone())))
+    Ok(AccountDirectory::new(
+        Database::from_pool(pool.clone()),
+        crate::authentication::password_hash_slots(),
+    ))
 }
 fn invitation(target: i64) -> IssueTicketRequest {
     IssueTicketRequest {
@@ -67,7 +70,14 @@ async fn ticket_purpose_single_use_reset_and_session_revocation(
         d.redeem_ticket(redeem(&ticket.token, TicketPurpose::Invite)),
         d.redeem_ticket(redeem(&ticket.token, TicketPurpose::Invite))
     );
-    assert_ne!(a.is_ok(), b.is_ok());
+    let outcomes = [
+        a.map(|_| ()).map_err(|e| e.code()),
+        b.map(|_| ()).map_err(|e| e.code()),
+    ];
+    assert!(
+        outcomes.contains(&Ok(())) && outcomes.contains(&Err(Code::Unauthenticated)),
+        "{outcomes:?}"
+    );
     let encoded: String =
         sqlx::query_scalar("SELECT password_hash FROM user_credentials WHERE user_id=13")
             .fetch_one(&pool)
@@ -427,5 +437,45 @@ async fn directory_managers_cannot_reset_privileged_accounts_and_members_only_re
         Code::Unauthenticated
     );
     d.get_user(request(ADMIN, UserTarget::default())).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn full_shared_hash_budget_rejects_login_and_redeem_without_consuming_ticket(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    use crate::{
+        authentication::AuthenticationHandler,
+        security_rpc::{LoginRequest, authentication_server::Authentication},
+    };
+    let directory = setup(&pool).await?;
+    let login = AuthenticationHandler::new(directory.db.clone(), directory.hash_slots.clone());
+    let ticket = directory
+        .issue_ticket(request(ADMIN, invitation(13)))
+        .await?
+        .into_inner();
+    let attempts = directory.hash_slots.clone().try_acquire_many_owned(4)?;
+    let overloaded = login
+        .login(Request::new(LoginRequest {
+            login_id: "new-student".into(),
+            password: "fixture".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(overloaded.code(), Code::ResourceExhausted);
+    let overloaded = directory
+        .redeem_ticket(redeem(&ticket.token, TicketPurpose::Invite))
+        .await
+        .unwrap_err();
+    assert_eq!(overloaded.code(), Code::ResourceExhausted);
+    let credentials: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM user_credentials WHERE user_id=13")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(credentials, 0);
+    drop(attempts);
+    directory
+        .redeem_ticket(redeem(&ticket.token, TicketPurpose::Invite))
+        .await?;
     Ok(())
 }

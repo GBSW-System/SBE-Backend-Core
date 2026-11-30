@@ -11,6 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -19,13 +20,16 @@ use zeroize::Zeroizing;
 const FAILURE_LIMIT: i64 = 5;
 const LOCK_MINUTES: i32 = 15;
 const SESSION_HOURS: i32 = 8;
-// 해시 작업을 동시에 4개까지만 허용해 비밀번호 확인이 DB 풀과 런타임을 독점하지 않게 한다.
-pub(crate) static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+// 한 서버에서 로그인·가입·비밀번호 변경이 같은 Argon2 작업 한도를 공유한다.
+pub(crate) fn password_hash_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(4))
+}
 // 등록되지 않은 아이디도 기본 비용의 Argon2id 연산을 거친다. 실제 계정에 쓰는 해시가 아니다.
 const DUMMY_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2JlLWR1bW15LXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 pub struct AuthenticationHandler {
     db: Database,
+    hash_slots: Arc<Semaphore>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -152,8 +156,8 @@ async fn issue_session(conn: &mut PgConnection, user_id: i64) -> Result<LoginRes
 }
 
 impl AuthenticationHandler {
-    pub fn new(db: Database) -> Self {
-        Self { db }
+    pub fn new(db: Database, hash_slots: Arc<Semaphore>) -> Self {
+        Self { db, hash_slots }
     }
 
     async fn login_inner(
@@ -162,7 +166,11 @@ impl AuthenticationHandler {
         password: Zeroizing<String>,
         request_id: Uuid,
     ) -> Result<Option<LoginResponse>, LoginError> {
-        let permit = HASH_SLOTS.try_acquire().map_err(|_| LoginError::Busy)?;
+        let permit = self
+            .hash_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| LoginError::Busy)?;
         let credential: Option<(i64, String)> = sqlx::query_as(
             "SELECT user_id, password_hash FROM user_credentials WHERE login_id = $1",
         )

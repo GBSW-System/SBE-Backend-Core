@@ -100,8 +100,9 @@ async fn main() -> Result<()> {
         RegistryHandler::new(db.clone()),
         gateway_auth.clone(),
     );
+    let hash_slots = authentication::password_hash_slots();
     let authentication_service = AuthenticationServer::with_interceptor(
-        AuthenticationHandler::new(db.clone()),
+        AuthenticationHandler::new(db.clone(), hash_slots.clone()),
         gateway_auth.clone(),
     );
     let access_service = AccessAdministrationServer::with_interceptor(
@@ -124,7 +125,7 @@ async fn main() -> Result<()> {
         );
     let account_directory_service =
         directory_rpc::account_directory_server::AccountDirectoryServer::with_interceptor(
-            account_directory::AccountDirectory::new(db.clone()),
+            account_directory::AccountDirectory::new(db.clone(), hash_slots),
             gateway_auth.clone(),
         );
     let academic_directory_service =

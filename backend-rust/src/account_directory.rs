@@ -5,6 +5,8 @@ use crate::{
     telemetry,
 };
 use sqlx::{PgConnection, Postgres, Transaction};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -20,13 +22,14 @@ const ACCESS: &str = "core.access.manage";
 
 pub(crate) struct AccountDirectory {
     db: Database,
+    hash_slots: Arc<Semaphore>,
 }
 
 type Tx = Transaction<'static, Postgres>;
 
 impl AccountDirectory {
-    pub(crate) fn new(db: Database) -> Self {
-        Self { db }
+    pub(crate) fn new(db: Database, hash_slots: Arc<Semaphore>) -> Self {
+        Self { db, hash_slots }
     }
 
     async fn session<T>(

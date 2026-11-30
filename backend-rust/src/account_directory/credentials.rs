@@ -1,5 +1,5 @@
 use super::*;
-use crate::authentication::{HASH_SLOTS, verify};
+use crate::authentication::verify;
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{TryRng, rngs::SysRng};
@@ -31,12 +31,14 @@ fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, Status> {
     Ok(buf)
 }
 async fn hash_password(
+    hash_slots: &Arc<Semaphore>,
     new: Zeroizing<String>,
     current: Option<(Zeroizing<String>, String)>,
 ) -> Result<String, Status> {
     password(&new)?;
-    let permit = HASH_SLOTS
-        .try_acquire()
+    let permit = hash_slots
+        .clone()
+        .try_acquire_owned()
         .map_err(|_| Status::resource_exhausted("잠시 후 다시 시도하세요."))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -151,7 +153,7 @@ pub(super) async fn redeem_ticket(
     let new = Zeroizing::new(q.new_password);
     let target:i64=sqlx::query_scalar("SELECT user_id FROM account_tickets WHERE token_hash=$1 AND purpose=$2 AND expires_at>statement_timestamp()")
         .bind(&hash[..]).bind(kind).fetch_optional(d.db.pool()).await.map_err(db_err)?.ok_or_else(invalid_ticket)?;
-    let encoded = hash_password(new, None).await?;
+    let encoded = hash_password(&d.hash_slots, new, None).await?;
     let mut tx = d.db.pool().begin().await.map_err(db_err)?;
     sqlx::query("SELECT id FROM permissions WHERE code='core.access.manage' AND service_id IS NULL AND is_system FOR SHARE")
         .fetch_one(&mut *tx).await.map_err(db_err)?;
@@ -248,6 +250,7 @@ pub(super) async fn change_password(
         WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE'")
         .bind(hash.as_slice()).fetch_optional(d.db.pool()).await.map_err(db_err)?.ok_or_else(||Status::unauthenticated("유효한 세션이 필요합니다."))?;
     let new = hash_password(
+        &d.hash_slots,
         Zeroizing::new(q.new_password),
         Some((old, snapshot.clone())),
     )

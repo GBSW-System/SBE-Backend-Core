@@ -13,9 +13,10 @@ async fn fixture(pool: &PgPool) -> anyhow::Result<AuthenticationHandler> {
     .fetch_one(pool).await?;
     sqlx::query("INSERT INTO user_credentials (user_id, login_id, password_hash) VALUES ($1, 'teacher', $2)")
         .bind(id).bind(PHC).execute(pool).await?;
-    Ok(AuthenticationHandler::new(Database::from_pool(
-        pool.clone(),
-    )))
+    Ok(AuthenticationHandler::new(
+        Database::from_pool(pool.clone()),
+        password_hash_slots(),
+    ))
 }
 
 fn login(login_id: &str, password: &str) -> Request<LoginRequest> {
