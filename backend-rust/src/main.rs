@@ -2,6 +2,7 @@ mod academics;
 mod access_admin;
 mod authentication;
 mod database;
+mod event_execution;
 mod gateway_auth;
 mod registry_handler;
 mod school_services;
@@ -23,6 +24,9 @@ mod services_rpc {
 }
 mod academics_rpc {
     tonic::include_proto!("sbe.academics.v1");
+}
+mod execution_rpc {
+    tonic::include_proto!("sbe.execution.v1");
 }
 
 use access_admin::AccessAdminHandler;
@@ -94,8 +98,14 @@ async fn main() -> Result<()> {
         );
     let academic_service = academics_rpc::academics_server::AcademicsServer::with_interceptor(
         academics::Academics::new(db.clone()),
-        gateway_auth,
+        gateway_auth.clone(),
     );
+    let execution_service =
+        execution_rpc::event_execution_server::EventExecutionServer::with_interceptor(
+            event_execution::EventExecution::new(db.clone()),
+            gateway_auth,
+        );
+    let worker_db = db.clone();
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
     #[cfg(unix)]
@@ -178,8 +188,21 @@ async fn main() -> Result<()> {
         .add_service(access_service)
         .add_service(school_service)
         .add_service(academic_service)
+        .add_service(execution_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
+    // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.
+    // 커밋되지 않은 작업은 DB에 남아 다음 기동에서 다시 처리할 수 있다.
+    let dispatch = event_execution::run(worker_db, shutdown_started.clone());
+    let serve = async {
+        let result = server.await;
+        shutdown_started.cancel();
+        result
+    };
+    let finished = async {
+        let (server_result, ()) = tokio::join!(serve, dispatch);
+        server_result
+    };
     let grace_expired = async {
         shutdown_started.cancelled().await;
         tokio::time::sleep(SHUTDOWN_GRACE).await;
@@ -188,7 +211,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         biased;
         // 서버 종료와 시간 만료가 동시에 준비되면 서버의 실제 결과를 우선한다.
-        result = server => result?,
+        result = finished => result?,
         _ = grace_expired => {
             // 로그에서 제한 시간을 숫자 필드로 조회할 수 있다.
             let grace_seconds = SHUTDOWN_GRACE.as_secs();
