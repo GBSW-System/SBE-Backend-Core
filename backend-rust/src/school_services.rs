@@ -16,7 +16,21 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MANAGE: &str = "core.services.manage";
-pub(crate) const SCOPES: &[&str] = &["configuration.read", "events.consume", "jobs.schedule"];
+pub(crate) const SCOPES: &[&str] = &[
+    "configuration.read",
+    "events.consume",
+    "jobs.schedule",
+    "academic.roster.read",
+    "roster.delegated",
+    "timetable.self",
+    "meals.read",
+    "dormitory.self",
+    "oj.self",
+    "timetable.manage",
+    "meals.manage",
+    "dormitory.manage",
+    "oj.manage",
+];
 
 pub(crate) struct SchoolServices {
     db: Database,

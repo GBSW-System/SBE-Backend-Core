@@ -1,0 +1,172 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::{TryRng, rngs::SysRng};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+fn check_scope(scope: &str, class: Option<i64>) -> Result<(), Status> {
+    match (scope, class) {
+        ("roster.delegated", Some(id)) if id > 0 => Ok(()),
+        (
+            "timetable.self" | "meals.read" | "dormitory.self" | "oj.self" | "timetable.manage"
+            | "meals.manage" | "dormitory.manage" | "oj.manage",
+            None,
+        ) => Ok(()),
+        _ => Err(Status::invalid_argument(
+            "지원하지 않는 작업 또는 대상 학급입니다.",
+        )),
+    }
+}
+
+async fn check_business_admin(
+    db: &mut PgConnection,
+    session_hash: &[u8; 32],
+    scope: &str,
+) -> Result<(), Status> {
+    if scope.ends_with(".manage") {
+        crate::security_support::require_global(db, session_hash, &format!("school.{scope}"))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn class_access(
+    db: &mut PgConnection,
+    user: i64,
+    service: i64,
+    class: i64,
+) -> Result<(), Status> {
+    let ok:Option<i64>=sqlx::query_scalar("SELECT c.id FROM school_classes c JOIN service_roster_scopes g ON g.class_id=c.id
+        JOIN teacher_profiles t ON t.user_id=c.homeroom_teacher_id JOIN users u ON u.id=t.user_id AND u.account_type='TEACHER' WHERE c.id=$1 AND t.user_id=$2 AND g.service_id=$3 FOR SHARE OF c,g")
+        .bind(class).bind(user).bind(service).fetch_optional(db).await.map_err(db_error)?;
+    ok.map(|_| ()).ok_or_else(|| {
+        Status::permission_denied("담당 교사와 서비스의 학급 열람 승인이 필요합니다.")
+    })
+}
+
+pub(super) async fn issue(
+    db: &mut PgConnection,
+    hash: &[u8; 32],
+    rid: Uuid,
+    r: DelegationRequest,
+) -> Result<Delegation, Status> {
+    check_scope(&r.scope, r.class_id)?;
+    let (session,user,session_expiry):(i64,i64,DateTime<Utc>)=sqlx::query_as("SELECT s.id,s.user_id,s.expires_at FROM user_sessions s JOIN users u ON u.id=s.user_id
+        WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR SHARE OF s,u")
+        .bind(hash.as_slice()).fetch_optional(&mut *db).await.map_err(db_error)?.ok_or_else(||Status::unauthenticated("유효한 세션이 필요합니다."))?;
+    let scope_revision:i64=sqlx::query_scalar("SELECT s.roster_scope_revision FROM services s WHERE s.id=$1 AND s.status='ACTIVE' AND EXISTS(
+        SELECT FROM service_accounts a JOIN service_account_permissions g ON g.service_account_id=a.id JOIN permissions p ON p.id=g.permission_id
+        WHERE a.service_id=s.id AND a.status='ACTIVE' AND p.code=$2 AND p.is_system AND p.is_active AND p.service_id IS NULL) FOR SHARE OF s")
+        .bind(r.service_id).bind(format!("service-account.{}",r.scope)).fetch_optional(&mut *db).await.map_err(db_error)?
+        .ok_or_else(||Status::permission_denied("서비스에 승인된 작업이 아닙니다."))?;
+    check_business_admin(db, hash, &r.scope).await?;
+    if let Some(class) = r.class_id {
+        class_access(db, user, r.service_id, class).await?
+    }
+    sqlx::query("DELETE FROM user_delegations WHERE expires_at<=statement_timestamp()")
+        .execute(&mut *db)
+        .await
+        .map_err(db_error)?;
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    SysRng
+        .try_fill_bytes(&mut *bytes)
+        .map_err(|_| Status::internal("위임 토큰 발급 실패"))?;
+    let token = format!("sbe_dlg_{}", URL_SAFE_NO_PAD.encode(&*bytes));
+    let digest = Sha256::digest(token.as_bytes());
+    let expires:DateTime<Utc>=sqlx::query_scalar("INSERT INTO user_delegations(token_hash,session_id,service_id,scope,class_id,scope_revision,expires_at)
+         VALUES($1,$2,$3,$4,$5,$6,LEAST($7,statement_timestamp()+interval '5 minutes')) RETURNING expires_at")
+        .bind(&digest[..]).bind(session).bind(r.service_id).bind(&r.scope).bind(r.class_id).bind(scope_revision).bind(session_expiry)
+        .fetch_one(&mut *db).await.map_err(db_error)?;
+    audit(
+        db,
+        rid,
+        user,
+        r.service_id,
+        "delegation.issued",
+        &r.scope,
+        r.class_id,
+    )
+    .await?;
+    Ok(Delegation {
+        token,
+        expires_at: expires.to_rfc3339(),
+    })
+}
+
+pub(super) async fn resolve(
+    db: &mut PgConnection,
+    hash: &[u8; 32],
+    rid: Uuid,
+    r: &ResolveRequest,
+) -> Result<Subject, Status> {
+    check_scope(&r.scope, r.class_id)?;
+    if r.week_of.is_some() && r.scope != "timetable.self" {
+        return Err(Status::invalid_argument("시간표 전용 날짜입니다."));
+    }
+    let service = require_service(db, hash, &r.scope).await?;
+    if r.token.len() != 51 || !r.token.starts_with("sbe_dlg_") {
+        return Err(Status::unauthenticated("유효한 위임 토큰이 필요합니다."));
+    }
+    let digest = Sha256::digest(r.token.as_bytes());
+    let (user,session_hash):(i64,Vec<u8>)=sqlx::query_as("SELECT s.user_id,s.token_hash FROM user_delegations d JOIN user_sessions s ON s.id=d.session_id JOIN users u ON u.id=s.user_id
+        JOIN services svc ON svc.id=d.service_id WHERE d.token_hash=$1 AND d.service_id=$2 AND d.scope=$3
+        AND d.class_id IS NOT DISTINCT FROM $4 AND (d.class_id IS NULL OR d.scope_revision=svc.roster_scope_revision)
+        AND d.expires_at>statement_timestamp() AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR SHARE OF s,u")
+        .bind(&digest[..]).bind(service).bind(&r.scope).bind(r.class_id).fetch_optional(&mut *db).await.map_err(db_error)?
+        .ok_or_else(||Status::unauthenticated("현재 작업에 유효한 위임 토큰이 필요합니다."))?;
+    check_business_admin(
+        db,
+        &session_hash
+            .try_into()
+            .map_err(|_| Status::internal("세션 검증 실패"))?,
+        &r.scope,
+    )
+    .await?;
+    let mut class_id = r.class_id;
+    if let Some(class) = class_id {
+        class_access(db, user, service, class).await?
+    }
+    if r.scope == "timetable.self" {
+        class_id=sqlx::query_scalar("SELECT p.class_id FROM enrollments e JOIN academic_years y ON y.year=e.academic_year
+            CROSS JOIN LATERAL (SELECT class_id,status FROM academic_effective_placements h WHERE h.enrollment_id=e.id
+              AND known_since<=(now() AT TIME ZONE 'Asia/Seoul')::date ORDER BY known_since DESC,slot DESC LIMIT 1) p
+            WHERE e.student_id=$1 AND (now() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date
+              AND p.status='ENROLLED' AND p.class_id IS NOT NULL ORDER BY y.start_date DESC,e.id LIMIT 1")
+            .bind(user).fetch_optional(&mut *db).await.map_err(db_error)?;
+    }
+    audit(
+        db,
+        rid,
+        user,
+        service,
+        "delegation.used",
+        &r.scope,
+        class_id,
+    )
+    .await?;
+    let days = if let Some(raw) = &r.week_of {
+        let date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .map_err(|_| Status::invalid_argument("날짜 형식은 YYYY-MM-DD입니다."))?;
+        let items: Vec<(chrono::NaiveDate, Option<i64>)> = sqlx::query_as(include_str!("week.sql"))
+            .bind(user)
+            .bind(date)
+            .fetch_all(db)
+            .await
+            .map_err(db_error)?;
+        items
+            .into_iter()
+            .map(|(date, class_id)| DayClass {
+                date: date.to_string(),
+                class_id,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Subject {
+        user_id: user,
+        service_id: service,
+        class_id,
+        days,
+    })
+}

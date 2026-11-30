@@ -1,0 +1,29 @@
+syntax = "proto3";
+package sbe.bridge.v1;
+option java_package = "com.mirukusora26.sbe.grpc.bridge.v1";
+option java_multiple_files = true;
+import "google/protobuf/empty.proto";
+
+service SchoolBridge {
+  rpc ListRosterScopes(ScopeListRequest) returns (ScopeList);
+  rpc SetRosterScope(RosterScope) returns (ScopeVersion);
+  rpc StartSnapshot(google.protobuf.Empty) returns (Snapshot);
+  rpc ReadSnapshot(PageRequest) returns (RosterPage);
+  rpc ReadChanges(PageRequest) returns (RosterPage);
+  rpc Delegate(DelegationRequest) returns (Delegation);
+  rpc Resolve(ResolveRequest) returns (Subject);
+  rpc DelegatedRoster(ResolveRequest) returns (RosterPage);
+}
+message RosterScope { int64 service_id=1; int64 class_id=2; bool granted=3; optional int64 expected_revision=4; }
+message ScopeVersion { int64 revision=1; }
+message Snapshot { string snapshot_id=1; int64 change_cursor=2; string expires_at=3; }
+message PageRequest { string snapshot_id=1; int64 after=2; int32 limit=3; }
+message RosterRow { int64 enrollment_id=1; int64 revision=2; optional int64 student_id=3; optional int32 academic_year=4; optional int64 class_id=5; optional int32 student_number=6; optional string status=7; string operation=8; }
+message RosterPage { repeated RosterRow entries=1; int64 next_cursor=2; bool has_more=3; }
+message DelegationRequest { int64 service_id=1; string scope=2; optional int64 class_id=3; }
+message Delegation { string token=1; string expires_at=2; }
+message ResolveRequest { string token=1; string scope=2; optional int64 class_id=3; int64 after=4; int32 limit=5; optional string week_of=6; }
+message Subject { int64 user_id=1; int64 service_id=2; optional int64 class_id=3; repeated DayClass days=4; }
+message ScopeListRequest { int64 service_id=1; int64 after_class_id=2; }
+message ScopeList { int64 revision=1; repeated int64 class_ids=2; bool has_more=3; }
+message DayClass { string date=1; optional int64 class_id=2; }
