@@ -9,9 +9,25 @@ const USER_DAILY_LIMIT: i16 = 20;
 const GLOBAL_DAILY_LIMIT: i16 = 500;
 const LEASE_SECONDS: i32 = 60;
 
-async fn own_ai(db: &mut PgConnection, room_id: i64, actor: i64) -> Result<(), Status> {
+async fn own_ai(
+    db: &mut PgConnection,
+    room_id: i64,
+    actor: i64,
+    service_id: i64,
+) -> Result<(), Status> {
     let (kind, owner) = accessible_room(db, room_id, actor, true).await?;
     if kind != "AI" || owner != Some(actor) {
+        return Err(missing());
+    }
+    let owner_service: Option<i64> = sqlx::query_scalar(
+        "SELECT f.service_id FROM chat_rooms r JOIN chat_ai_folders f ON f.id = r.ai_folder_id
+         WHERE r.id = $1 FOR KEY SHARE OF f",
+    )
+    .bind(room_id)
+    .fetch_one(db)
+    .await
+    .map_err(db_error)?;
+    if owner_service.is_some_and(|owner_service| owner_service != service_id) {
         return Err(missing());
     }
     Ok(())
@@ -22,7 +38,7 @@ fn turn_token(value: &str) -> Result<Uuid, Status> {
         .map_err(|_| Status::invalid_argument("AI 요청 식별자가 유효하지 않습니다."))
 }
 
-async fn charge_attempt(db: &mut PgConnection, actor: i64) -> Result<(), Status> {
+pub(super) async fn charge_attempt(db: &mut PgConnection, actor: i64) -> Result<(), Status> {
     let today: Date = sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
         .fetch_one(&mut *db)
         .await
@@ -70,11 +86,19 @@ pub(super) async fn begin(
     handler: &ChatHandler,
     req: Request<SendMessageRequest>,
 ) -> Reply<AiTurn> {
-    let (mut tx, actor, service) = handler.sender(req.metadata(), true).await?;
-    let q = req.into_inner();
+    let (tx, actor, service) = handler.sender(req.metadata(), true).await?;
+    begin_turn(tx, actor, service, req.into_inner()).await
+}
+
+pub(super) async fn begin_turn(
+    mut tx: Tx,
+    actor: i64,
+    service: ServiceCredential,
+    q: SendMessageRequest,
+) -> Reply<AiTurn> {
     validate_content(&q.content)?;
     let prompt = q.content.trim().to_owned();
-    own_ai(&mut tx, q.room_id, actor).await?;
+    own_ai(&mut tx, q.room_id, actor, service.service_id).await?;
     let token = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO chat_ai_pending AS pending
@@ -129,11 +153,19 @@ pub(super) async fn complete(
     handler: &ChatHandler,
     req: Request<FinishAiTurnRequest>,
 ) -> Reply<AiTurnResult> {
-    let (mut tx, actor, service) = handler.sender(req.metadata(), true).await?;
-    let q = req.into_inner();
+    let (tx, actor, service) = handler.sender(req.metadata(), true).await?;
+    complete_turn(tx, actor, service, req.into_inner()).await
+}
+
+pub(super) async fn complete_turn(
+    mut tx: Tx,
+    actor: i64,
+    service: ServiceCredential,
+    q: FinishAiTurnRequest,
+) -> Reply<AiTurnResult> {
     let token = turn_token(&q.token)?;
     validate_content(&q.reply)?;
-    own_ai(&mut tx, q.room_id, actor).await?;
+    own_ai(&mut tx, q.room_id, actor, service.service_id).await?;
     let prompt: String = sqlx::query_scalar(
         "DELETE FROM chat_ai_pending WHERE room_id = $1 AND token = $2
          AND service_account_id = $3 AND credential_revision = $4 AND lifecycle_revision = $5
@@ -162,10 +194,18 @@ pub(super) async fn complete(
 
 /// 제공자 오류 또는 요청 취소가 발생하면 진행 상태의 질문을 지운다. 이미 청구된 시도는 유지한다.
 pub(super) async fn cancel(handler: &ChatHandler, req: Request<AiTurnTarget>) -> Reply<()> {
-    let (mut tx, actor, service) = handler.sender(req.metadata(), false).await?;
-    let q = req.into_inner();
+    let (tx, actor, service) = handler.sender(req.metadata(), false).await?;
+    cancel_turn(tx, actor, service, req.into_inner()).await
+}
+
+pub(super) async fn cancel_turn(
+    mut tx: Tx,
+    actor: i64,
+    service: ServiceCredential,
+    q: AiTurnTarget,
+) -> Reply<()> {
     let token = turn_token(&q.token)?;
-    own_ai(&mut tx, q.room_id, actor).await?;
+    own_ai(&mut tx, q.room_id, actor, service.service_id).await?;
     sqlx::query(
         "DELETE FROM chat_ai_pending WHERE room_id = $1 AND token = $2
          AND service_account_id = $3 AND credential_revision = $4 AND lifecycle_revision = $5",

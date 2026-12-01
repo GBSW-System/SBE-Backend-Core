@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>코어·서브 백엔드 API 문서 | SBE</title>
+    <link rel="stylesheet" href="../swagger-ui/swagger-ui.css">
+    <link rel="stylesheet" href="./api-docs/catalog.css">
+    <script defer src="../swagger-ui/swagger-ui-bundle.js"></script>
+    <script defer src="./api-docs/catalog.js"></script>
+</head>
+<body>
+<header class="masthead">
+    <div class="bar">
+        <span class="brand">SBE<span aria-hidden="true">/</span> 운영</span>
+        <button type="button" class="secondary" id="logout" hidden>로그아웃</button>
+    </div>
+</header>
+<main>
+    <section class="login panel" id="login" aria-labelledby="login-title">
+        <div class="eyebrow">관리자 로그인</div>
+        <h1 id="login-title">코어·서브 백엔드 API 문서</h1>
+        <p>운영 권한이 있는 코어 계정으로 로그인하세요.</p>
+        <form id="login-form" method="post">
+            <label for="login-id">아이디</label>
+            <input id="login-id" name="loginId" required maxlength="100" autocomplete="username">
+            <label for="password">비밀번호</label>
+            <input id="password" name="password" type="password" required autocomplete="current-password">
+            <button id="login-button" type="submit" disabled>로그인</button>
+        </form>
+        <noscript><p class="notice">로그인 화면을 열려면 JavaScript를 사용 설정하세요.</p></noscript>
+        <p id="login-status" class="notice" role="status"></p>
+    </section>
+
+    <section id="catalog" hidden aria-labelledby="catalog-title">
+        <div class="intro">
+            <div class="eyebrow">관리자 문서</div>
+            <h1 id="catalog-title" tabindex="-1">코어·서브 백엔드 API 문서</h1>
+        </div>
+        <div class="catalog-layout">
+            <aside class="panel service-panel" aria-labelledby="service-title">
+                <h2 id="service-title">서비스</h2>
+                <nav id="services" class="services" aria-labelledby="service-title"></nav>
+            </aside>
+            <div class="panel specification">
+                <p id="catalog-status" class="notice" role="status"></p>
+                <div id="specification" hidden>
+                    <header class="spec-header">
+                        <p id="spec-label" class="notice"></p>
+                        <button type="button" class="secondary" id="download">JSON 다운로드</button>
+                    </header>
+                    <details id="security-schemes" hidden>
+                        <summary>인증 방식</summary>
+                        <pre id="security-details"></pre>
+                    </details>
+                    <div id="swagger-view"></div>
+                </div>
+            </div>
+        </div>
+    </section>
+</main>
+</body>
+</html>

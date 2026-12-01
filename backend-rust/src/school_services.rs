@@ -19,25 +19,54 @@ use zeroize::Zeroizing;
 
 const MANAGE: &str = "core.services.manage";
 pub(crate) const CHAT_SEND_SCOPE: &str = "chat.send";
-/// 관리자가 서비스 계정에 부여할 수 있는 작업 이름이다. DB에서는 `service-account.` 접두사를 붙여 권한을 찾는다.
-pub(crate) const SCOPES: &[&str] = &[
-    "configuration.read",
-    "events.consume",
-    "jobs.schedule",
-    "ports.report",
-    "ports.read",
-    "academic.roster.read",
-    "roster.delegated",
-    "timetable.self",
-    "meals.read",
-    "dormitory.self",
-    "oj.self",
-    "timetable.manage",
-    "meals.manage",
-    "dormitory.manage",
-    "oj.manage",
-    CHAT_SEND_SCOPE,
-];
+const SERVICE_SCOPE_PREFIX: &str = "service-account.";
+const MAX_SERVICE_SCOPES: usize = 128;
+const MAX_SERVICE_SCOPE_BYTES: usize = 128 - SERVICE_SCOPE_PREFIX.len();
+
+/// 권한 이름에 사용할 수 있는 형식과 길이를 확인한다.
+pub(crate) fn valid_service_scope(scope: &str) -> bool {
+    scope.len() <= MAX_SERVICE_SCOPE_BYTES
+        && scope.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && scope
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte))
+}
+
+/// 발급과 범위 변경에 공통으로 사용할 요청 크기와 권한 이름을 검증하고 중복을 제거한다.
+pub(crate) fn normalize_service_scopes(scopes: &mut Vec<String>) -> Result<(), Status> {
+    if scopes.len() > MAX_SERVICE_SCOPES || scopes.iter().any(|scope| !valid_service_scope(scope)) {
+        return Err(Status::invalid_argument("서비스 계정의 허용 권한을 확인하세요."));
+    }
+    scopes.sort_unstable();
+    scopes.dedup();
+    Ok(())
+}
+
+/// 코어 권한 카탈로그에 등록된 서비스 범위를 조회하고 트랜잭션이 끝날 때까지 상태를 잠근다.
+pub(crate) async fn service_scope_ids(
+    db: &mut PgConnection,
+    scopes: &[String],
+) -> Result<Vec<i64>, Status> {
+    let codes: Vec<_> = scopes
+        .iter()
+        .map(|scope| format!("{SERVICE_SCOPE_PREFIX}{scope}"))
+        .collect();
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT id,is_active FROM permissions
+         WHERE code COLLATE \"C\"=ANY($1) AND service_id IS NULL AND is_system ORDER BY id FOR SHARE",
+    )
+    .bind(&codes)
+    .fetch_all(db)
+    .await
+    .map_err(db_error)?;
+    if rows.len() != codes.len() {
+        return Err(Status::invalid_argument("등록된 서비스 권한이 아닙니다."));
+    }
+    if rows.iter().any(|(_, active)| !active) {
+        return Err(Status::failed_precondition("사용할 수 없는 서비스 권한입니다."));
+    }
+    Ok(rows.into_iter().map(|(id, _)| id).collect())
+}
 
 /// 서비스 관리 gRPC 요청과 서비스 계정의 자체 설정 조회에 사용하는 DB 핸들러다.
 pub(crate) struct SchoolServices {
@@ -179,7 +208,7 @@ pub(crate) async fn require_service_account(
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM service_account_permissions g JOIN permissions p ON p.id=g.permission_id
          WHERE g.service_account_id=$1 AND p.code=$2 AND p.service_id IS NULL AND p.is_system AND p.is_active)",
-    ).bind(account_id).bind(format!("service-account.{scope}")).fetch_one(db).await.map_err(db_error)?;
+    ).bind(account_id).bind(format!("{SERVICE_SCOPE_PREFIX}{scope}")).fetch_one(db).await.map_err(db_error)?;
     if !allowed { return Err(Status::permission_denied("이 서비스 계정의 권한이 부족합니다.")); }
     Ok(ServiceCredential { service_id, account_id, credential_revision, lifecycle_revision })
 }
@@ -364,17 +393,13 @@ impl SchoolServicesApi for SchoolServices {
         let (mut tx, actor, request_id) = self.admin(request.metadata()).await?;
         let mut input = request.into_inner();
         positive(input.service_id)?;
-        if !valid_name(&input.name)
-            || input.scopes.is_empty()
-            || input.scopes.len() > SCOPES.len()
-            || input.scopes.iter().any(|s| !SCOPES.contains(&s.as_str()))
-        {
+        if !valid_name(&input.name) || input.scopes.is_empty() {
             return Err(Status::invalid_argument(
                 "서비스 계정 이름과 허용할 권한을 확인하세요.",
             ));
         }
-        input.scopes.sort();
-        input.scopes.dedup();
+        normalize_service_scopes(&mut input.scopes)?;
+        let ids = service_scope_ids(&mut tx, &input.scopes).await?;
         let active: bool =
             sqlx::query_scalar("SELECT status='ACTIVE' FROM services WHERE id=$1 FOR SHARE")
                 .bind(input.service_id)
@@ -399,23 +424,15 @@ impl SchoolServicesApi for SchoolServices {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_error)?;
-        for scope in &input.scopes {
-            let rows = sqlx::query(
-                "INSERT INTO service_account_permissions (service_account_id,permission_id)
-                 SELECT $1,id FROM permissions
-                 WHERE code=$2 AND service_id IS NULL AND is_system AND is_active",
-            )
-            .bind(account_id)
-            .bind(format!("service-account.{scope}"))
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-            if rows.rows_affected() != 1 {
-                return Err(Status::failed_precondition(
-                    "사용할 수 없는 서비스 권한입니다.",
-                ));
-            }
-        }
+        sqlx::query(
+            "INSERT INTO service_account_permissions (service_account_id,permission_id)
+             SELECT $1,unnest($2::bigint[])",
+        )
+        .bind(account_id)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
         record(
             &mut tx,
             actor,

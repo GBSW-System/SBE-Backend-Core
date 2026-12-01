@@ -1,6 +1,6 @@
 # SBE 코어 API 레퍼런스 · Java 서브 백엔드용
 
-급식·시간표 등 Java 서브 백엔드가 **Spring `RestClient`로 코어 REST API를 호출하는 방법**을 정리합니다. 각 API 표에서 경로·인증·요청 필드와 Java 응답 타입을 확인할 수 있습니다.
+Java 서브 백엔드가 **Spring `RestClient`로 코어 REST API를 호출하는 방법**을 정리합니다. 각 API 표에서 경로·인증·요청 필드와 Java 응답 타입을 확인할 수 있습니다.
 
 Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 113개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
 
@@ -12,7 +12,7 @@ Java → Rust의 기본 전송은 서버 인증 TLS입니다. `./run.sh`는 로�
 
 ## 목차
 
-1. [Java 빠른 시작 · 공통 Starter와 위임 검증](#java) · [급식·시간표 API 입력과 반환값](#subservices)
+1. [Java 빠른 시작 · 공통 Starter와 위임 검증](#java)
 2. [호출 방법, 타입 표기, 오류](#common)
 3. [계정·인증·권한](#identity) — [로그인·비밀번호](#login) · [개인정보·환경설정](#profiles) · [권한 등록·조회·부여](#permissions)
 4. [서비스 등록·서비스 계정·설정 이력·포트](#services) — [서비스 등록·계정 발급](#registration) · [설정·리비전 복원](#configuration) · [포트 보고·조회](#ports)
@@ -33,9 +33,9 @@ Java → Rust의 기본 전송은 서버 인증 TLS입니다. `./run.sh`는 로�
 
 모든 서비스는 `/api/{서비스 코드}/{리소스}` 형식의 HTTP 경로를 사용합니다. 서비스 코드는 코어에 등록한 `code`입니다. 영문 소문자로 시작하고 소문자·숫자·하이픈·밑줄을 포함해 최대 64자까지 쓸 수 있습니다.
 
-예를 들어 코어의 포트 목록은 `GET /api/sbe/admin/ops/ports`, 급식 조회는 `GET /api/slbe/schools/{schoolId}/meals`입니다. [급식·시간표 서비스의 요청과 응답](#subservices)
+예를 들어 코어의 포트 목록은 `GET /api/sbe/admin/ops/ports`에서 조회합니다. 업무 API의 경로와 응답은 해당 서비스의 문서에서 확인합니다.
 
-`SBE/SBackEnd`, `SBE/SLBE`, `SBE/STBE`를 같은 상위 폴더에 둡니다. 새 서브 백엔드의 `settings.gradle.kts`와 `build.gradle.kts`에는 각각 아래 한 줄을 넣으세요.
+`SBackEnd`와 서브 백엔드 체크아웃을 같은 상위 폴더에 둡니다. 새 서브 백엔드의 `settings.gradle.kts`와 `build.gradle.kts`에는 각각 아래 한 줄을 넣으세요.
 
 ```kotlin
 // settings.gradle.kts
@@ -58,7 +58,7 @@ import org.springframework.context.annotation.Configuration;
 class ServiceConfig {
     @Bean
     SubBackend subBackend() {
-        return new SubBackend("slbe");
+        return new SubBackend("sample");
     }
 }
 ```
@@ -66,7 +66,7 @@ class ServiceConfig {
 | 개발자가 연결할 위치 | 함수 또는 동작 |
 | --- | --- |
 | 애플리케이션 시작 | Spring Boot `main`이 스캔하는 설정에 `SubBackend` 빈을 등록합니다. `serviceCode()`는 등록 코드, `apiPrefix()`는 공개 경로를 반환합니다. |
-| 사용자 대신 실행하는 API | 주입받은 `CoreDelegationClient.requireUser(authorization, "meals.manage")`로 요청 헤더를 검증한 뒤 업무를 실행합니다. scope는 각 핸들러에 고정합니다. 반환값은 코어가 확인한 사용자 ID(`long`)입니다. |
+| 사용자 대신 실행하는 API | 주입받은 `CoreDelegationClient.requireUser(authorization, "sample.manage")`로 요청 헤더를 검증한 뒤 업무를 실행합니다. scope는 각 핸들러에 고정합니다. 반환값은 코어가 확인한 사용자 ID(`long`)입니다. |
 | 학생 본인의 주간 시간표 | `requireTimetableWeek(authorization, monday)`가 돌려준 날짜별 학급으로 데이터를 조회합니다. 주중 반 이동이 있으면 해당 날짜의 학급을 사용합니다. |
 | 포트 보고 | 서비스 토큰에 `ports.report`를 부여하면 Starter가 실제로 열린 포트를 자동 보고하고 기본 30초마다 갱신합니다. 보고 주기(`SBE_PORT_REPORT_INTERVAL`)는 90초보다 짧게 설정합니다. 마지막 보고 후 90초가 지나면 코어 목록에서 빠집니다. |
 
@@ -122,28 +122,10 @@ public record AdminPermissionReader(RestClient core) {
 예를 들어 서비스 12에 대한 첫 페이지의 **실제 HTTP 본문 형태**는 다음과 같습니다.
 
 ```json
-{"items":[{"id":101,"code":"service.12.meals.publish","name":"식단 게시","active":true,"system":false,"serviceId":12,"revision":0}],"nextAfterId":null}
+{"items":[{"id":101,"code":"service.12.items.publish","name":"항목 게시","active":true,"system":false,"serviceId":12,"revision":0}],"nextAfterId":null}
 ```
 
 이 관리자 예제에는 코어 기본 주소(`/api/sbe` 포함)로 만든 Spring `RestClient`를 전달하세요. `listAll`은 각 요청에 관리자의 로그인 토큰을 붙입니다.
-
-<a id="subservices"></a>
-
-### 3. 급식·시간표 서비스의 요청과 응답
-
-급식은 기본 포트 `8081`, 시간표는 `8082`에서 아래 **전체 경로**를 받습니다. 위임이 필요한 요청에는 사용자가 코어의 `POST /api/sbe/me/delegations`에서 해당 서비스 ID와 scope로 발급받은 `token`을 `Authorization: Bearer <token>`으로 보냅니다. 날짜는 `YYYY-MM-DD` 문자열입니다.
-
-| 서비스 | HTTP 경로 | 권한 | 요청 필드와 Java 타입 | 성공 응답 |
-| --- | --- | --- | --- | --- |
-| 급식 | `POST /api/slbe/schools` | `meals.manage` | JSON `{name?: String, educationOfficeCode?: String, schoolCode?: String}`. 정확한 학교명 또는 두 코드가 필요합니다. 교육청 코드를 학교명과 함께 보내면 검색 범위를 좁힙니다. | `200 School`. 같은 학교를 다시 등록하면 같은 ID를 받습니다. |
-| 급식 | `GET /api/slbe/schools/{schoolId}/meals` | 공개 | 경로 `schoolId: long`은 SLBE 학교 ID. 쿼리 `date: LocalDate` 필수 | `200 List<Meal>`. 식단이 없으면 `[]`입니다. |
-| 시간표 | `GET /api/stbe/me/week` | `timetable.self` | 쿼리 `date?: LocalDate`. 생략하면 한국 시간 오늘이 속한 주를 조회합니다. | `200 {weekStart: LocalDate, lessons: List<Lesson>}`. 주 시작은 월요일이며, 날짜별로 본인에게 배정된 학급의 수업만 포함합니다. |
-| 시간표 | `PUT /api/stbe/classes/{classId}/lessons/{date}/{period}` | `timetable.manage` | 경로 `classId: long`(양수), `date: LocalDate`, `period: int`(1~20). JSON `{expectedRevision: long, subject?: String ∪ null, room?: String ∪ null}` | `200 {revision: long}`. 첫 저장은 `expectedRevision: 0`, 다음 저장은 직전 응답의 리비전을 사용합니다. |
-
-- `School`은 `{id: long, name: String, location: String, educationOfficeCode: String, schoolCode: String}`입니다. 학교 코드의 앞자리 0을 유지하려면 문자열로 보내세요.
-- `Meal`은 `{mealType: String, caloriesKcal: BigDecimal ∪ null, items: List<MealItem>}`, `MealItem`은 `{name: String, allergenCodes: List<Integer>}`입니다. 끼니는 `BREAKFAST`, `LUNCH`, `DINNER` 순서입니다.
-- `Lesson`은 `{date: LocalDate, classId: long, period: int, subject: String, room: String ∪ null, revision: long}`입니다. 시간표 저장 시 과목은 최대 120자, 교실은 최대 80자입니다. 과목과 교실을 모두 `null`로 보내면 그 교시를 비우는 새 리비전이 저장됩니다.
-- 학교명 검색 결과가 여러 곳이면 `409`의 `candidates`에서 코드를 골라 등록합니다. 일치하는 학교가 없으면 `404`입니다. 시간표의 리비전이 오래되면 `409`입니다. 위임이 필요한 세 경로는 토큰이 없으면 `401`, 코어가 권한을 거절하면 `403`을 반환합니다.
 
 <a id="common"></a>
 
@@ -305,7 +287,7 @@ public record AdminPermissionReader(RestClient core) {
 
 `ServiceSummary` = `{id: long, code: String, name: String, status: String, revision: long, requiredServiceIds: List<Long>}`. 등록 코드는 영문 소문자로 시작하며 소문자·숫자·하이픈·밑줄로 최대 64자입니다. 서비스와 계정의 이름은 비어 있지 않은 최대 100자, 필수 의존 ID는 최대 64개입니다. 활성화 요청은 `ACTIVE`, 비활성화 요청은 `INACTIVE`를 설정합니다. 서비스 목록·계정 scope 변경·토큰 교체는 [서비스 운영](#operations)에 있습니다.
 
-발급 가능한 서비스 계정 scope는 `configuration.read`, `events.consume`, `jobs.schedule`, `ports.report`, `ports.read`, `academic.roster.read`, `roster.delegated`, `timetable.self`, `meals.read`, `dormitory.self`, `oj.self`, `timetable.manage`, `meals.manage`, `dormitory.manage`, `oj.manage`, `chat.send`입니다. 발급에는 한 개 이상 필요합니다. `service.<id>.*` 사용자 권한은 [계정·권한 카탈로그](#identity)에서 다룹니다.
+서비스 계정의 `scopes`는 활성 전역 시스템 권한 `service-account.<scope>`에서 접두사를 뺀 값입니다. `ports.report`, `configuration.read`, `chat.send` 등이 여기에 해당합니다. 발급에는 한 개 이상 필요합니다. 서비스의 사용자 권한은 [계정·권한 카탈로그](#identity)에서 다룹니다.
 
 <a id="configuration"></a>
 
@@ -443,12 +425,55 @@ public record AdminPermissionReader(RestClient core) {
 
 - `RosterPage = {entries: List<RosterEntry>, nextCursor: long, hasMore: boolean}`. `RosterEntry = {enrollmentId: long, revision: long, operation: String, studentId?: Long, academicYear?: Integer, classId?: Long, studentNumber?: Integer, status?: EnrollmentStatus}`. `operation`은 저장·갱신 `UPSERT` 또는 삭제 `REMOVE`입니다. `after`는 0 이상, `limit`은 1–100입니다.
 - 스냅샷의 최초 목록은 `after=0`에서 시작합니다. 변경 내역의 최초 `after`에는 **스냅샷 생성 응답의 `changeCursor`**를 쓰고, 이후에는 변경 내역의 `nextCursor`를 사용합니다. 승인 범위가 바뀌거나 스냅샷이 만료되어 `404 RESOURCE_NOT_FOUND`가 오면 새 스냅샷을 요청합니다. 스냅샷은 최대 5분간 유효하며 서울 자정에 만료됩니다. 변경 커서는 해당 스냅샷에서 반환한 값만 사용합니다. 시간표 예제는 코어 재확인이 90초 이상 지연되면 로컬 명단을 숨깁니다. 승인 변경의 `expectedRevision` 불일치는 `409 SCOPE_REVISION_CONFLICT`입니다.
-- `DelegationScope`는 문자열 `roster.delegated`, `timetable.self`, `meals.read`, `dormitory.self`, `oj.self`, `timetable.manage`, `meals.manage`, `dormitory.manage`, `oj.manage` 중 하나입니다. `roster.delegated`는 승인된 학급의 현재 담임과 양수 `classId`가 필요합니다. 다른 scope는 `classId`를 생략합니다. `.manage`에는 사용자 권한 `school.<scope>`도 필요합니다. 대상 서비스와 해당 scope를 가진 서비스 계정이 활성 상태여야 합니다.
+- `DelegationScope`는 카탈로그에서 사용자 위임이 활성화된 서비스 계정 scope입니다. 대상 서비스와 해당 scope를 가진 계정이 활성 상태여야 합니다. `roster.delegated`는 승인된 학급의 현재 담임과 양수 `classId`가 필요합니다. 다른 scope에는 `classId`를 생략합니다. 카탈로그에 사용자 권한이 연결된 경우 세션에 해당 전역 권한이 필요합니다.
 - 위임 토큰은 최대 5분이고 원래 사용자 세션이 먼저 만료되면 함께 만료됩니다. 서비스가 확인할 때도 사용자 세션, 대상 서비스, scope 및 현재 권한을 다시 검사합니다. `weekOf`는 `timetable.self`에서만 사용하며, 해당 주 월요일부터 일요일까지 `DayClass = {date: LocalDate, classId?: Long}`를 반환합니다.
+
+코어 DB의 권한 카탈로그에 범위를 추가하면 같은 위임 API를 사용할 수 있습니다. 사용자 위임이 필요한 범위만 `delegation_enabled`를 활성화합니다. 별도 전역 사용자 권한을 요구하려면 `delegation_user_permission_id`에 해당 권한 ID를 연결합니다. 범위를 등록한 다음 서비스 계정 발급 또는 scope 변경 API로 해당 계정에 부여합니다.
+
+```sql
+INSERT INTO permissions (code, name, is_system, delegation_enabled)
+VALUES ('service-account.sample.read', '샘플 조회 위임', true, true);
+```
 
 <a id="operations"></a>
 
 ## 서비스 운영과 감사
+
+### 관리자용 코어·서브 백엔드 API 문서
+
+`GET /api/sbe/admin/api-docs`에서 코어 계정으로 로그인하면 코어와 운영 설정에 등록된 서비스의 OpenAPI 문서를 볼 수 있습니다. `SBE Core`는 첫 항목에 표시됩니다. 서비스 목록과 문서 본문을 읽을 때마다 로그인 세션과 `core.ops.read` 권한을 검사합니다.
+
+서비스를 고르고 Swagger UI에서 엔드포인트를 펼치면 파라미터의 위치·타입·필수 여부, 요청 본문, 상태별 응답, 예제, 스키마를 볼 수 있습니다. 표시되는 상세 항목은 각 서비스의 명세에 따릅니다. 이 화면은 조회 전용이며 원본 OpenAPI JSON을 다운로드할 수 있습니다.
+
+| 메서드·경로 | 성공 응답 |
+| --- | --- |
+| `GET /admin/api-docs/catalog` | `200 {sources: [{code: String, name?: String}]}` |
+| `GET /admin/api-docs/catalog/sbe` | `200` · 코어의 OpenAPI 3 JSON |
+| `GET /admin/api-docs/catalog/{code}` | `200` · 선택한 서비스의 OpenAPI 3 JSON |
+
+코어의 `.env`에 서비스 코드별 주소와 토큰을 설정합니다. 아래 `example`을 등록할 서비스 코드로 바꾸고 서비스마다 두 줄을 추가합니다. 기존 개별 서비스 환경 설정도 이 키로 옮기세요.
+
+```properties
+sbe.api-docs.sources.example.origin=http://127.0.0.1:8090
+sbe.api-docs.sources.example.token=${EXAMPLE_DOCS_TOKEN}
+```
+
+`EXAMPLE_DOCS_TOKEN`에는 서브 백엔드의 `SBE_DOCS_SOURCE_TOKEN`과 같은 값을 설정합니다. 코어는 지정한 주소의 `/api/{code}/v3/api-docs`에 문서를 요청합니다. 원격 주소에는 HTTPS를 사용합니다. 설정을 바꾼 후 관련 서비스를 재시작합니다. 문서를 가져올 수 없으면 해당 명세 요청은 `502` 또는 `504`를 반환합니다.
+
+#### 같은 네트워크에서 접속
+
+문서 사이트를 다른 기기에서 열려면 코어의 `.env`에 아래 설정을 추가합니다. 코어의 기본 HTTP 리스너는 루프백 주소에 둡니다.
+
+```dotenv
+SBE_DOCS_LAN_IP=192.168.1.50
+SBE_DOCS_LAN_PORT=8443
+SBE_DOCS_LAN_TLS_CERT_FILE=/absolute/path/to/.sbe-local-tls-docs/cert.pem
+SBE_DOCS_LAN_TLS_KEY_FILE=/absolute/path/to/.sbe-local-tls-docs/key.pem
+```
+
+IP는 코어가 실행되는 기기의 실제 사설 IPv4로 바꿉니다. 그 IP로 발급된 HTTPS 인증서가 없다면 코어 프로젝트에서 `bash scripts/setup-docs-lan-tls.sh 192.168.1.50`을 실행합니다. 같은 네트워크의 접속 기기에 생성된 `.sbe-local-tls-docs/ca.pem`을 신뢰할 인증서로 등록한 후, 코어를 재시작하고 `https://192.168.1.50:8443/api/sbe/admin/api-docs`를 엽니다.
+
+이 포트에는 문서 화면과 로그인·로그아웃에 필요한 경로만 열립니다. 문서 명세를 읽을 때는 `core.ops.read` 권한이 필요합니다. 기능을 끄려면 `SBE_DOCS_LAN_IP`를 비우고 코어를 재시작합니다.
 
 아래 두 절은 모두 `Authorization: Bearer <토큰>` 헤더가 필요하다. **관리**는 `core.services.manage`가 있는 사용자 세션, **계정**은 해당 서비스 계정 토큰이다. 경로의 `{serviceId}`, `{accountId}`, `{windowId}`, `{jobId}`는 모두 양의 `long`다. 별도 입력이 없는 GET·DELETE·claim 요청에는 본문을 보내지 않는다.
 
@@ -612,6 +637,20 @@ var saved = core.post()
 - `Member` = `{userId: long, owner: boolean}`. 멤버를 제거하면 해당 사용자는 더 이상 방에 접근할 수 없다.
 - `Message` = `{id: long, roomId: long, senderUserId: long 또는 null, author: String, content: String, createdAtUnixSeconds: long}`. 본문은 1~4,000자이며 `author`는 `USER` 또는 `ASSISTANT`다. AI 답변의 `senderUserId`는 `null`이다.
 - 처음에는 커서 없이 최근 메시지를 조회한다. 이전 기록은 `nextBeforeId`를 `beforeId`로, 새 메시지는 `nextAfterId`를 `afterId`로 보내 가져온다. 빈 방에서 새 메시지를 기다릴 때는 `afterId=0`을 사용한다. 두 커서는 요청에서 함께 사용할 수 없다. 각 페이지의 메시지는 오래된 것부터 반환한다. 페이지 크기는 1~50개이며 기본값은 20개다.
+
+### 서비스의 위임 AI 세션과 응답 생성
+
+공통 Starter의 `CoreAiClient`를 사용하거나 아래 경로에 `/api/sbe`를 붙여 호출합니다. 서비스 계정 토큰은 `Authorization: Bearer <serviceToken>`, 사용자 위임 토큰은 `X-SBE-Delegation-Token: Bearer <delegationToken>`, 학급 ID 없이 발급받은 위임의 범위는 `X-SBE-Delegation-Scope`에 넣습니다. 서비스와 사용자별로 세션을 관리하므로 서로 다른 서비스 또는 사용자가 같은 외부 ID를 사용할 수 있습니다.
+
+| 메서드·경로 | 입력 | 성공 응답 |
+| --- | --- | --- |
+| `GET /service-account/ai/sessions` | 쿼리 `beforeId?`, `limit?` | `200 {sessions, nextBeforeId}`. 외부 ID 역순 |
+| `POST /service-account/ai/sessions/{externalId}` | JSON `{collectionTitle, title}` | `200 {id, roomId, aiFolderId, title, createdAtUnixSeconds}`. `id`는 외부 ID이고, 같은 세션을 다시 열면 같은 `roomId` 반환 |
+| `GET /service-account/ai/sessions/{externalId}/messages` | 쿼리 `beforeId?`, `afterId?`, `limit?` | `200 {messages, nextBeforeId, nextAfterId}`. 메시지 `roomId`는 코어 방 ID |
+| `POST /service-account/ai/sessions/{externalId}/ai-turns` | JSON `{content, allowExternalProcessing, context?, instructions?}` | `201 {userMessage, assistantMessage}`. 문맥과 추가 지시는 제공자에게만 전달 |
+| `POST /service-account/ai/completions` | JSON `{prompt, instructions?, allowExternalProcessing}` | `200 {content}`. 채팅방이나 메시지 생성 없이 답변 생성 |
+
+두 AI 생성 API에는 `chat.send` 서비스 권한과 `core.chat.ai.use` 사용자 권한, 명시적인 `allowExternalProcessing: true`가 필요합니다. 두 API는 같은 AI 일일 한도를 사용합니다. 채팅 요청의 `context`는 마지막 질문 뒤에 붙으며 구분 문자열이 필요하면 직접 포함합니다. 최대 크기는 UTF-8 기준 문맥 96 KiB, 지시 8 KiB, 단일 생성 입력 410 KiB입니다. 추가 지시는 코어의 안전과 개인정보 지침이 허용하는 범위에서 적용됩니다.
 
 ### AI 제공자 설정
 

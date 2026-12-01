@@ -17,6 +17,7 @@ use tonic::{
 
 mod ai;
 mod folders;
+mod service_ai;
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +43,8 @@ type RoomRow = (
     Option<i64>,
     OffsetDateTime,
     Option<i64>,
+    Option<i64>,
+    Option<String>,
 );
 type MessageRow = (i64, i64, Option<i64>, String, String, OffsetDateTime);
 
@@ -185,7 +188,7 @@ fn validate_content(value: &str) -> Result<(), Status> {
 }
 
 fn room(row: RoomRow) -> Room {
-    let (id, kind, title, owner_id, created_at, ai_folder_id) = row;
+    let (id, kind, title, owner_id, created_at, ai_folder_id, external_id, external_id_alias) = row;
     let kind = match kind.as_str() {
         "DIRECT" => RoomKind::Direct,
         "GLOBAL" => RoomKind::Global,
@@ -199,6 +202,8 @@ fn room(row: RoomRow) -> Room {
         owner_id,
         created_at_unix_seconds: created_at.unix_timestamp(),
         ai_folder_id,
+        external_id,
+        external_id_alias,
     }
 }
 
@@ -286,6 +291,61 @@ async fn accessible_room(
     Ok(room)
 }
 
+async fn message_page(mut tx: Tx, actor: i64, q: MessagePageRequest) -> Reply<MessagePage> {
+    let before = q.before_id.map(positive).transpose()?;
+    let after = q.after_id;
+    if after.is_some_and(|id| id < 0) {
+        return Err(Status::invalid_argument("afterId은 0 이상이어야 합니다."));
+    }
+    if before.is_some() && after.is_some() {
+        return Err(Status::invalid_argument(
+            "조회 커서는 하나만 지정할 수 있습니다.",
+        ));
+    }
+    let limit = page_size(q.limit)?;
+    accessible_room(&mut tx, q.room_id, actor, false).await?;
+    let query = if after.is_some() {
+        "SELECT id, room_id, sender_user_id, author, content, created_at FROM chat_messages
+         WHERE room_id = $1 AND id > $2 ORDER BY id ASC LIMIT $3"
+    } else {
+        "SELECT id, room_id, sender_user_id, author, content, created_at FROM chat_messages
+         WHERE room_id = $1 AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT $3"
+    };
+    let mut messages: Vec<_> = sqlx::query_as(query)
+        .bind(q.room_id)
+        .bind(after.or(before))
+        .bind((limit + 1) as i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(message)
+        .collect();
+    let more = messages.len() > limit;
+    messages.truncate(limit);
+    if after.is_none() {
+        messages.reverse();
+    }
+    let next_before_id = messages
+        .first()
+        .filter(|_| after.is_none() && more)
+        .map(|m| m.id);
+    let next_after_id = messages
+        .last()
+        .map(|m| m.id)
+        .or(after)
+        .or_else(|| before.is_none().then_some(0));
+    finish(
+        tx,
+        MessagePage {
+            messages,
+            next_before_id,
+            next_after_id,
+        },
+    )
+    .await
+}
+
 async fn own_group(db: &mut PgConnection, room_id: i64, actor: i64) -> Result<(), Status> {
     let (kind, owner) = accessible_room(db, room_id, actor, true).await?;
     if kind != "GROUP" {
@@ -318,7 +378,7 @@ async fn require_active(db: &mut PgConnection, user_ids: &[i64]) -> Result<(), S
 async fn create_group_room(db: &mut PgConnection, owner: i64, title: &str) -> Result<Room, Status> {
     sqlx::query_as(
         "INSERT INTO chat_rooms (kind, title, owner_id) VALUES ('GROUP', $1, $2)
-         RETURNING id, kind, title, owner_id, created_at, ai_folder_id",
+         RETURNING id, kind, title, owner_id, created_at, ai_folder_id, external_id, NULL::text",
     )
     .bind(title)
     .bind(owner)
@@ -371,7 +431,7 @@ impl ChatRpc for ChatHandler {
                 UNION ALL SELECT id FROM chat_rooms WHERE kind = 'DIRECT' AND direct_high_id = $2
                 UNION ALL SELECT room_id FROM chat_group_members WHERE user_id = $2
              )
-             SELECT r.id, r.kind, r.title, r.owner_id, r.created_at, r.ai_folder_id FROM chat_rooms r
+             SELECT r.id, r.kind, r.title, r.owner_id, r.created_at, r.ai_folder_id, r.external_id, r.external_id_alias FROM chat_room_details r
              JOIN (SELECT id FROM visible WHERE ($1::bigint IS NULL OR id < $1) ORDER BY id DESC LIMIT $3) page USING (id)
              ORDER BY r.id DESC",
         )
@@ -403,7 +463,7 @@ impl ChatRpc for ChatHandler {
             .map_err(db_error)?;
         // 충돌한 삽입이 다른 트랜잭션에서 막 커밋됐더라도 별도 문장의 스냅샷에서 방을 찾는다.
         let value = sqlx::query_as(
-            "SELECT id, kind, title, owner_id, created_at, ai_folder_id FROM chat_rooms
+            "SELECT id, kind, title, owner_id, created_at, ai_folder_id, external_id, NULL::text FROM chat_rooms
              WHERE kind = 'DIRECT' AND direct_low_id = $1 AND direct_high_id = $2",
         )
         .bind(low)
@@ -418,7 +478,7 @@ impl ChatRpc for ChatHandler {
     async fn get_global(&self, req: Request<()>) -> Reply<Room> {
         let (mut tx, _) = self.session(req.metadata(), false).await?;
         let value = sqlx::query_as(
-            "SELECT id, kind, title, owner_id, created_at, ai_folder_id FROM chat_rooms WHERE kind = 'GLOBAL'",
+            "SELECT id, kind, title, owner_id, created_at, ai_folder_id, external_id, external_id_alias FROM chat_room_details WHERE kind = 'GLOBAL'",
         )
         .fetch_one(&mut *tx)
         .await
@@ -470,6 +530,46 @@ impl ChatRpc for ChatHandler {
 
     async fn list_ai_folder_sessions(&self, req: Request<AiFolderPageRequest>) -> Reply<RoomPage> {
         folders::list_sessions(self, req).await
+    }
+
+    async fn list_service_ai_sessions(
+        &self,
+        req: Request<RoomPageRequest>,
+    ) -> Reply<ServiceAiSessionPage> {
+        service_ai::list(self, req).await
+    }
+
+    async fn open_service_ai_session(
+        &self,
+        req: Request<ServiceAiSessionRequest>,
+    ) -> Reply<ServiceAiSession> {
+        service_ai::open(self, req).await
+    }
+
+    async fn list_service_ai_messages(
+        &self,
+        req: Request<MessagePageRequest>,
+    ) -> Reply<MessagePage> {
+        service_ai::messages(self, req).await
+    }
+
+    async fn begin_service_ai_turn(&self, req: Request<SendMessageRequest>) -> Reply<AiTurn> {
+        service_ai::begin(self, req).await
+    }
+
+    async fn finish_service_ai_turn(
+        &self,
+        req: Request<FinishAiTurnRequest>,
+    ) -> Reply<AiTurnResult> {
+        service_ai::complete(self, req).await
+    }
+
+    async fn cancel_service_ai_turn(&self, req: Request<AiTurnTarget>) -> Reply<()> {
+        service_ai::cancel(self, req).await
+    }
+
+    async fn authorize_ai_completion(&self, req: Request<()>) -> Reply<()> {
+        service_ai::authorize_completion(self, req).await
     }
 
     async fn list_members(&self, req: Request<MemberPageRequest>) -> Reply<MemberPage> {
@@ -566,60 +666,8 @@ impl ChatRpc for ChatHandler {
     }
 
     async fn list_messages(&self, req: Request<MessagePageRequest>) -> Reply<MessagePage> {
-        let (mut tx, actor) = self.session(req.metadata(), false).await?;
-        let q = req.into_inner();
-        let before = q.before_id.map(positive).transpose()?;
-        let after = q.after_id;
-        if after.is_some_and(|id| id < 0) {
-            return Err(Status::invalid_argument("afterId은 0 이상이어야 합니다."));
-        }
-        if before.is_some() && after.is_some() {
-            return Err(Status::invalid_argument(
-                "조회 커서는 하나만 지정할 수 있습니다.",
-            ));
-        }
-        let limit = page_size(q.limit)?;
-        accessible_room(&mut tx, q.room_id, actor, false).await?;
-        let query = if after.is_some() {
-            "SELECT id, room_id, sender_user_id, author, content, created_at FROM chat_messages
-             WHERE room_id = $1 AND id > $2 ORDER BY id ASC LIMIT $3"
-        } else {
-            "SELECT id, room_id, sender_user_id, author, content, created_at FROM chat_messages
-             WHERE room_id = $1 AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT $3"
-        };
-        let mut messages: Vec<_> = sqlx::query_as(query)
-            .bind(q.room_id)
-            .bind(after.or(before))
-            .bind((limit + 1) as i64)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(db_error)?
-            .into_iter()
-            .map(message)
-            .collect();
-        let more = messages.len() > limit;
-        messages.truncate(limit);
-        if after.is_none() {
-            messages.reverse();
-        }
-        let next_before_id = messages
-            .first()
-            .filter(|_| after.is_none() && more)
-            .map(|m| m.id);
-        let next_after_id = messages
-            .last()
-            .map(|m| m.id)
-            .or(after)
-            .or_else(|| before.is_none().then_some(0));
-        finish(
-            tx,
-            MessagePage {
-                messages,
-                next_before_id,
-                next_after_id,
-            },
-        )
-        .await
+        let (tx, actor) = self.session(req.metadata(), false).await?;
+        message_page(tx, actor, req.into_inner()).await
     }
 
     async fn send_message(&self, req: Request<SendMessageRequest>) -> Reply<Message> {

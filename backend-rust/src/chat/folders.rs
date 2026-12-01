@@ -3,7 +3,7 @@
 use super::{
     AiFolder, AiFolderPage, AiFolderPageRequest, AiRoomRequest, ChatHandler, CreateAiFolderRequest,
     OffsetDateTime, PgConnection, Reply, Request, Room, RoomPage, RoomPageRequest, Status,
-    db_error, finish, page_size, positive, room, room_page, valid_title,
+    db_error, finish, page_size, positive, room, room_page, service_ai, valid_title,
 };
 
 fn folder(row: (i64, String, OffsetDateTime)) -> AiFolder {
@@ -18,7 +18,7 @@ fn folder(row: (i64, String, OffsetDateTime)) -> AiFolder {
 /// 폴더를 읽거나 세션을 만들기 전에 호출자가 소유한 폴더인지 확인한다.
 async fn owned_folder(db: &mut PgConnection, actor: i64, folder_id: i64) -> Result<i64, Status> {
     sqlx::query_scalar(
-        "SELECT id FROM chat_ai_folders WHERE id = $1 AND owner_id = $2 FOR KEY SHARE",
+        "SELECT id FROM chat_ai_folders WHERE id = $1 AND owner_id = $2 AND service_id IS NULL FOR KEY SHARE",
     )
     .bind(positive(folder_id)?)
     .bind(actor)
@@ -76,11 +76,15 @@ pub(super) async fn list_folders(
 ) -> Reply<AiFolderPage> {
     let (mut tx, actor) = handler.session(req.metadata(), false).await?;
     let q = req.into_inner();
-    let before = q.before_id.map(positive).transpose()?;
+    let before = q.before_id;
     let limit = page_size(q.limit)?;
     let mut rows: Vec<_> = sqlx::query_as(
-        "SELECT id, title, created_at FROM chat_ai_folders WHERE owner_id = $1
-         AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT $3",
+        "SELECT id, title, created_at FROM (
+            SELECT id, title, created_at FROM chat_ai_folders WHERE owner_id = $1 AND service_id IS NULL
+            UNION ALL
+            SELECT v.folder_id, v.title, u.created_at FROM chat_ai_collection_views v
+            CROSS JOIN users u WHERE u.id = $1
+         ) folders WHERE ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT $3",
     )
     .bind(actor)
     .bind(before)
@@ -110,9 +114,29 @@ pub(super) async fn list_sessions(
     let q = req.into_inner();
     let before = q.before_id.map(positive).transpose()?;
     let limit = page_size(q.limit)?;
+    if q.folder_id <= 0 {
+        let service = sqlx::query_as::<_, (Option<i64>,)>(
+            "SELECT s.id FROM chat_ai_collection_views v LEFT JOIN services s ON s.code = v.service_code
+             WHERE v.folder_id = $1",
+        )
+        .bind(q.folder_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::invalid_argument("AI 폴더 번호가 유효하지 않습니다."))?;
+        let rows = match service.0 {
+            Some(service) => service_ai::rooms(&mut tx, actor, service, before, limit).await?,
+            None => Vec::new(),
+        };
+        let mut page = room_page(rows, limit);
+        if page.next_before_id.is_some() {
+            page.next_before_id = page.rooms.last().and_then(|entry| entry.external_id);
+        }
+        return finish(tx, page).await;
+    }
     let folder_id = owned_folder(&mut tx, actor, q.folder_id).await?;
     let rooms = sqlx::query_as(
-        "SELECT id, kind, title, owner_id, created_at, ai_folder_id FROM chat_rooms
+        "SELECT id, kind, title, owner_id, created_at, ai_folder_id, external_id, external_id_alias FROM chat_room_details
          WHERE kind = 'AI' AND ai_folder_id = $1 AND owner_id = $2
          AND ($3::bigint IS NULL OR id < $3) ORDER BY id DESC LIMIT $4",
     )
@@ -143,7 +167,7 @@ pub(super) async fn create_session(
     };
     let value = sqlx::query_as(
         "INSERT INTO chat_rooms (kind, owner_id, title, ai_folder_id) VALUES ('AI', $1, $2, $3)
-         RETURNING id, kind, title, owner_id, created_at, ai_folder_id",
+         RETURNING id, kind, title, owner_id, created_at, ai_folder_id, external_id, NULL::text",
     )
     .bind(actor)
     .bind(title)

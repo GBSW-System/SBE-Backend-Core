@@ -185,11 +185,17 @@ async fn dependencies_schema_flags_windows_and_rotation(pool: PgPool) -> anyhow:
         Code::Unauthenticated
     );
     ops.list_flags(request(own, &rotated.access_token)).await?;
+    sqlx::query(
+        "INSERT INTO permissions(code,name,is_system)
+         VALUES ('service-account.exports.read','Read exports',TRUE)",
+    )
+    .execute(&pool)
+    .await?;
     let change = AccountScopeChange {
         service_id: 91,
         account_id: 91,
         expected_revision: Some(2),
-        scopes: vec!["events.consume".into()],
+        scopes: vec!["events.consume".into(), "exports.read".into()],
     };
     assert_eq!(
         ops.set_account_scopes(admin(change))
@@ -198,6 +204,14 @@ async fn dependencies_schema_flags_windows_and_rotation(pool: PgPool) -> anyhow:
             .revision,
         3
     );
+    let list = ops
+        .list_accounts(admin(ServicePageRequest {
+            service_id: 91,
+            before_id: None,
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(list.accounts[0].scopes, ["events.consume", "exports.read"]);
     assert_eq!(
         ops.list_flags(request(own, &rotated.access_token))
             .await

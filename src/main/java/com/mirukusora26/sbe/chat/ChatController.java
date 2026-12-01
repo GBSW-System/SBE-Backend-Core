@@ -1,5 +1,6 @@
 package com.mirukusora26.sbe.chat;
 
+import com.fasterxml.jackson.annotation.JsonAnyGetter;
 import com.google.protobuf.Empty;
 import com.mirukusora26.sbe.grpc.chat.v1.AiFolder;
 import com.mirukusora26.sbe.grpc.chat.v1.AiFolderPageRequest;
@@ -14,11 +15,14 @@ import com.mirukusora26.sbe.grpc.chat.v1.Member;
 import com.mirukusora26.sbe.grpc.chat.v1.MemberPageRequest;
 import com.mirukusora26.sbe.grpc.chat.v1.MemberRequest;
 import com.mirukusora26.sbe.grpc.chat.v1.Message;
+import com.mirukusora26.sbe.grpc.chat.v1.MessagePage;
 import com.mirukusora26.sbe.grpc.chat.v1.MessagePageRequest;
 import com.mirukusora26.sbe.grpc.chat.v1.Room;
 import com.mirukusora26.sbe.grpc.chat.v1.RoomPage;
 import com.mirukusora26.sbe.grpc.chat.v1.RoomPageRequest;
 import com.mirukusora26.sbe.grpc.chat.v1.SendMessageRequest;
+import com.mirukusora26.sbe.grpc.chat.v1.ServiceAiSession;
+import com.mirukusora26.sbe.grpc.chat.v1.ServiceAiSessionRequest;
 import com.mirukusora26.sbe.rpc.GatewayRpc;
 import com.mirukusora26.sbe.web.ApiError;
 import com.mirukusora26.sbe.web.RequestIdFilter;
@@ -37,6 +41,8 @@ import io.swagger.v3.oas.annotations.security.SecurityScheme;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.CacheControl;
@@ -56,6 +62,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import static org.springframework.http.HttpMethod.DELETE;
 import static org.springframework.http.HttpMethod.GET;
@@ -78,8 +86,18 @@ public class ChatController {
     private static final String MEMBER = MEMBERS + "/{userId}";
     private static final String MESSAGES = ROOMS + "/{roomId}/messages";
     private static final String AI_TURNS = ROOMS + "/{roomId}/ai-turns";
+    private static final String SERVICE_AI = "/service-account/ai";
+    private static final String SERVICE_SESSIONS = SERVICE_AI + "/sessions";
+    private static final String SERVICE_SESSION = SERVICE_SESSIONS + "/{externalId}";
+    private static final String SERVICE_MESSAGES = SERVICE_SESSION + "/messages";
+    private static final String SERVICE_TURNS = SERVICE_SESSION + "/ai-turns";
+    private static final String COMPLETIONS = SERVICE_AI + "/completions";
     private static final String SERVICE_TOKEN_HEADER = "X-SBE-Service-Token";
+    private static final String DELEGATION_HEADER = "X-SBE-Delegation-Token";
+    private static final String DELEGATION_SCOPE_HEADER = "X-SBE-Delegation-Scope";
+    private static final Pattern DELEGATION_SCOPE_FORMAT = Pattern.compile("[a-z][a-z0-9._-]{0,111}");
     private static final Pattern SERVICE_TOKEN_FORMAT = Pattern.compile("[A-Za-z0-9_-]{1,512}");
+    private static final Pattern DELEGATION_FORMAT = Pattern.compile("Bearer sbe_dlg_[A-Za-z0-9_-]{43}");
     private static final Metadata.Key<String> CHAT_ERROR =
             Metadata.Key.of("x-sbe-chat-error", Metadata.ASCII_STRING_MARSHALLER);
 
@@ -88,7 +106,8 @@ public class ChatController {
         return new RequestMatcher[] {
                 paths.matcher(GET, ROOMS), paths.matcher(GET, GLOBAL),
                 paths.matcher(GET, MEMBERS), paths.matcher(GET, MESSAGES),
-                paths.matcher(GET, AI_FOLDERS), paths.matcher(GET, AI_SESSIONS)
+                paths.matcher(GET, AI_FOLDERS), paths.matcher(GET, AI_SESSIONS),
+                paths.matcher(GET, SERVICE_SESSIONS), paths.matcher(GET, SERVICE_MESSAGES)
         };
     }
 
@@ -98,7 +117,9 @@ public class ChatController {
                 paths.matcher(POST, DIRECT), paths.matcher(POST, GROUP), paths.matcher(POST, AI),
                 paths.matcher(PUT, MEMBER), paths.matcher(DELETE, MEMBER),
                 paths.matcher(POST, MESSAGES), paths.matcher(POST, AI_TURNS),
-                paths.matcher(POST, AI_FOLDERS), paths.matcher(POST, AI_SESSIONS)
+                paths.matcher(POST, AI_FOLDERS), paths.matcher(POST, AI_SESSIONS),
+                paths.matcher(POST, SERVICE_SESSION), paths.matcher(POST, SERVICE_TURNS),
+                paths.matcher(POST, COMPLETIONS)
         };
     }
 
@@ -121,6 +142,28 @@ public class ChatController {
 
     private ChatGrpc.ChatBlockingStub writer(HttpServletRequest request, String serviceToken) {
         return gateway.forServiceUser(stub, request.getHeader("Authorization"), serviceToken);
+    }
+
+    private ChatGrpc.ChatBlockingStub delegatedUser(HttpServletRequest request) {
+        var serviceHeaders = request.getHeaders(HttpHeaders.AUTHORIZATION);
+        if (!serviceHeaders.hasMoreElements()) throw new InvalidServiceHeader("SERVICE_TOKEN_REQUIRED");
+        String serviceBearer = serviceHeaders.nextElement();
+        if (serviceHeaders.hasMoreElements() || !serviceBearer.startsWith("Bearer ")
+                || !SERVICE_TOKEN_FORMAT.matcher(serviceBearer.substring(7)).matches()) {
+            throw new InvalidServiceHeader("SERVICE_TOKEN_INVALID");
+        }
+
+        var delegationHeaders = request.getHeaders(DELEGATION_HEADER);
+        if (!delegationHeaders.hasMoreElements()) throw Status.UNAUTHENTICATED.asRuntimeException();
+        String delegation = delegationHeaders.nextElement();
+        if (delegationHeaders.hasMoreElements() || !DELEGATION_FORMAT.matcher(delegation).matches()) {
+            throw Status.UNAUTHENTICATED.asRuntimeException();
+        }
+        var scopes = request.getHeaders(DELEGATION_SCOPE_HEADER);
+        if (!scopes.hasMoreElements()) throw invalid();
+        String scope = scopes.nextElement();
+        if (scopes.hasMoreElements() || !DELEGATION_SCOPE_FORMAT.matcher(scope).matches()) throw invalid();
+        return gateway.forDelegatedService(stub, delegation, serviceBearer.substring(7), scope);
     }
 
     /** 서비스 토큰 헤더는 하나만 허용한다. 토큰 원문은 오류에 포함하지 않는다. */
@@ -146,7 +189,7 @@ public class ChatController {
     }
 
     record RoomView(long id, String kind, String title, Long ownerId, long createdAtUnixSeconds,
-                    Long aiFolderId) {
+                    Long aiFolderId, @JsonAnyGetter Map<String, Long> externalReference) {
         static RoomView from(Room room) {
             String kind = switch (room.getKind()) {
                 case ROOM_KIND_DIRECT -> "DIRECT";
@@ -157,7 +200,10 @@ public class ChatController {
             };
             return new RoomView(room.getId(), kind, room.getTitle(),
                     room.hasOwnerId() ? room.getOwnerId() : null, room.getCreatedAtUnixSeconds(),
-                    room.hasAiFolderId() ? room.getAiFolderId() : null);
+                    room.hasAiFolderId() ? room.getAiFolderId() : null,
+                    room.hasExternalId()
+                            ? Map.of(room.hasExternalIdAlias() ? room.getExternalIdAlias() : "externalId",
+                                    room.getExternalId()) : Map.of());
         }
     }
 
@@ -165,6 +211,17 @@ public class ChatController {
         static AiFolderView from(AiFolder folder) {
             return new AiFolderView(folder.getId(), folder.getTitle(), folder.getCreatedAtUnixSeconds());
         }
+    }
+
+    record ServiceSessionBody(String collectionTitle, String title) {}
+    record ServiceSessionView(long id, long roomId, long aiFolderId, String title, long createdAtUnixSeconds) {
+        static ServiceSessionView from(ServiceAiSession session) {
+            return new ServiceSessionView(session.getExternalId(), session.getRoomId(), session.getAiFolderId(),
+                    session.getTitle(), session.getCreatedAtUnixSeconds());
+        }
+    }
+    record CompletionView(String content) {
+        @Override public String toString() { return "CompletionView[redacted]"; }
     }
 
     record MemberView(long userId, boolean owner) {
@@ -196,6 +253,7 @@ public class ChatController {
         }
     }
     record AiFolderList(List<AiFolderView> folders, Long nextBeforeId) {}
+    record ServiceSessionList(List<ServiceSessionView> sessions, Long nextBeforeId) {}
     record MemberList(List<MemberView> members, Long nextAfterUserId) {}
     record MessageList(List<MessageView> messages, Long nextBeforeId, Long nextAfterId) {}
     record AiTurnView(MessageView userMessage, MessageView assistantMessage) {}
@@ -283,6 +341,61 @@ public class ChatController {
         return response(HttpStatus.CREATED, RoomView.from(room));
     }
 
+    @GetMapping(SERVICE_SESSIONS)
+    ResponseEntity<ServiceSessionList> serviceSessions(@RequestParam(required = false) Long beforeId,
+                                                       @RequestParam(required = false) Integer limit,
+                                                       HttpServletRequest request) {
+        var page = delegatedUser(request).listServiceAiSessions(pageRequest(beforeId, limit));
+        return response(HttpStatus.OK, new ServiceSessionList(
+                page.getSessionsList().stream().map(ServiceSessionView::from).toList(),
+                page.hasNextBeforeId() ? page.getNextBeforeId() : null));
+    }
+
+    @PostMapping(value = SERVICE_SESSION, consumes = "application/json")
+    ResponseEntity<ServiceSessionView> openServiceSession(@PathVariable long externalId,
+                                                           @RequestBody ServiceSessionBody body,
+                                                           HttpServletRequest request) {
+        var client = delegatedUser(request);
+        if (body.collectionTitle() == null || body.title() == null) throw invalid();
+        var input = ServiceAiSessionRequest.newBuilder().setExternalId(externalId)
+                .setCollectionTitle(body.collectionTitle()).setTitle(body.title()).build();
+        return response(HttpStatus.OK, ServiceSessionView.from(client.openServiceAiSession(input)));
+    }
+
+    @GetMapping(SERVICE_MESSAGES)
+    ResponseEntity<MessageList> serviceMessages(@PathVariable long externalId,
+                                               @RequestParam(required = false) Long beforeId,
+                                               @RequestParam(required = false) Long afterId,
+                                               @RequestParam(required = false) Integer limit,
+                                               HttpServletRequest request) {
+        var page = delegatedUser(request).listServiceAiMessages(messagePageRequest(externalId, beforeId, afterId, limit));
+        return response(HttpStatus.OK, messageList(page, page.getMessagesList().stream().map(MessageView::from).toList()));
+    }
+
+    @PostMapping(value = SERVICE_TURNS, consumes = "application/json")
+    ResponseEntity<?> serviceTurn(@PathVariable long externalId, @RequestBody ObjectNode body,
+                                  HttpServletRequest request) {
+        var consent = body.path("allowExternalProcessing");
+        var input = new AiTurnBody(body.path("content").stringValue(null), consent.isBoolean() && consent.booleanValue());
+        return processAiTurn(externalId, input, () -> delegatedUser(request), true,
+                optionalText(body.get("context")), optionalText(body.get("instructions")));
+    }
+
+    @PostMapping(value = COMPLETIONS, consumes = "application/json")
+    ResponseEntity<?> completion(@RequestBody ObjectNode body, HttpServletRequest request) {
+        var client = delegatedUser(request);
+        requireAiEnabled();
+        var consent = body.path("allowExternalProcessing");
+        if (!consent.isBoolean() || !consent.booleanValue()) {
+            return error(HttpStatus.BAD_REQUEST, "AI_EXTERNAL_PROCESSING_CONFIRMATION_REQUIRED");
+        }
+        var prompt = optionalText(body.get("prompt"));
+        var instructions = optionalText(body.get("instructions"));
+        AiChatProvider.validateCompletion(prompt, instructions);
+        client.authorizeAiCompletion(Empty.getDefaultInstance());
+        return response(HttpStatus.OK, new CompletionView(ai.complete(prompt, instructions)));
+    }
+
     @GetMapping(MEMBERS)
     ResponseEntity<MemberList> members(@PathVariable long roomId,
                                        @RequestParam(required = false) Long afterUserId,
@@ -313,14 +426,8 @@ public class ChatController {
                                          @RequestParam(required = false) Long beforeId,
                                          @RequestParam(required = false) Long afterId,
                                          @RequestParam(required = false) Integer limit, HttpServletRequest request) {
-        var input = MessagePageRequest.newBuilder().setRoomId(roomId);
-        if (beforeId != null) input.setBeforeId(beforeId);
-        if (afterId != null) input.setAfterId(afterId);
-        if (limit != null) input.setLimit(limit);
-        var page = session(request).listMessages(input.build());
-        return response(HttpStatus.OK, new MessageList(page.getMessagesList().stream().map(MessageView::from).toList(),
-                page.hasNextBeforeId() ? page.getNextBeforeId() : null,
-                page.hasNextAfterId() ? page.getNextAfterId() : null));
+        var page = session(request).listMessages(messagePageRequest(roomId, beforeId, afterId, limit));
+        return response(HttpStatus.OK, messageList(page, page.getMessagesList().stream().map(MessageView::from).toList()));
     }
 
     @PostMapping(value = MESSAGES, consumes = "application/json")
@@ -339,13 +446,21 @@ public class ChatController {
     ResponseEntity<?> aiTurn(@PathVariable long roomId, @RequestBody AiTurnBody body,
                               HttpServletRequest request) {
         String serviceToken = serviceToken(request);
-        var startClient = writer(request, serviceToken);
+        return processAiTurn(roomId, body, () -> writer(request, serviceToken), false, null, null);
+    }
+
+    private ResponseEntity<?> processAiTurn(long roomId, AiTurnBody body,
+                                            Supplier<ChatGrpc.ChatBlockingStub> client,
+                                            boolean delegated, String context, String instructions) {
+        var startClient = client.get();
         requireAiEnabled();
         if (!Boolean.TRUE.equals(body.allowExternalProcessing())) {
             return error(HttpStatus.BAD_REQUEST, "AI_EXTERNAL_PROCESSING_CONFIRMATION_REQUIRED");
         }
 
-        var turn = startClient.beginAiTurn(message(roomId, body.content()));
+        if (delegated) AiChatProvider.validateExtension(context, instructions);
+        var input = message(roomId, body.content());
+        var turn = delegated ? startClient.beginServiceAiTurn(input) : startClient.beginAiTurn(input);
         boolean stored = false;
         try {
             var turns = new ArrayList<AiChatProvider.Turn>(turn.getHistoryCount() + 1);
@@ -358,19 +473,27 @@ public class ChatController {
                 turns.add(new AiChatProvider.Turn(role, previous.getContent()));
             }
             turns.add(new AiChatProvider.Turn("user", turn.getPrompt()));
-            String reply = ai.reply(turns);
+            String reply = delegated ? ai.reply(turns, context, instructions) : ai.reply(turns);
 
             // 응답 생성 중에 첫 RPC의 기한이 지나므로 쓰기 호출에 새 기한을 부여한다.
-            var result = writer(request, serviceToken).finishAiTurn(FinishAiTurnRequest.newBuilder()
-                    .setRoomId(roomId).setToken(turn.getToken()).setReply(reply).build());
+            var finishClient = client.get();
+            var completion = FinishAiTurnRequest.newBuilder()
+                    .setRoomId(roomId).setToken(turn.getToken()).setReply(reply).build();
+            var result = delegated ? finishClient.finishServiceAiTurn(completion) : finishClient.finishAiTurn(completion);
             stored = true;
-            return response(HttpStatus.CREATED, new AiTurnView(MessageView.from(result.getUserMessage()),
-                    MessageView.from(result.getAssistantMessage())));
+            var user = result.getUserMessage();
+            var assistant = result.getAssistantMessage();
+            return response(HttpStatus.CREATED, new AiTurnView(MessageView.from(user), MessageView.from(assistant)));
         } finally {
             if (!stored) {
                 try {
-                    writer(request, serviceToken).cancelAiTurn(AiTurnTarget.newBuilder().setRoomId(roomId)
-                            .setToken(turn.getToken()).build());
+                    var cancellation = AiTurnTarget.newBuilder().setRoomId(roomId).setToken(turn.getToken()).build();
+                    var cancelClient = client.get();
+                    if (delegated) {
+                        cancelClient.cancelServiceAiTurn(cancellation);
+                    } else {
+                        cancelClient.cancelAiTurn(cancellation);
+                    }
                 } catch (StatusRuntimeException ignored) {
                     // 세션이나 코어를 사용할 수 없으면 예약은 PostgreSQL에서 만료된다.
                 }
@@ -443,6 +566,12 @@ public class ChatController {
         return Status.INVALID_ARGUMENT.asRuntimeException();
     }
 
+    private static String optionalText(JsonNode value) {
+        if (value == null || value.isNull()) return null;
+        if (!value.isString()) throw invalid();
+        return value.stringValue();
+    }
+
     private static SendMessageRequest message(long roomId, String content) {
         if (content == null) throw invalid();
         return SendMessageRequest.newBuilder().setRoomId(roomId).setContent(content).build();
@@ -457,6 +586,19 @@ public class ChatController {
         if (beforeId != null) input.setBeforeId(beforeId);
         if (limit != null) input.setLimit(limit);
         return input.build();
+    }
+
+    private static MessagePageRequest messagePageRequest(long roomId, Long beforeId, Long afterId, Integer limit) {
+        var input = MessagePageRequest.newBuilder().setRoomId(roomId);
+        if (beforeId != null) input.setBeforeId(beforeId);
+        if (afterId != null) input.setAfterId(afterId);
+        if (limit != null) input.setLimit(limit);
+        return input.build();
+    }
+
+    private static MessageList messageList(MessagePage page, List<MessageView> messages) {
+        return new MessageList(messages, page.hasNextBeforeId() ? page.getNextBeforeId() : null,
+                page.hasNextAfterId() ? page.getNextAfterId() : null);
     }
 
     private static <T> ResponseEntity<T> response(HttpStatus status, T body) {

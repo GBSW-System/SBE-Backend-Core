@@ -1,5 +1,6 @@
 package com.mirukusora26.sbe.chat;
 
+import com.google.protobuf.Empty;
 import com.mirukusora26.sbe.grpc.chat.v1.AiFolder;
 import com.mirukusora26.sbe.grpc.chat.v1.AiFolderPage;
 import com.mirukusora26.sbe.grpc.chat.v1.AiTurn;
@@ -7,9 +8,11 @@ import com.mirukusora26.sbe.grpc.chat.v1.AiTurnResult;
 import com.mirukusora26.sbe.grpc.chat.v1.ChatGrpc;
 import com.mirukusora26.sbe.grpc.chat.v1.Message;
 import com.mirukusora26.sbe.grpc.chat.v1.MessageAuthor;
+import com.mirukusora26.sbe.grpc.chat.v1.MessagePage;
 import com.mirukusora26.sbe.grpc.chat.v1.Room;
 import com.mirukusora26.sbe.grpc.chat.v1.RoomKind;
 import com.mirukusora26.sbe.grpc.chat.v1.RoomPage;
+import com.mirukusora26.sbe.grpc.chat.v1.ServiceAiSession;
 import com.mirukusora26.sbe.rpc.GatewayRpc;
 import com.mirukusora26.sbe.web.WebSecurityConfig;
 import io.grpc.ManagedChannel;
@@ -50,6 +53,9 @@ class ChatControllerTest {
     private static final String TOKEN = "Bearer test-session";
     private static final String SERVICE_HEADER = "X-SBE-Service-Token";
     private static final String SERVICE_TOKEN = "sbe_svc_test-sub-backend";
+    private static final String DELEGATION = "Bearer sbe_dlg_" + "s".repeat(43);
+    private static final String SERVICE_SESSION = "/service-account/ai/sessions/42";
+    private static final String SCOPE = "notes.self";
     private static final String AI_TURNS = "/chat/rooms/11/ai-turns";
     private static final String MESSAGES = "/chat/rooms/11/messages";
 
@@ -63,6 +69,7 @@ class ChatControllerTest {
     void configureGateway() {
         doReturn(rpc).when(gateway).forSession(any(ChatGrpc.ChatBlockingStub.class), eq(TOKEN));
         doReturn(rpc).when(gateway).forServiceUser(any(ChatGrpc.ChatBlockingStub.class), eq(TOKEN), eq(SERVICE_TOKEN));
+        doReturn(rpc).when(gateway).forDelegatedService(any(ChatGrpc.ChatBlockingStub.class), eq(DELEGATION), eq(SERVICE_TOKEN), eq(SCOPE));
         doThrow(Status.UNAUTHENTICATED.asRuntimeException())
                 .when(gateway).forSession(any(ChatGrpc.ChatBlockingStub.class), isNull());
         when(ai.isConfigured()).thenReturn(true);
@@ -202,6 +209,88 @@ class ChatControllerTest {
         sendConfirmed().andExpect(status().isServiceUnavailable());
         verify(rpc).cancelAiTurn(argThat(input -> input.getRoomId() == 11
                 && input.getToken().equals("internal-turn-token")));
+    }
+
+    @Test
+    void collectionViewUsesTheConfiguredExternalIdField() throws Exception {
+        var room = Room.newBuilder().setId(11).setKind(RoomKind.ROOM_KIND_AI)
+                .setAiFolderId(0).setExternalId(42).setExternalIdAlias("documentId").build();
+        when(rpc.listAiFolderSessions(any())).thenReturn(RoomPage.newBuilder().addRooms(room).build());
+
+        mvc.perform(get("/chat/ai-folders/0/sessions").header("Authorization", TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rooms[0].documentId").value(42))
+                .andExpect(jsonPath("$.rooms[0].aiFolderId").value(0));
+    }
+
+    @Test
+    void serviceRoutesRequireDelegationAndExposeBothSessionAndRoomIds() throws Exception {
+        when(rpc.openServiceAiSession(any())).thenReturn(ServiceAiSession.newBuilder().setExternalId(42)
+                .setRoomId(11).setAiFolderId(0).setTitle("Entry 42").build());
+        when(rpc.listServiceAiMessages(any())).thenReturn(MessagePage.newBuilder().addMessages(userMessage(3, "Question")).build());
+
+        mvc.perform(get(SERVICE_SESSION + "/messages").header("Authorization", "Bearer " + SERVICE_TOKEN))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post(SERVICE_SESSION).header("Authorization", "Bearer " + SERVICE_TOKEN)
+                        .header("X-SBE-Delegation-Token", DELEGATION)
+                        .header("X-SBE-Delegation-Scope", SCOPE)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"collectionTitle\":\"Notes\",\"title\":\"Entry 42\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(42))
+                .andExpect(jsonPath("$.aiFolderId").value(0)).andExpect(jsonPath("$.roomId").value(11));
+        mvc.perform(get(SERVICE_SESSION + "/messages").header("Authorization", "Bearer " + SERVICE_TOKEN)
+                        .header("X-SBE-Delegation-Token", DELEGATION).header("X-SBE-Delegation-Scope", SCOPE))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.messages[0].roomId").value(11));
+        verify(rpc).openServiceAiSession(argThat(input -> input.getExternalId() == 42));
+        verify(rpc).listServiceAiMessages(argThat(input -> input.getRoomId() == 42));
+    }
+
+    @Test
+    void serviceChatSendsContextOnlyToTheProviderAfterConsentAndCoreAuthorization() throws Exception {
+        var question = List.of(new AiChatProvider.Turn("user", "Question"));
+        String context = "Reference material";
+        String instructions = "Explain one improvement.";
+        when(rpc.beginServiceAiTurn(any())).thenReturn(AiTurn.newBuilder().setToken("turn").setPrompt("Question").build());
+        when(ai.reply(question, context, instructions)).thenReturn("Answer");
+        when(rpc.finishServiceAiTurn(any())).thenReturn(AiTurnResult.newBuilder()
+                .setUserMessage(userMessage(3, "Question")).setAssistantMessage(assistantMessage(4, "Answer")).build());
+        String body = "{\"content\":\"Question\",\"context\":\"Reference material\",\"instructions\":\"Explain one improvement.\","
+                + "\"allowExternalProcessing\":";
+
+        servicePost(SERVICE_SESSION + "/ai-turns", body + "\"true\"}").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("AI_EXTERNAL_PROCESSING_CONFIRMATION_REQUIRED"));
+        verifyNoInteractions(rpc);
+        verify(ai, never()).reply(any(), any(), any());
+
+        servicePost(SERVICE_SESSION + "/ai-turns", body + "true}").andExpect(status().isCreated())
+                .andExpect(jsonPath("$.userMessage.roomId").value(11))
+                .andExpect(jsonPath("$.userMessage.content").value("Question"));
+        var ordered = org.mockito.Mockito.inOrder(rpc, ai);
+        ordered.verify(rpc).beginServiceAiTurn(argThat(input -> input.getRoomId() == 42 && input.getContent().equals("Question")));
+        ordered.verify(ai).reply(question, context, instructions);
+        ordered.verify(rpc).finishServiceAiTurn(argThat(input -> input.getRoomId() == 42 && input.getReply().equals("Answer")));
+    }
+
+    @Test
+    void completionChecksConsentAndAuthorizationWithoutCreatingAChatTurn() throws Exception {
+        String body = "{\"prompt\":\"Summarize this\",\"instructions\":\"One line\",\"allowExternalProcessing\":";
+        servicePost("/service-account/ai/completions", body + "1}").andExpect(status().isBadRequest());
+        verifyNoInteractions(rpc);
+        doThrow(Status.PERMISSION_DENIED.asRuntimeException()).doReturn(Empty.getDefaultInstance())
+                .when(rpc).authorizeAiCompletion(Empty.getDefaultInstance());
+        servicePost("/service-account/ai/completions", body + "true}").andExpect(status().isForbidden());
+        verify(ai, never()).complete(any(), any());
+        when(ai.complete("Summarize this", "One line")).thenReturn("A summary.");
+
+        servicePost("/service-account/ai/completions", body + "true}").andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.content").value("A summary."));
+        verify(rpc, never()).beginServiceAiTurn(any());
+    }
+
+    private org.springframework.test.web.servlet.ResultActions servicePost(String path, String content) throws Exception {
+        return mvc.perform(post(path).header("Authorization", "Bearer " + SERVICE_TOKEN)
+                .header("X-SBE-Delegation-Token", DELEGATION).header("X-SBE-Delegation-Scope", SCOPE)
+                .contentType(MediaType.APPLICATION_JSON).content(content));
     }
 
     private org.springframework.test.web.servlet.ResultActions sendConfirmed() throws Exception {

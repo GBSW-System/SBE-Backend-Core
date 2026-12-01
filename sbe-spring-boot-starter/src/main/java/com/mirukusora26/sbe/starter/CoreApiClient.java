@@ -10,10 +10,12 @@ import org.springframework.web.client.RestClient;
 
 /** 코어의 서비스 계정 API 호출에 사용할 주소, 인증 헤더와 통신 제한 시간을 관리한다. */
 final class CoreApiClient {
+    private static final Duration CHAT_TURN_READ_TIMEOUT = Duration.ofSeconds(40);
     /** 애플리케이션 종료 시 함께 닫는 JDK HTTP 클라이언트다. 인증 헤더가 다른 서버로 넘어가지 않도록 리다이렉트를 따르지 않는다. */
     private final HttpClient transport;
     /** 코어 API 기본 주소와 서비스 인증 헤더, 연결·응답 제한 시간이 설정된 전용 REST 클라이언트다. */
     private final RestClient http;
+    private final RestClient chatTurns;
 
     /**
      * 코어 주소와 토큰 형식을 검증하고 연결 및 응답 제한 시간을 적용한다.
@@ -33,11 +35,16 @@ final class CoreApiClient {
         // 리다이렉트 대상에 서비스 계정의 인증 헤더가 전송되지 않도록 자동 이동을 막는다.
         transport = HttpClient.newBuilder().connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER).build();
+        // 서비스 계정 헤더는 이 코어 전용 클라이언트에만 적용한다.
+        var authenticated = builder.clone().baseUrl(base.toString()).defaultHeaders(h -> h.setBearerAuth(token));
+        http = authenticated.clone().requestFactory(requestFactory(readTimeout)).build();
+        chatTurns = authenticated.requestFactory(requestFactory(CHAT_TURN_READ_TIMEOUT)).build();
+    }
+
+    private JdkClientHttpRequestFactory requestFactory(Duration readTimeout) {
         var factory = new JdkClientHttpRequestFactory(transport);
         factory.setReadTimeout(readTimeout);
-        // 서비스 계정 헤더는 이 코어 전용 클라이언트에만 적용한다.
-        http = builder.clone().baseUrl(base.toString()).requestFactory(factory)
-                .defaultHeaders(h -> h.setBearerAuth(token)).build();
+        return factory;
     }
 
     /**
@@ -47,6 +54,11 @@ final class CoreApiClient {
      */
     RestClient http() {
         return http;
+    }
+
+    /** 외부 제공자의 응답을 기다리는 AI 생성 요청에 긴 응답 제한을 적용한다. */
+    RestClient chatTurns() {
+        return chatTurns;
     }
 
     /**

@@ -3,15 +3,12 @@
 use super::*;
 /// 문제 게시·조회, 내 제출, 채점 대기 목록과 판정 결과 저장을 OJ 서비스 경로 아래에 연결한다.
 pub(super) fn routes() -> Router<App> {
-    Router::new().nest(
-        "/api/oj",
-        Router::new()
-            .route("/problems/{code}", put(publish).get(problem))
-            .route("/submissions", post(submit).get(mine))
-            .route("/submissions/{id}", get(detail))
-            .route("/admin/submissions", get(queue))
-            .route("/admin/submissions/{id}/result", put(result)),
-    )
+    Router::new()
+        .route("/problems/{code}", put(publish).get(problem))
+        .route("/submissions", post(submit).get(mine))
+        .route("/submissions/{id}", get(detail))
+        .route("/admin/submissions", get(queue))
+        .route("/admin/submissions/{id}/result", put(result))
 }
 /// 문제를 새로 게시하거나 갱신할 때 사용할 제목·활성 상태와 기대 리비전이다.
 #[derive(Deserialize)]

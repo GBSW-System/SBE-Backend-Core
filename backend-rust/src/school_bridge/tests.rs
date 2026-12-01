@@ -204,6 +204,70 @@ async fn delegation_rechecks_scope_resource_session_and_user_permission(
     Ok(())
 }
 
+/// 카탈로그에서 새 위임 정책을 추가하고 기존 토큰에 정책 변경을 적용한다.
+#[sqlx::test(migrations = "./migrations")]
+async fn delegation_follows_new_catalog_policy(pool: PgPool) -> anyhow::Result<()> {
+    let api = setup(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO permissions(code,name,is_system) VALUES
+            ('service-account.exports.publish','Export publication',TRUE),
+            ('exports.approve','Approve export publication',TRUE);
+         INSERT INTO service_account_permissions(service_account_id,permission_id)
+            SELECT 61,id FROM permissions WHERE code='service-account.exports.publish';",
+    )
+    .execute(&pool)
+    .await?;
+    let issue = |user| {
+        api.delegate(call(
+            DelegationRequest {
+                service_id: 80,
+                scope: "exports.publish".into(),
+                class_id: None,
+            },
+            user,
+        ))
+    };
+    assert_eq!(
+        issue("admin").await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    sqlx::query(
+        "UPDATE permissions SET delegation_enabled=TRUE, delegation_user_permission_id=(
+             SELECT id FROM permissions WHERE code='exports.approve')
+         WHERE code='service-account.exports.publish'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        issue("admin").await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    sqlx::query(
+        "INSERT INTO user_permissions(user_id,permission_id)
+         SELECT 901,id FROM permissions WHERE code='exports.approve'",
+    )
+    .execute(&pool)
+    .await?;
+    let resolved = ResolveRequest {
+        token: issue("admin").await?.into_inner().token,
+        scope: "exports.publish".into(),
+        ..Default::default()
+    };
+    let subject = api.resolve(call(resolved.clone(), "svc")).await?.into_inner();
+    assert_eq!((subject.user_id, subject.service_id), (901, 80));
+    sqlx::query(
+        "UPDATE permissions SET delegation_enabled=FALSE, delegation_user_permission_id=NULL
+         WHERE code='service-account.exports.publish'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        api.resolve(call(resolved, "svc")).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    Ok(())
+}
+
 /// 조회 범위를 떠난 학생의 제거 항목에 프로필 값이 노출되지 않는지 확인한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn removed_students_leave_no_profile_in_the_change_feed(pool: PgPool) -> anyhow::Result<()> {

@@ -152,20 +152,18 @@ async fn ai_folder_sessions_have_independent_histories_and_require_ownership(
         .into_inner();
     assert_eq!(older.rooms, vec![first.clone()]);
     assert_eq!(older.next_before_id, None);
-    assert_eq!(
-        chat.list_ai_folders(request(1, RoomPageRequest::default()))
-            .await?
-            .into_inner()
-            .folders,
-        vec![folder],
-    );
-    assert!(
-        chat.list_ai_folders(request(2, RoomPageRequest::default()))
-            .await?
-            .into_inner()
-            .folders
-            .is_empty(),
-    );
+    let first_folders = chat
+        .list_ai_folders(request(1, RoomPageRequest::default()))
+        .await?
+        .into_inner()
+        .folders;
+    let second_folders = chat
+        .list_ai_folders(request(2, RoomPageRequest::default()))
+        .await?
+        .into_inner()
+        .folders;
+    assert_eq!(first_folders, [folder]);
+    assert!(second_folders.is_empty());
 
     let turn = chat
         .begin_ai_turn(sender(1, sent(first.id, "미분이 뭐야?")))
@@ -221,6 +219,260 @@ async fn legacy_ai_sessions_share_one_default_folder_even_when_created_together(
     assert_eq!(first.ai_folder_id, Some(folders[0].id));
     assert_eq!(second.ai_folder_id, Some(folders[0].id));
     assert_ne!(first.id, second.id);
+    Ok(())
+}
+
+fn delegated_request<T>(token: &str, account: &'static str, value: T) -> Request<T> {
+    let mut request = Request::new(value);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+        .metadata_mut()
+        .insert(SERVICE_TOKEN_HEADER, MetadataValue::from_static(account));
+    request.metadata_mut().insert(
+        service_ai::DELEGATION_SCOPE_HEADER,
+        MetadataValue::from_static("sample.self"),
+    );
+    request
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delegated_sessions_scope_room_ids_to_each_service_and_user(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    use crate::rpc::bridge::{DelegationRequest, school_bridge_server::SchoolBridge as _};
+    use crate::school_bridge::SchoolBridge;
+
+    let chat = setup(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO services (id, code, name, status) VALUES
+             (50, 'editor', 'Editor', 'ACTIVE'), (51, 'journal', 'Journal', 'ACTIVE');
+         INSERT INTO chat_ai_collection_views VALUES ('editor', -1, 'Editor collection', 'documentId');
+         INSERT INTO permissions(code, name, is_system, delegation_enabled)
+             VALUES ('service-account.sample.self', 'Sample delegation', true, true);
+         INSERT INTO service_accounts (id, service_id, client_id, name, status, token_hash) VALUES
+             (50, 50, 'editor-sender', 'Editor sender', 'ACTIVE', sha256('editor-sender'::bytea)),
+             (51, 51, 'journal', 'Journal', 'ACTIVE', sha256('journal'::bytea)),
+             (52, 50, 'editor-reader', 'Editor reader', 'ACTIVE', sha256('editor-reader'::bytea));
+         INSERT INTO service_account_permissions (service_account_id, permission_id)
+             SELECT a.id, p.id FROM service_accounts a CROSS JOIN permissions p
+             WHERE a.id IN (50, 51, 52) AND p.code = 'service-account.sample.self'
+                OR a.id IN (50, 51) AND p.code = 'service-account.chat.send';",
+    )
+    .execute(&pool)
+    .await?;
+    let bridge = SchoolBridge::new(Database::from_pool(pool.clone()));
+    let issue = |user, service_id| {
+        bridge.delegate(request(
+            user,
+            DelegationRequest {
+                service_id,
+                scope: "sample.self".into(),
+                class_id: None,
+            },
+        ))
+    };
+    let owner = issue(1, 50).await?.into_inner().token;
+    let peer = issue(2, 50).await?.into_inner().token;
+    let other_service = issue(1, 51).await?.into_inner().token;
+    let page = |room_id| MessagePageRequest {
+        room_id,
+        ..Default::default()
+    };
+    let input = |external_id| ServiceAiSessionRequest {
+        external_id,
+        collection_title: "Collection".into(),
+        title: format!("Entry {external_id}"),
+    };
+    let folder_request = |before_id| AiFolderPageRequest {
+        folder_id: -1,
+        before_id,
+        limit: Some(1),
+    };
+
+    assert_eq!(
+        chat.list_service_ai_messages(delegated_request(&owner, "editor-reader", page(123)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound,
+    );
+    assert!(
+        chat.list_service_ai_sessions(delegated_request(
+            &other_service,
+            "journal",
+            RoomPageRequest::default()
+        ))
+        .await?
+        .into_inner()
+        .sessions
+        .is_empty()
+    );
+    assert_eq!(
+        chat.open_service_ai_session(delegated_request(&owner, "journal", input(123)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated,
+    );
+    assert_eq!(
+        chat.create_ai(request(
+            1,
+            AiRoomRequest {
+                folder_id: Some(-1),
+                title: "직접 추가".into()
+            }
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument,
+    );
+    chat.authorize_ai_completion(delegated_request(&owner, "editor-sender", ()))
+        .await?;
+    assert_eq!(
+        chat.authorize_ai_completion(delegated_request(&peer, "editor-sender", ()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
+    let feedback_rows: (i16, i64, i64, i64) = sqlx::query_as(
+        "SELECT attempts, (SELECT count(*) FROM chat_rooms WHERE kind = 'AI'),
+                (SELECT count(*) FROM chat_ai_pending), (SELECT count(*) FROM chat_messages)
+         FROM chat_ai_usage WHERE user_id = 1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(feedback_rows, (1, 0, 0, 0));
+
+    let open = |token, problem_id| {
+        chat.open_service_ai_session(delegated_request(token, "editor-reader", input(problem_id)))
+    };
+    let (first, simultaneous) = tokio::join!(open(&owner, 123), open(&owner, 123));
+    let first = first?.into_inner();
+    assert_eq!(first, simultaneous?.into_inner());
+    assert_eq!((first.ai_folder_id, first.external_id), (-1, 123));
+    let second = open(&owner, 7).await?.into_inner();
+    let peer_room = open(&peer, 123).await?.into_inner();
+    assert_ne!(first.room_id, peer_room.room_id);
+    let journal_room = chat
+        .open_service_ai_session(delegated_request(&other_service, "journal", input(123)))
+        .await?
+        .into_inner();
+    assert_ne!(first.room_id, journal_room.room_id);
+    assert_eq!(
+        chat.begin_ai_turn(service_request(1, "journal", sent(first.room_id, "질문")))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound,
+    );
+    let first_page = chat
+        .list_service_ai_sessions(delegated_request(
+            &owner,
+            "editor-reader",
+            RoomPageRequest {
+                limit: Some(1),
+                before_id: None,
+            },
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(first_page.sessions, vec![first.clone()]);
+    assert_eq!(first_page.next_before_id, Some(123));
+    let public_folder = chat
+        .list_ai_folder_sessions(request(1, folder_request(first_page.next_before_id)))
+        .await?
+        .into_inner();
+    assert_eq!(public_folder.rooms[0].external_id, Some(7));
+    assert_eq!(public_folder.rooms[0].ai_folder_id, Some(-1));
+    assert_eq!(public_folder.rooms[0].id, second.room_id);
+    assert_eq!(
+        public_folder.rooms[0].external_id_alias.as_deref(),
+        Some("documentId")
+    );
+
+    assert_eq!(
+        chat.begin_service_ai_turn(delegated_request(&peer, "editor-sender", sent(123, "질문")))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
+    assert_eq!(
+        chat.begin_service_ai_turn(delegated_request(
+            &owner,
+            "editor-reader",
+            sent(123, "질문")
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::PermissionDenied,
+    );
+    let turn = chat
+        .begin_service_ai_turn(delegated_request(
+            &owner,
+            "editor-sender",
+            sent(123, "질문"),
+        ))
+        .await?
+        .into_inner();
+    chat.finish_service_ai_turn(delegated_request(
+        &owner,
+        "editor-sender",
+        FinishAiTurnRequest {
+            room_id: 123,
+            token: turn.token,
+            reply: "답변".into(),
+        },
+    ))
+    .await?;
+    let messages = chat
+        .list_service_ai_messages(delegated_request(&owner, "editor-reader", page(123)))
+        .await?
+        .into_inner()
+        .messages;
+    assert_eq!(
+        messages
+            .iter()
+            .map(|value| (value.room_id, value.content.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(first.room_id, "질문"), (first.room_id, "답변")]
+    );
+    assert!(
+        chat.list_service_ai_messages(delegated_request(&peer, "editor-reader", page(123)))
+            .await?
+            .into_inner()
+            .messages
+            .is_empty()
+    );
+    assert!(
+        chat.list_service_ai_messages(delegated_request(&owner, "editor-reader", page(7)))
+            .await?
+            .into_inner()
+            .messages
+            .is_empty()
+    );
+    assert_eq!(
+        chat.list_messages(request(2, page(first.room_id)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    sqlx::query("UPDATE chat_ai_usage SET attempts = 20 WHERE user_id = 1")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        chat.authorize_ai_completion(delegated_request(&owner, "editor-sender", ()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted,
+    );
     Ok(())
 }
 

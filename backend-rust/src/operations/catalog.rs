@@ -183,25 +183,9 @@ pub(super) async fn set_account_scopes(
     a: &mut Access<'_>,
     mut q: AccountScopeChange,
 ) -> Result<Revision, Status> {
-    let allowed = crate::school_services::SCOPES;
-    if q.scopes.len() > allowed.len() || q.scopes.iter().any(|s| !allowed.contains(&s.as_str())) {
-        return Err(invalid());
-    }
-    q.scopes.sort();
-    q.scopes.dedup();
+    crate::school_services::normalize_service_scopes(&mut q.scopes)?;
+    let ids = crate::school_services::service_scope_ids(&mut a.tx, &q.scopes).await?;
     active_account(a, q.service_id, q.account_id, q.expected_revision).await?;
-    let codes: Vec<_> = q
-        .scopes
-        .iter()
-        .map(|s| format!("service-account.{s}"))
-        .collect();
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM permissions WHERE code=ANY($1) AND service_id IS NULL AND is_system AND is_active ORDER BY id FOR SHARE")
-        .bind(&codes).fetch_all(&mut *a.tx).await.map_err(db_error)?;
-    if ids.len() != codes.len() {
-        return Err(Status::failed_precondition(
-            "사용할 수 없는 서비스 권한입니다.",
-        ));
-    }
     sqlx::query("DELETE FROM service_account_permissions g USING permissions p WHERE g.service_account_id=$1
         AND g.permission_id=p.id AND p.service_id IS NULL AND p.is_system AND p.code LIKE 'service-account.%' AND NOT(p.id=ANY($2))")
        .bind(q.account_id).bind(&ids).execute(&mut *a.tx).await.map_err(db_error)?;
