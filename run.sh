@@ -8,11 +8,8 @@ usage() {
     echo "기본값은 127.0.0.1:5432의 PostgreSQL, --compose는 이 프로젝트의 Docker PostgreSQL입니다."
 }
 # 로컬 검증에 쓰는 패치 JDK 또는 운영자가 선택한 JDK를 두 프로세스의 빌드에 사용한다.
-if [[ -z "${JAVA_HOME:-}" && -x "$PWD/.gradle/jdks/sbe-jdk-25.0.5/bin/java" ]]; then
-    export JAVA_HOME="$PWD/.gradle/jdks/sbe-jdk-25.0.5"
-fi
 if [[ -z "${JAVA_HOME:-}" && -x /usr/libexec/java_home ]]; then
-    export JAVA_HOME="$(/usr/libexec/java_home -v 25)"
+    export JAVA_HOME="$(/usr/libexec/java_home -v 25.0.5)"
 fi
 java_cmd="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 if [[ $# -gt 1 ]]; then usage >&2; exit 2; fi

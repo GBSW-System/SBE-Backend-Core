@@ -26,7 +26,10 @@ import java.util.concurrent.TimeUnit;
 public class RequestBoundaryFilter extends OncePerRequestFilter {
     static final int MAX_BODY = 128 * 1024;
     private static final Set<String> PUBLIC = Set.of("/auth/login", "/auth/activate",
-            "/auth/password-reset/complete", "/auth/password-reset/requests");
+            "/auth/password-reset/complete", "/auth/password-reset/requests",
+            "/admin/create");
+    /** 연결의 양끝이 루프백일 때만 받는 경로. Bearer 토큰 대신 이 조건이 접근을 제한한다. */
+    private static final String LOCAL_ONLY = "/admin/create";
     private static final long WINDOW = TimeUnit.MINUTES.toNanos(1);
     private record Bucket(long start, int count) {}
     private final Map<String, Bucket> attempts = new HashMap<>();
@@ -47,6 +50,27 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
         return true;
     }
 
+    /**
+     * 문자열 IP 주소가 루프백(127.0.0.0/8 또는 ::1)인지 확인한다. 호스트 이름은 해석하지 않는다.
+     *
+     * @param address 검사할 IP 리터럴. null이나 형식 오류는 false
+     * @return 루프백 주소이면 true
+     */
+    public static boolean isLoopback(String address) {
+        return local(address);
+    }
+
+    /**
+     * 요청의 Host 헤더가 루프백 이름인지 확인한다. 공격자 도메인이 127.0.0.1로 해석되는 DNS 리바인딩을 막는다.
+     *
+     * @param serverName 컨테이너가 Host 헤더에서 읽은 호스트 이름(포트 제외)
+     * @return localhost, 127.0.0.1 또는 ::1이면 true
+     */
+    public static boolean isLocalHostName(String serverName) {
+        return serverName != null
+                && Set.of("localhost", "127.0.0.1", "[::1]", "::1").contains(serverName.toLowerCase(java.util.Locale.ROOT));
+    }
+
     private static boolean local(String address) {
         try { return address != null && InetAddress.ofLiteral(address).isLoopbackAddress(); }
         catch (IllegalArgumentException e) { return false; }
@@ -64,6 +88,11 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
             return;
         }
         String path = req.getRequestURI().substring(req.getContextPath().length());
+        if (LOCAL_ONLY.equals(path) && !(local(req.getRemoteAddr()) && local(req.getLocalAddr())
+                && isLocalHostName(req.getServerName()))) {
+            reject(res, 403, "LOCAL_ONLY");
+            return;
+        }
         boolean publicRequest = PUBLIC.contains(path) && "POST".equals(req.getMethod());
         if (publicRequest && !admit(req.getRemoteAddr() + "|" + path)) {
             res.setHeader("Retry-After", "60");

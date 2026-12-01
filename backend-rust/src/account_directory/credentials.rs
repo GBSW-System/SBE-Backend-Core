@@ -37,7 +37,7 @@ fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, Status> {
     Ok(buf)
 }
 /// 공유 작업 슬롯을 확보해 블로킹 스레드에서 새 비밀번호를 해시한다. 현재 비밀번호와 해시가 전달된 경우 먼저 일치 여부를 검사한다.
-async fn hash_password(
+pub(super) async fn hash_password(
     permit: tokio::sync::OwnedSemaphorePermit,
     new: Zeroizing<String>,
     current: Option<(Zeroizing<String>, String)>,
@@ -62,7 +62,7 @@ async fn hash_password(
     .await
     .map_err(|_| Status::internal("인증 처리 실패"))?
 }
-fn hash_slot(d: &AccountDirectory) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
+pub(super) fn hash_slot(d: &AccountDirectory) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
     d.hash_slots
         .clone()
         .try_acquire_owned()

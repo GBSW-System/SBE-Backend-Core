@@ -44,7 +44,6 @@ SLBE에는 포트 보고용 `ports.report`와 학교 등록 시 사용자 권한
 아래 명령은 최초 한 번 실행합니다. `.env`에 `SBE_SERVICE_ID`와 `SBE_SERVICE_TOKEN`이 이미 있으면 3단계로 이동하세요. [기존 계정의 권한 변경·토큰 교체·폐기](bashCollection.md#service-accounts)
 
 ```zsh
-cd /Users/drewdrew/SBE/SLBE
 ENV_FILE=./.env
 (
   set -eo pipefail

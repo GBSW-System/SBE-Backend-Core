@@ -3,6 +3,7 @@ package com.mirukusora26.sbe.web;
 import com.mirukusora26.sbe.academic.AcademicController;
 import com.mirukusora26.sbe.academic.AcademicDirectoryController;
 import com.mirukusora26.sbe.access.AccountDirectoryController;
+import com.mirukusora26.sbe.access.BootstrapAccountController;
 import com.mirukusora26.sbe.bridge.SchoolBridgeController;
 import com.mirukusora26.sbe.execution.EventExecutionController;
 import com.mirukusora26.sbe.operations.OperationsController;
@@ -68,6 +69,7 @@ public class WebSecurityConfig {
         var writes = Stream.of(apiWrites, SchoolServiceController.writeMatchers(),
                         AcademicController.writeMatchers(), EventExecutionController.writeMatchers(),
                         AccountDirectoryController.writeMatchers(),
+                        BootstrapAccountController.writeMatchers(),
                         AcademicDirectoryController.writeMatchers(),
                         OperationsController.writeMatchers(),
                         SchoolBridgeController.writeMatchers(),
@@ -85,6 +87,8 @@ public class WebSecurityConfig {
                 // 로그인은 토큰을 응답 본문에만 발급한다. 이후 API는 Bearer 헤더로 인증한다.
                 .csrf(csrf -> csrf.ignoringRequestMatchers(writes))
                 .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(HttpMethod.GET, "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**")
+                        .permitAll()
                         .requestMatchers(HttpMethod.GET,
                                 "/admin/access/audit",
                                 "/services/{id}/configuration",
