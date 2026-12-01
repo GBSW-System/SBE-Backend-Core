@@ -4,7 +4,8 @@ mod initialize_db;
 #[cfg(test)]
 mod tests;
 
-use futures::{StreamExt, TryStreamExt, stream};
+#[cfg(test)]
+use futures_util::{StreamExt, TryStreamExt, stream};
 use sqlx::PgPool;
 
 /// 도메인과 RPC 핸들러가 같은 PostgreSQL 풀을 사용할 수 있게 하는 핸들이다.
@@ -15,6 +16,7 @@ pub struct Database {
 }
 
 /// 여러 SELECT를 차례로 실행하거나 최대 네 건까지 동시에 실행하는 정책이다.
+#[cfg(test)]
 pub enum ReadMode {
     Sequential,
     Parallel,
@@ -28,8 +30,10 @@ pub(crate) enum ConfigurationAction {
 
 /// 서비스 이름, 재학생 수, 현재 설정, 특정 리비전 설정에 필요한 조회 조건을 담는다.
 pub enum ReadQuery {
-    ServiceName(String),       // 서비스 code로 이름 조회
-    EnrolledCount(i32),        // 학년도로 재학 중인 학생 수 조회
+    #[cfg(test)]
+    ServiceName(String), // 서비스 code로 이름 조회
+    #[cfg(test)]
+    EnrolledCount(i32), // 학년도로 재학 중인 학생 수 조회
     ServiceConfiguration(i64), // 서비스 ID로 설정 조회
     ServiceConfigurationAt { service_id: i64, revision: i64 }, // 서비스 하나의 과거 설정을 지정한 리비전으로 조회
 }
@@ -43,7 +47,9 @@ pub struct ServiceConfigRow {
 
 /// 호출한 SELECT의 종류에 따라 이름, 인원수 또는 설정 행을 반환한다.
 pub enum ReadResult {
+    #[cfg(test)]
     ServiceName(Option<String>),
+    #[cfg(test)]
     EnrolledCount(i64),
     ServiceConfiguration(Option<ServiceConfigRow>),
 }
@@ -102,12 +108,14 @@ impl Database {
     }
 
     /// 조회 종류에 맞는 SQL만 실행한다. 단일 행이 없는 경우 이름과 설정은 None이고 집계 결과는 0이다.
+    #[cfg(test)]
     pub async fn read(&self, query: ReadQuery) -> Result<ReadResult, sqlx::Error> {
         Self::read_on(&mut *self.pool.acquire().await?, query).await
     }
 
     pub async fn read_on(db: &mut sqlx::PgConnection, query: ReadQuery) -> Result<ReadResult, sqlx::Error> {
         match query {
+            #[cfg(test)]
             ReadQuery::ServiceName(code) => {
                 // query_scalar는 결과에서 값 한 개를 읽는다.
                 // bind(code)는 SQL의 $1 자리에 값을 별도로 전달했다.
@@ -119,6 +127,7 @@ impl Database {
                 Ok(ReadResult::ServiceName(name))
             }
 
+            #[cfg(test)]
             ReadQuery::EnrolledCount(year) => {
                 // COUNT(*)는 조건을 만족하는 행이 없어도 값 0인 한 행을 반환한다.
                 let count = sqlx::query_scalar(
@@ -212,6 +221,7 @@ impl Database {
         })
     }
     /// 여러 조회를 지정한 동시성으로 실행하고 입력 순서대로 결과를 반환한다. 어느 조회든 실패하면 SQLx 오류를 호출자에게 전달한다.
+    #[cfg(test)]
     pub async fn read_many(
         &self,
         queries: Vec<ReadQuery>,

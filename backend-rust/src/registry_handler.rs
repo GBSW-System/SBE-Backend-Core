@@ -80,6 +80,7 @@ impl RegistryHandler {
             ReadResult::ServiceConfiguration(None) => {
                 return Err(Status::not_found(missing));
             }
+            #[cfg(test)]
             _ => return Err(Status::internal("조회 결과 타입이 올바르지 않습니다.")),
         };
 
