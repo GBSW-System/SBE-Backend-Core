@@ -2,7 +2,7 @@
 
 급식·시간표 등 Java 서브 백엔드가 **Spring `RestClient`로 코어 REST API를 호출하는 방법**을 정리합니다. 각 API 표에서 경로·인증·요청 필드와 Java 응답 타입을 확인할 수 있습니다.
 
-Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 97개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
+Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 113개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
 
 실행 환경은 패치된 JDK 25.0.5 이상과 PostgreSQL 18.7 이상을 사용합니다. 코어는 마이그레이션 전에 실제 DB 서버 버전을 확인합니다. 기존 5432 서버를 사용하는 경우 먼저 데이터 백업과 DB의 마이너 버전 업데이트를 완료하세요.
 
@@ -20,7 +20,8 @@ Java → Rust의 기본 전송은 서버 인증 TLS입니다. `./run.sh`는 로�
 6. [학적 연동·사용자 위임](#bridge)
 7. [서비스 운영·감사·모니터링](#operations) — [계정 유지보수·점검](#maintenance) · [설정 스키마·플래그](#flags) · [감사·지표](#audit)
 8. [이벤트·작업 실행](#events)
-9. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
+9. [개인·전체·그룹·AI 채팅](#chat)
+10. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
 
 <a id="java"></a>
 
@@ -304,7 +305,7 @@ public record AdminPermissionReader(RestClient core) {
 
 `ServiceSummary` = `{id: long, code: String, name: String, status: String, revision: long, requiredServiceIds: List<Long>}`. 등록 코드는 영문 소문자로 시작하며 소문자·숫자·하이픈·밑줄로 최대 64자입니다. 서비스와 계정의 이름은 비어 있지 않은 최대 100자, 필수 의존 ID는 최대 64개입니다. 활성화 요청은 `ACTIVE`, 비활성화 요청은 `INACTIVE`를 설정합니다. 서비스 목록·계정 scope 변경·토큰 교체는 [서비스 운영](#operations)에 있습니다.
 
-발급 가능한 서비스 계정 scope는 `configuration.read`, `events.consume`, `jobs.schedule`, `ports.report`, `ports.read`, `academic.roster.read`, `roster.delegated`, `timetable.self`, `meals.read`, `dormitory.self`, `oj.self`, `timetable.manage`, `meals.manage`, `dormitory.manage`, `oj.manage`입니다. 발급에는 한 개 이상 필요합니다. `service.<id>.*` 사용자 권한은 [계정·권한 카탈로그](#identity)에서 다룹니다.
+발급 가능한 서비스 계정 scope는 `configuration.read`, `events.consume`, `jobs.schedule`, `ports.report`, `ports.read`, `academic.roster.read`, `roster.delegated`, `timetable.self`, `meals.read`, `dormitory.self`, `oj.self`, `timetable.manage`, `meals.manage`, `dormitory.manage`, `oj.manage`, `chat.send`입니다. 발급에는 한 개 이상 필요합니다. `service.<id>.*` 사용자 권한은 [계정·권한 카탈로그](#identity)에서 다룹니다.
 
 <a id="configuration"></a>
 
@@ -552,13 +553,81 @@ public record AdminPermissionReader(RestClient core) {
 - **전달 payload** — `academic.student.class_changed` v1은 `{student_id: long, academic_year: int, previous_class_id: Long ∪ null, class_id: long, revision: long}`, `service.task` v1은 `{taskKey: String}`이다. 현재 승인된 학급 ID만 전달하며 승인 범위를 떠난 학생은 v2에서 `class_id=null`과 마지막 `revision`으로 배정을 해제한다. 양쪽 모두 범위 밖이면 전달하지 않는다. 재전달 시 같은 `eventId`를 유지한다.
 - 구독 시작을 비활성 서비스에 요청하면 `409 SERVICE_INACTIVE`다. 같은 멱등 키로 예약 내용을 바꾸거나, 만료·교체된 리스를 제출하면 `409 JOB_CONFLICT`다. 소속 서비스에서 찾을 수 없는 단건 작업은 `404 JOB_OR_SERVICE_NOT_FOUND`다.
 
+<a id="chat"></a>
+
+## 채팅
+
+아래 경로에는 `/api/sbe`를 붙이고 사용자 로그인 세션을 `Authorization: Bearer <accessToken>`으로 보냅니다. 개인 방은 두 사용자만, 그룹 방은 멤버만, AI 방은 만든 사용자만 채팅 기록을 읽을 수 있습니다. 전체 방은 활성 사용자 모두에게 열려 있습니다.
+
+| 메서드·경로 | 입력 | 성공 응답 |
+| --- | --- | --- |
+| `GET /chat/rooms` | 쿼리 `beforeId?: long, limit?: int` | `200 {rooms: Room[], nextBeforeId: long 또는 null}` |
+| `POST /chat/rooms/direct` | `{userId: long}` | `200 Room` · 그 사용자와의 기존 방을 반환하거나 최초에 생성 |
+| `GET /chat/rooms/global` | 없음 | `200 Room` · 학교 공용 방 |
+| `POST /chat/rooms/groups` | `{title: String, memberIds?: long[]}` | `201 Room` · 소유자 포함 최대 100명 |
+| `POST /chat/ai-folders` | `{title: String}` | `201 AiFolder` · 사용자 소유 AI 폴더 생성 |
+| `GET /chat/ai-folders` | 쿼리 `beforeId?: long, limit?: int` | `200 {folders: AiFolder[], nextBeforeId: long 또는 null}` · 내 폴더 목록 |
+| `POST /chat/ai-folders/{folderId}/sessions` | `{title?: String}` | `201 Room` · 해당 폴더에 독립된 AI 채팅 세션 생성 |
+| `GET /chat/ai-folders/{folderId}/sessions` | 쿼리 `beforeId?: long, limit?: int` | `200 {rooms: Room[], nextBeforeId: long 또는 null}` · 해당 폴더의 채팅 세션 목록 |
+| `POST /chat/rooms/ai` | `{title?: String}` | `201 Room` · 기본 폴더에서 세션 생성 |
+| `GET /chat/rooms/{roomId}/members` | 쿼리 `afterUserId?: long, limit?: int` | `200 {members: Member[], nextAfterUserId: long 또는 null}` · 전체 방에는 멤버 목록 없음 |
+| `PUT /chat/rooms/{roomId}/members/{userId}` | 없음 | `204` · 그룹 소유자가 멤버 추가 |
+| `DELETE /chat/rooms/{roomId}/members/{userId}` | 없음 | `204` · 그룹 소유자가 멤버 제거 |
+| `GET /chat/rooms/{roomId}/messages` | 쿼리 `beforeId?: long, afterId?: long, limit?: int` | `200 {messages: Message[], nextBeforeId: long 또는 null, nextAfterId: long 또는 null}` |
+| `POST /chat/rooms/{roomId}/messages` | `{content: String}` | `201 Message` · 개인·전체·그룹 방에 메시지 전송 |
+| `POST /chat/rooms/{roomId}/ai-turns` | `{content: String, allowExternalProcessing: true}` | `201 {userMessage: Message, assistantMessage: Message}` |
+
+### AI 폴더와 채팅 세션
+
+1. `POST /chat/ai-folders`에 `{"title":"학교 과제"}`를 보내 폴더의 `id`를 받습니다.
+2. `POST /chat/ai-folders/{folderId}/sessions`에 `{"title":"데이터베이스 질문"}`을 보내 실제 채팅 세션의 `id`를 받습니다. 같은 폴더에서 별도 주제로 새 세션을 여러 개 만들 수 있습니다.
+3. 메시지 조회나 AI 질문에는 **세션의 `id`**를 `/chat/rooms/{roomId}/...`에 넣습니다. 세션마다 메시지와 AI 문맥을 따로 저장합니다.
+
+다른 사용자의 폴더나 세션에는 접근할 수 없습니다. 기존 AI 채팅은 사용자별 기본 폴더로 옮겨지며 채팅 세션 ID와 메시지 ID는 유지합니다.
+
+### 서브 백엔드에서 AI 질문 보내기
+
+AI 질문을 보내는 `POST /chat/rooms/{roomId}/ai-turns`는 사용자 세션과 `chat.send` scope를 가진 서비스 토큰을 함께 받습니다. [서비스 계정 발급](#registration) 요청의 `scopes`에 `chat.send`를 넣으세요. 기존 계정에 추가할 때는 현재 scope 목록을 유지하고 `chat.send`를 더해서 [scope 변경 API](#operations)에 보냅니다.
+
+서브 백엔드 서버에서 사용자의 로그인 Bearer를 전달하고, 서버의 `SBE_SERVICE_TOKEN` 값을 `X-SBE-Service-Token`에 붙입니다. 서비스 토큰은 서버 환경에 보관하세요.
+
+```java
+// core의 baseUrl 예시: https://core.example.edu/api/sbe
+var saved = core.post()
+        .uri("/chat/rooms/{roomId}/ai-turns", roomId)
+        .headers(headers -> headers.setBearerAuth(userAccessToken))
+        .header("X-SBE-Service-Token", serviceToken)
+        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+        .body(java.util.Map.of("content", text, "allowExternalProcessing", true))
+        .retrieve()
+        .body(AiTurn.class);
+```
+
+서비스 토큰이 빠지면 `401 SERVICE_TOKEN_REQUIRED`, 형식이 잘못됐거나 활성 자격 증명으로 확인되지 않으면 `401 SERVICE_TOKEN_INVALID`, 활성 계정에 `chat.send` scope가 없으면 `403 SERVICE_SCOPE_REQUIRED`를 반환합니다. AI 답변을 저장할 때도 요청한 서비스의 토큰과 scope를 다시 확인합니다. 개인·전체·그룹 메시지를 보내거나 방을 만들고 조회할 때는 사용자 세션을 사용합니다.
+
+### 타입과 커서
+
+- `Room` = `{id: long, kind: String, title: String, ownerId: long 또는 null, createdAtUnixSeconds: long, aiFolderId: long 또는 null}`. 종류는 `DIRECT`, `GLOBAL`, `GROUP`, `AI`다. `aiFolderId`는 AI 세션에 해당한다.
+- `AiFolder` = `{id: long, title: String, createdAtUnixSeconds: long}`. 폴더와 세션 제목은 최대 100자다.
+- `Member` = `{userId: long, owner: boolean}`. 멤버를 제거하면 해당 사용자는 더 이상 방에 접근할 수 없다.
+- `Message` = `{id: long, roomId: long, senderUserId: long 또는 null, author: String, content: String, createdAtUnixSeconds: long}`. 본문은 1~4,000자이며 `author`는 `USER` 또는 `ASSISTANT`다. AI 답변의 `senderUserId`는 `null`이다.
+- 처음에는 커서 없이 최근 메시지를 조회한다. 이전 기록은 `nextBeforeId`를 `beforeId`로, 새 메시지는 `nextAfterId`를 `afterId`로 보내 가져온다. 빈 방에서 새 메시지를 기다릴 때는 `afterId=0`을 사용한다. 두 커서는 요청에서 함께 사용할 수 없다. 각 페이지의 메시지는 오래된 것부터 반환한다. 페이지 크기는 1~50개이며 기본값은 20개다.
+
+### AI 제공자 설정
+
+Java 게이트웨이가 실행되는 SBackEnd 루트의 `.env`에 `SBE_AI_CHAT_ENABLED=true`와 운영 계정의 키를 넣는다. `OPENAI_API_KEY`와 `ANTHROPIC_API_KEY`(또는 `CLAUDE_API_KEY`) 중 파일에서 먼저 선언된 유효한 키를 사용한다. 프로세스 환경에 같은 이름의 키가 있으면 그 값으로 읽는다. 파일에서 고를 수 없으면 환경변수만 `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `CLAUDE_API_KEY` 순으로 읽는다. 모델을 지정하려면 `OPENAI_MODEL` 또는 `ANTHROPIC_MODEL`을 설정한다. 파일을 바꾸면 Java 게이트웨이를 재시작한다.
+
+관리자는 테스트 계정이나 승인된 사용자 역할에 기존 권한 관리 API로 `core.chat.ai.use`를 부여한다. AI가 꺼져 있거나 키가 없으면 `503 AI_CHAT_UNAVAILABLE`을 반환한다. 요청을 시작하면 UTC 하루 기준 사용자당 20회와 서버 전체 500회 한도에서 각각 1회를 사용한다. 제공자가 실패하면 채팅 기록을 저장하지 않고 같은 요청을 다른 제공자에게 보내지 않는다.
+
+앞선 AI 대화 최대 12개와 이번 질문만 선택된 제공자에게 보낸다. UI에서는 제공자 전송을 안내하고 확인을 받은 뒤 `allowExternalProcessing: true`를 보낸다. 학생이 쓰도록 열기 전에 학교의 개인정보 처리 기준과 해당 제공자의 미성년자 서비스 기준을 확인한다. [OpenAI 미성년자 API 지침](https://developers.openai.com/api/docs/guides/safety-checks/under-18-api-guidance) · [Anthropic 아동 안전 정책](https://www.anthropic.com/policy)
+
 <a id="grpc"></a>
 
 ## 부록 · 코어 내부 gRPC 계약
 
 일반 서브 백엔드의 호출 경로는 Java → REST 게이트웨이입니다. 아래 표는 게이트웨이와 Rust 사이의 **protobuf 원본 타입**입니다. 게이트웨이의 Java 코드를 개발할 때는 `int64` → `long`, `int32` → `int`, `string` → `String`, `bool` → `boolean`으로 읽습니다. 생성된 메시지는 `get…()`, 명시적 optional 필드는 `has…()`, repeated 필드는 `get…List()`를 제공합니다.
 
-Rust 기본 수신 주소는 `127.0.0.1:50051`입니다. 아래 11개 업무 서비스에는 게이트웨이 메타데이터 `x-sbe-gateway-token: string`이 필요합니다. 사용자·서비스 인증이 필요한 업무는 `authorization: Bearer <token>`도 받습니다. Java는 `x-request-id: string`을 전달합니다. 업무 권한과 JSON 내용은 각 REST 절에 설명된 것과 같습니다.
+Rust 기본 수신 주소는 `127.0.0.1:50051`입니다. 아래 12개 업무 서비스에는 게이트웨이 메타데이터 `x-sbe-gateway-token: string`이 필요합니다. 사용자·서비스 인증이 필요한 업무는 `authorization: Bearer <token>`도 받습니다. Java는 `x-request-id: string`을 전달합니다. 업무 권한과 JSON 내용은 각 REST 절에 설명된 것과 같습니다.
 
 메서드 경로는 `/<패키지>.<서비스>/<메서드>`입니다. 예를 들어 목록 조회는 `/sbe.directory.v1.AccountDirectory/ListServicePermissions`입니다. 요청·응답 타입을 선택하면 같은 패키지의 필드 표로 이동합니다.
 
@@ -577,6 +646,7 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | [sbe.bridge.v1.SchoolBridge](#grpc-schoolbridge) | [대응 기능](#bridge) |
 | [sbe.ops.v1.Operations](#grpc-operations) | [대응 기능](#operations) |
 | [sbe.execution.v1.EventExecution](#grpc-eventexecution) | [대응 기능](#events) |
+| [sbe.chat.v1.Chat](../contract/proto/chat.proto) | [대응 기능](#chat) |
 | [grpc.health.v1.Health](#grpc-health) | 코어 준비 상태와 상태 변화 구독 |
 
 <a id="pb-google-protobuf-empty"></a>

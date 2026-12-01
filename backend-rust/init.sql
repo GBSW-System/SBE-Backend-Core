@@ -1431,6 +1431,155 @@ CREATE TRIGGER configuration_history_budget INSTEAD OF INSERT ON service_configu
     FOR EACH ROW EXECUTE FUNCTION append_configuration_version();
 $sbe_migration$);
 
+-- 0014_bootstrap_account_quota.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (14, 'bootstrap account quota', decode('c511f0ffe33b5c5e347694ef43866d4774c9f544faa575319a70f2aa0db63cbd1b9faef78d65e5f2a2c9196474a60101', 'hex'),
+$sbe_migration$-- 로컬 전용 최초 관리자 생성 API의 누적 사용 횟수. 성공한 생성만 세며 행은 하나뿐이다.
+-- CHECK 제약이 동시 요청과 재시작에도 2회 초과를 DB 수준에서 막는다.
+CREATE TABLE bootstrap_account_quota (
+    singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    used integer NOT NULL DEFAULT 0 CHECK (used BETWEEN 0 AND 2)
+);
+INSERT INTO bootstrap_account_quota DEFAULT VALUES;
+$sbe_migration$);
+
+-- 0015_chat.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (15, 'chat', decode('4dbf962ac14e2c636a988032b1ffa23aa15683d468828914009f51f5c84c83856f3cfc437f9dee47ccad630f4eca01d2', 'hex'),
+$sbe_migration$CREATE TABLE chat_rooms (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    kind text NOT NULL CHECK (kind IN ('DIRECT', 'GLOBAL', 'GROUP', 'AI')),
+    title text NOT NULL CHECK (char_length(title) <= 100),
+    owner_id bigint REFERENCES users(id),
+    direct_low_id bigint REFERENCES users(id),
+    direct_high_id bigint REFERENCES users(id),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    UNIQUE (id, kind),
+    CHECK (
+        (kind = 'DIRECT' AND owner_id IS NULL AND direct_low_id IS NOT NULL AND direct_high_id IS NOT NULL
+            AND direct_low_id < direct_high_id AND title = '')
+        OR (kind = 'GLOBAL' AND owner_id IS NULL AND direct_low_id IS NULL AND direct_high_id IS NULL)
+        OR (kind IN ('GROUP', 'AI') AND owner_id IS NOT NULL AND direct_low_id IS NULL AND direct_high_id IS NULL
+            AND char_length(btrim(title)) > 0)
+    )
+);
+
+CREATE UNIQUE INDEX chat_rooms_single_global ON chat_rooms (kind) WHERE kind = 'GLOBAL';
+CREATE UNIQUE INDEX chat_rooms_direct_pair ON chat_rooms (direct_low_id, direct_high_id) WHERE kind = 'DIRECT';
+CREATE INDEX chat_rooms_direct_low ON chat_rooms (direct_low_id, id) WHERE kind = 'DIRECT';
+CREATE INDEX chat_rooms_direct_high ON chat_rooms (direct_high_id, id) WHERE kind = 'DIRECT';
+CREATE INDEX chat_rooms_owner ON chat_rooms (owner_id, id) WHERE owner_id IS NOT NULL;
+
+INSERT INTO chat_rooms (kind, title) VALUES ('GLOBAL', '전체 채팅');
+
+-- 그룹 소유자는 chat_rooms에 따로 기록하고, 나머지 99명만 슬롯에 넣는다.
+CREATE TABLE chat_group_members (
+    room_id bigint NOT NULL,
+    room_kind text NOT NULL DEFAULT 'GROUP' CHECK (room_kind = 'GROUP'),
+    user_id bigint NOT NULL REFERENCES users(id),
+    slot smallint NOT NULL CHECK (slot BETWEEN 2 AND 100),
+    PRIMARY KEY (room_id, user_id),
+    UNIQUE (room_id, slot),
+    FOREIGN KEY (room_id, room_kind) REFERENCES chat_rooms (id, kind) ON DELETE CASCADE
+);
+
+CREATE INDEX chat_group_members_user ON chat_group_members (user_id, room_id);
+
+CREATE TABLE chat_messages (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    room_id bigint NOT NULL,
+    room_kind text NOT NULL,
+    sender_user_id bigint REFERENCES users(id),
+    author text NOT NULL,
+    content text NOT NULL CHECK (char_length(content) BETWEEN 1 AND 4000),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    FOREIGN KEY (room_id, room_kind) REFERENCES chat_rooms (id, kind) ON DELETE CASCADE,
+    CHECK ((author = 'USER' AND sender_user_id IS NOT NULL)
+        OR (author = 'ASSISTANT' AND sender_user_id IS NULL AND room_kind = 'AI'))
+);
+
+CREATE INDEX chat_messages_room_cursor ON chat_messages (room_id, id);
+
+-- 제공자 호출 중에는 방이나 사용자 행의 잠금을 유지하지 않는다.
+CREATE TABLE chat_ai_pending (
+    room_id bigint PRIMARY KEY,
+    room_kind text NOT NULL DEFAULT 'AI' CHECK (room_kind = 'AI'),
+    token uuid NOT NULL,
+    prompt text NOT NULL CHECK (char_length(prompt) BETWEEN 1 AND 4000),
+    expires_at timestamptz NOT NULL,
+    FOREIGN KEY (room_id, room_kind) REFERENCES chat_rooms (id, kind) ON DELETE CASCADE
+);
+
+CREATE INDEX chat_ai_pending_expiration ON chat_ai_pending (expires_at);
+
+-- UTC 날짜가 바뀌면 같은 행을 초기화해서 사용자당 한 행만 유지한다.
+CREATE TABLE chat_ai_usage (
+    user_id bigint PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    usage_day date NOT NULL,
+    attempts smallint NOT NULL CHECK (attempts BETWEEN 1 AND 20)
+);
+
+CREATE TABLE chat_ai_budget (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    usage_day date NOT NULL,
+    attempts smallint NOT NULL CHECK (attempts BETWEEN 1 AND 500)
+);
+
+INSERT INTO permissions (code, name, is_system) VALUES ('core.chat.ai.use', 'AI 채팅 사용', true);
+$sbe_migration$);
+
+-- 0016_chat_service_auth.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (16, 'chat service auth', decode('9b0e1f422c5c0666f7024d3eb6a224d401bc095cb69e556096196eb8aaba730bc04501d67ca7f5739d3c4580f751a7d4', 'hex'),
+$sbe_migration$INSERT INTO permissions (code, name, is_system)
+VALUES ('service-account.chat.send', '서브 백엔드의 채팅 메시지 전송', true);
+
+-- 이전 버전의 임시 요청에는 서비스 계정을 증명할 수 있는 정보가 없다.
+-- 확정된 메시지는 보존하고 처리 중이던 임시 요청만 무효화한다.
+DELETE FROM chat_ai_pending;
+
+ALTER TABLE chat_ai_pending
+    ADD COLUMN service_account_id bigint NOT NULL REFERENCES service_accounts(id) ON DELETE CASCADE,
+    ADD COLUMN credential_revision bigint NOT NULL CHECK (credential_revision > 0),
+    ADD COLUMN lifecycle_revision bigint NOT NULL CHECK (lifecycle_revision >= 0);
+
+CREATE INDEX chat_ai_pending_service_account ON chat_ai_pending (service_account_id);
+$sbe_migration$);
+
+-- 0017_ai_chat_folders.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (17, 'ai chat folders', decode('20dd583af956b99a4b671777ab06b2fb2229263777d4cb165eff1c22a88c87fb973960d21253835c30db9156f290b117', 'hex'),
+$sbe_migration$CREATE TABLE chat_ai_folders (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    owner_id bigint NOT NULL REFERENCES users(id),
+    title text NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 100),
+    is_default boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    UNIQUE (id, owner_id)
+);
+
+CREATE UNIQUE INDEX chat_ai_folders_default_owner ON chat_ai_folders (owner_id) WHERE is_default;
+CREATE INDEX chat_ai_folders_owner_cursor ON chat_ai_folders (owner_id, id);
+
+ALTER TABLE chat_rooms ADD COLUMN ai_folder_id bigint;
+
+-- 기존 AI 방과 메시지 식별자를 보존하고 소유자별 기본 폴더를 연결한다.
+INSERT INTO chat_ai_folders (owner_id, title, is_default, created_at)
+SELECT owner_id, '기본 폴더', true, min(created_at)
+FROM chat_rooms WHERE kind = 'AI' GROUP BY owner_id ORDER BY owner_id;
+
+UPDATE chat_rooms AS room SET ai_folder_id = folder.id
+FROM chat_ai_folders AS folder
+WHERE room.kind = 'AI' AND folder.owner_id = room.owner_id AND folder.is_default;
+
+ALTER TABLE chat_rooms
+    ADD CONSTRAINT chat_rooms_ai_folder_kind CHECK ((kind = 'AI') = (ai_folder_id IS NOT NULL)),
+    ADD CONSTRAINT chat_rooms_ai_folder_owner FOREIGN KEY (ai_folder_id, owner_id)
+        REFERENCES chat_ai_folders (id, owner_id);
+
+CREATE INDEX chat_rooms_ai_folder_cursor ON chat_rooms (ai_folder_id, id) WHERE kind = 'AI';
+$sbe_migration$);
+
 -- 먼저 전체 이력을 확인한다. 다른 버전의 설치나 중간이 비어 있는 이력에 덧쓰지 않는다.
 DO $sbe_init$
 DECLARE

@@ -18,6 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MANAGE: &str = "core.services.manage";
+pub(crate) const CHAT_SEND_SCOPE: &str = "chat.send";
 /// 관리자가 서비스 계정에 부여할 수 있는 작업 이름이다. DB에서는 `service-account.` 접두사를 붙여 권한을 찾는다.
 pub(crate) const SCOPES: &[&str] = &[
     "configuration.read",
@@ -35,6 +36,7 @@ pub(crate) const SCOPES: &[&str] = &[
     "meals.manage",
     "dormitory.manage",
     "oj.manage",
+    CHAT_SEND_SCOPE,
 ];
 
 /// 서비스 관리 gRPC 요청과 서비스 계정의 자체 설정 조회에 사용하는 DB 핸들러다.

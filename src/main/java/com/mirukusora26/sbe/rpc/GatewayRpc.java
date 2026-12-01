@@ -20,6 +20,8 @@ public class GatewayRpc {
     /** 사용자 세션 또는 서비스 토큰을 전송할 gRPC 메타데이터 키다. */
     private static final Metadata.Key<String> AUTHORIZATION =
             Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+    private static final Metadata.Key<String> SERVICE_TOKEN =
+            Metadata.Key.of("x-sbe-service-token", Metadata.ASCII_STRING_MARSHALLER);
     /** REST와 Rust 요청을 같은 ID로 추적하는 gRPC 메타데이터 키다. */
     private static final Metadata.Key<String> REQUEST_ID =
             Metadata.Key.of("x-request-id", Metadata.ASCII_STRING_MARSHALLER);
@@ -48,7 +50,7 @@ public class GatewayRpc {
      * @return 이번 호출에 사용할 인증된 스텁
      */
     public <S extends AbstractStub<S>> S forGateway(S stub) {
-        return withMetadata(stub, null);
+        return withMetadata(stub, null, null);
     }
 
     /**
@@ -60,12 +62,22 @@ public class GatewayRpc {
      * @return 호출자 자격 증명과 3초 제한 시간이 붙은 스텁
      */
     public <S extends AbstractStub<S>> S forSession(S stub, String authorization) {
+        requireBearer(authorization);
+        return withMetadata(stub, authorization, null);
+    }
+
+    /** 사용자 세션과 서브 백엔드 서비스 토큰을 서로 다른 메타데이터로 코어에 전달한다. */
+    public <S extends AbstractStub<S>> S forServiceUser(S stub, String authorization, String serviceToken) {
+        requireBearer(authorization);
+        return withMetadata(stub, authorization, serviceToken);
+    }
+
+    private static void requireBearer(String authorization) {
         if (authorization == null || !authorization.startsWith("Bearer ")
                 || authorization.length() == 7
                 || !authorization.substring(7).chars().allMatch(c -> c >= '!' && c <= '~')) {
             throw Status.UNAUTHENTICATED.asRuntimeException();
         }
-        return withMetadata(stub, authorization);
     }
 
     /**
@@ -74,13 +86,17 @@ public class GatewayRpc {
      * @param <S> 원래 메서드를 그대로 호출할 수 있는 gRPC 스텁 타입
      * @param stub 호출할 도메인의 기본 gRPC 스텁
      * @param authorization 호출자가 보낸 Authorization 헤더 값
+     * @param serviceToken 사용자 대신 쓰기를 요청한 서비스의 토큰
      * @return 헤더 인터셉터와 3초 제한 시간이 적용된 스텁
      */
-    private <S extends AbstractStub<S>> S withMetadata(S stub, String authorization) {
+    private <S extends AbstractStub<S>> S withMetadata(S stub, String authorization, String serviceToken) {
         var headers = new Metadata();
         headers.put(GATEWAY_TOKEN, gatewayToken);
         if (authorization != null) {
             headers.put(AUTHORIZATION, authorization);
+        }
+        if (serviceToken != null) {
+            headers.put(SERVICE_TOKEN, serviceToken);
         }
         String requestId = RequestIdFilter.currentId();
         headers.put(REQUEST_ID, requestId != null ? requestId : UUID.randomUUID().toString());

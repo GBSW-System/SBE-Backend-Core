@@ -1,0 +1,163 @@
+syntax = "proto3";
+
+package sbe.chat.v1;
+
+import "google/protobuf/empty.proto";
+
+option java_multiple_files = true;
+option java_package = "com.mirukusora26.sbe.grpc.chat.v1";
+
+service Chat {
+  rpc ListRooms(RoomPageRequest) returns (RoomPage);
+  rpc OpenDirect(DirectRequest) returns (Room);
+  rpc GetGlobal(google.protobuf.Empty) returns (Room);
+  rpc CreateGroup(GroupRequest) returns (Room);
+  rpc CreateAi(AiRoomRequest) returns (Room);
+  rpc CreateAiFolder(CreateAiFolderRequest) returns (AiFolder);
+  rpc ListAiFolders(RoomPageRequest) returns (AiFolderPage);
+  rpc ListAiFolderSessions(AiFolderPageRequest) returns (RoomPage);
+  rpc ListMembers(MemberPageRequest) returns (MemberPage);
+  rpc AddMember(MemberRequest) returns (google.protobuf.Empty);
+  rpc RemoveMember(MemberRequest) returns (google.protobuf.Empty);
+  rpc ListMessages(MessagePageRequest) returns (MessagePage);
+  rpc SendMessage(SendMessageRequest) returns (Message);
+
+  // 게이트웨이만 호출한다. 응답이 생성된 뒤 질문과 답변을 한 트랜잭션으로 저장한다.
+  rpc BeginAiTurn(SendMessageRequest) returns (AiTurn);
+  rpc FinishAiTurn(FinishAiTurnRequest) returns (AiTurnResult);
+  rpc CancelAiTurn(AiTurnTarget) returns (google.protobuf.Empty);
+}
+
+enum RoomKind {
+  ROOM_KIND_UNSPECIFIED = 0;
+  ROOM_KIND_DIRECT = 1;
+  ROOM_KIND_GLOBAL = 2;
+  ROOM_KIND_GROUP = 3;
+  ROOM_KIND_AI = 4;
+}
+
+enum MessageAuthor {
+  MESSAGE_AUTHOR_UNSPECIFIED = 0;
+  MESSAGE_AUTHOR_USER = 1;
+  MESSAGE_AUTHOR_ASSISTANT = 2;
+}
+
+message Room {
+  int64 id = 1;
+  RoomKind kind = 2;
+  string title = 3;
+  optional int64 owner_id = 4;
+  int64 created_at_unix_seconds = 5;
+  optional int64 ai_folder_id = 6;
+}
+
+message AiFolder {
+  int64 id = 1;
+  string title = 2;
+  int64 created_at_unix_seconds = 3;
+}
+
+message CreateAiFolderRequest { string title = 1; }
+
+message AiFolderPage {
+  repeated AiFolder folders = 1;
+  optional int64 next_before_id = 2;
+}
+
+message AiFolderPageRequest {
+  int64 folder_id = 1;
+  optional int64 before_id = 2;
+  optional int32 limit = 3;
+}
+
+message Member {
+  int64 user_id = 1;
+  bool owner = 2;
+}
+
+message Message {
+  int64 id = 1;
+  int64 room_id = 2;
+  optional int64 sender_user_id = 3;
+  MessageAuthor author = 4;
+  string content = 5;
+  int64 created_at_unix_seconds = 6;
+}
+
+message RoomPageRequest {
+  optional int64 before_id = 1;
+  optional int32 limit = 2;
+}
+
+message RoomPage {
+  repeated Room rooms = 1;
+  optional int64 next_before_id = 2;
+}
+
+message DirectRequest { int64 user_id = 1; }
+
+message GroupRequest {
+  string title = 1;
+  repeated int64 member_ids = 2;
+}
+
+message AiRoomRequest {
+  string title = 1;
+  optional int64 folder_id = 2;
+}
+
+message MemberPageRequest {
+  int64 room_id = 1;
+  optional int64 after_user_id = 2;
+  optional int32 limit = 3;
+}
+
+message MemberPage {
+  repeated Member members = 1;
+  optional int64 next_after_user_id = 2;
+}
+
+message MemberRequest {
+  int64 room_id = 1;
+  int64 user_id = 2;
+}
+
+message MessagePageRequest {
+  int64 room_id = 1;
+  optional int64 before_id = 2;
+  optional int64 after_id = 3;
+  optional int32 limit = 4;
+}
+
+message MessagePage {
+  repeated Message messages = 1;
+  optional int64 next_before_id = 2;
+  optional int64 next_after_id = 3;
+}
+
+message SendMessageRequest {
+  int64 room_id = 1;
+  string content = 2;
+}
+
+message AiTurn {
+  string token = 1;
+  repeated Message history = 2;
+  string prompt = 3;
+}
+
+message AiTurnTarget {
+  int64 room_id = 1;
+  string token = 2;
+}
+
+message FinishAiTurnRequest {
+  int64 room_id = 1;
+  string token = 2;
+  string reply = 3;
+}
+
+message AiTurnResult {
+  Message user_message = 1;
+  Message assistant_message = 2;
+}
