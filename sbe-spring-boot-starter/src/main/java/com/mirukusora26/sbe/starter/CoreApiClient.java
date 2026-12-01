@@ -25,8 +25,8 @@ final class CoreApiClient {
      * @param readTimeout 코어 응답을 기다리는 최대 시간
      * @throws IllegalArgumentException 코어 주소나 토큰 형식이 유효하지 않은 경우
      */
-    CoreApiClient(RestClient.Builder builder, String baseUrl, String token, Duration connectTimeout, Duration readTimeout) {
-        URI base = validateBase(baseUrl);
+    CoreApiClient(RestClient.Builder builder, String baseUrl, String token, Duration connectTimeout, Duration readTimeout, boolean allowLoopbackHttp) {
+        URI base = validateBase(baseUrl, allowLoopbackHttp);
         if (token.isEmpty() || !token.chars().allMatch(c -> c >= 33 && c <= 126)) {
             throw new IllegalArgumentException("SBE_SERVICE_TOKEN에는 서비스 계정 토큰을 입력하세요.");
         }
@@ -56,7 +56,7 @@ final class CoreApiClient {
      * @return 코어 서비스를 호출할 API 기본 URI
      * @throws IllegalArgumentException 주소 형식, 구성 요소, 포트 또는 통신 방식이 허용 범위를 벗어난 경우
      */
-    private static URI validateBase(String value) {
+    private static URI validateBase(String value, boolean allowLoopbackHttp) {
         URI base;
         try {
             base = URI.create(value);
@@ -68,7 +68,7 @@ final class CoreApiClient {
         if (host == null || base.getRawUserInfo() != null || base.getRawQuery() != null
                 || base.getRawFragment() != null || base.getPort() == 0 || base.getPort() > 65535
                 || !("https".equalsIgnoreCase(base.getScheme())
-                || ("http".equalsIgnoreCase(base.getScheme()) && isLoopback(host)))) {
+                || ("http".equalsIgnoreCase(base.getScheme()) && allowLoopbackHttp && isLoopback(host)))) {
             throw new IllegalArgumentException("SBE_API_URL은 HTTPS 또는 로컬 루프백 HTTP 주소여야 합니다.");
         }
         // 리버스 프록시의 앞 경로는 유지하고 이미 붙어 있는 코어 접두사는 한 번만 사용한다.
@@ -85,7 +85,7 @@ final class CoreApiClient {
      */
     private static boolean isLoopback(String host) {
         if ("localhost".equalsIgnoreCase(host)) {
-            return true;
+            return false;
         }
         try {
             return InetAddress.ofLiteral(host).isLoopbackAddress();

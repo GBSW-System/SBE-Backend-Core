@@ -47,11 +47,14 @@ impl AccountDirectory {
         let hash = bearer_hash(req.metadata())?;
         let request_id = telemetry::request_id(req.metadata());
         let mut tx = self.db.pool().begin().await.map_err(db_err)?;
-        if exclusive {
-            sqlx::query("SELECT id FROM permissions WHERE code='core.access.manage' AND service_id IS NULL AND is_system FOR NO KEY UPDATE")
-                .fetch_one(&mut *tx).await.map_err(db_err)?;
-        }
-        let (actor, allowed) = global_actor(&mut tx, &hash, cap.unwrap_or("")).await?;
+        crate::security_support::preauthorize(&mut tx, &hash, cap).await?;
+        let (actor, allowed) = crate::security_support::actor_after_precheck(
+            &mut tx,
+            &hash,
+            cap.unwrap_or(""),
+            exclusive,
+        )
+        .await?;
         if cap.is_some() && !allowed {
             return Err(denied());
         }
@@ -191,11 +194,11 @@ fn page<T>(items: &mut Vec<T>, key: impl Fn(&T) -> i64) -> Option<i64> {
 // 계정 관리자에게 다른 관리자의 자격 증명을 인수할 권한이 생기지 않도록 보호한다.
 /// 대상이 시스템 권한을 직접 또는 역할로 부여받은 계정이면 작업자에게 접근 관리 권한까지 있는지 확인한다.
 async fn guard_privileged(conn: &mut PgConnection, actor: i64, target: i64) -> Result<(), Status> {
-    let protected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM user_permissions up JOIN permissions p ON p.id=up.permission_id WHERE up.user_id=$1 AND up.effect='ALLOW' AND p.is_system AND p.service_id IS NULL AND (up.expires_at IS NULL OR up.expires_at>now())
-      UNION ALL SELECT FROM user_roles ur JOIN role_permissions rp USING(role_id) JOIN permissions p ON p.id=rp.permission_id WHERE ur.user_id=$1 AND p.is_system AND p.service_id IS NULL AND (ur.expires_at IS NULL OR ur.expires_at>now()))")
+    let protected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM user_permissions up JOIN permissions p ON p.id=up.permission_id WHERE up.user_id=$1 AND up.effect='ALLOW' AND (p.is_system OR p.service_id IS NOT NULL) AND (up.expires_at IS NULL OR up.expires_at>now())
+      UNION ALL SELECT FROM user_roles ur JOIN role_permissions rp USING(role_id) JOIN permissions p ON p.id=rp.permission_id WHERE ur.user_id=$1 AND (p.is_system OR p.service_id IS NOT NULL) AND (ur.expires_at IS NULL OR ur.expires_at>now()))")
       .bind(target).fetch_one(&mut *conn).await.map_err(db_err)?;
-    if protected && !capability(conn, actor, ACCESS).await? {
-        return Err(denied());
+    if protected {
+        crate::security_support::require_permanent_manager(conn, actor).await?;
     }
     Ok(())
 }
@@ -228,6 +231,22 @@ impl account_directory_server::AccountDirectory for AccountDirectory {
         req: Request<ResetRequest>,
     ) -> Result<Response<()>, Status> {
         credentials::request_password_reset(self, req).await
+    }
+    /// 검토가 끝난 재설정 요청은 기존 접수 기간 동안 닫아 둔다.
+    async fn dismiss_reset_request(
+        &self,
+        req: Request<UserTarget>,
+    ) -> Result<Response<()>, Status> {
+        let mut s = self.session(&req, Some(ACCOUNTS), false).await?;
+        let target = id(req.get_ref().user_id.ok_or_else(invalid)?)?;
+        let n=sqlx::query("UPDATE password_reset_requests SET dismissed_at=statement_timestamp()
+            WHERE user_id=$1 AND dismissed_at IS NULL AND requested_at>statement_timestamp()-interval '24 hours'")
+            .bind(target).execute(&mut *s.tx).await.map_err(db_err)?.rows_affected();
+        if n > 0 {
+            s.log("SECURITY", "password.reset_dismissed", "user", target)
+                .await?;
+        }
+        s.finish(()).await
     }
     /// 계정 관리자가 처리할 비밀번호 재설정 요청자를 커서 페이지로 조회한다.
     async fn list_reset_requests(
@@ -344,4 +363,20 @@ impl account_directory_server::AccountDirectory for AccountDirectory {
     ) -> Result<Response<HistoryPage>, Status> {
         users::user_history(self, req).await
     }
+}
+
+/// 사용자 세션과 일회성 인증 상태를 만료 순서대로 소량씩 정리한다.
+pub(crate) async fn prune_expired(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    crate::authentication::log_logout_denials();
+    for query in [
+        "DELETE FROM user_sessions WHERE id IN (SELECT id FROM user_sessions WHERE expires_at <= now() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM user_sessions WHERE id IN (SELECT id FROM user_sessions WHERE revoked_at IS NOT NULL ORDER BY revoked_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM account_tickets WHERE user_id IN (SELECT user_id FROM account_tickets WHERE expires_at <= now() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM password_reset_requests WHERE user_id IN (SELECT user_id FROM password_reset_requests WHERE requested_at <= now()-interval '24 hours' ORDER BY requested_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM password_change_attempts WHERE user_id IN (SELECT user_id FROM password_change_attempts WHERE expires_at <= now() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM account_login_failures WHERE (user_id,source_hash) IN (SELECT user_id,source_hash FROM account_login_failures WHERE expires_at <= now() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+    ] {
+        sqlx::query(query).execute(pool).await?;
+    }
+    Ok(())
 }

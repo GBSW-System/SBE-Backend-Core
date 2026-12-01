@@ -15,14 +15,35 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.boot.web.server.AbstractConfigurableWebServerFactory;
+import org.springframework.boot.web.server.WebServerFactoryCustomizer;
+import org.springframework.boot.web.server.Ssl;
+import org.springframework.core.Ordered;
 import java.util.Arrays;
 import java.util.stream.Stream;
 
-import static org.springframework.security.config.Customizer.withDefaults;
+import org.springframework.security.config.http.SessionCreationPolicy;
 
 /** 공개 HTTP 경로가 Rust에서 자격 증명을 검사받도록 Spring Security 경로 규칙을 구성한다. */
 @Configuration
 public class WebSecurityConfig {
+    /** 원격 수신 주소에 평문 리스너가 열리면 자격을 보내기 전에 연결 자체를 차단한다. */
+    @Bean
+    GatewayListenerPolicy gatewayListenerPolicy() { return new GatewayListenerPolicy(); }
+
+    static final class GatewayListenerPolicy implements
+            WebServerFactoryCustomizer<AbstractConfigurableWebServerFactory>,
+            Ordered {
+        @Override public int getOrder() { return LOWEST_PRECEDENCE; }
+
+        @Override public void customize(AbstractConfigurableWebServerFactory factory) {
+            if (!Ssl.isEnabled(factory.getSsl())
+                    && (factory.getAddress() == null || !factory.getAddress().isLoopbackAddress())) {
+                throw new IllegalStateException("외부 수신 주소에는 HTTPS 인증서가 필요합니다.");
+            }
+        }
+    }
+
     /**
      * 등록된 API의 메서드와 경로를 조합하고 지정된 변경 요청만 CSRF 검사에서 제외한다.
      *
@@ -74,9 +95,12 @@ public class WebSecurityConfig {
                         .permitAll()
                         .requestMatchers(writes)
                         .permitAll()
-                        .anyRequest().authenticated())
-                .formLogin(withDefaults())
-                .httpBasic(withDefaults())
+                        .anyRequest().denyAll())
+                .sessionManagement(sessions -> sessions.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .exceptionHandling(errors -> errors.authenticationEntryPoint((request,response,error) -> {
+                    response.setStatus(401);
+                    response.setHeader("WWW-Authenticate","Bearer");
+                }))
                 .build();
     }
 }

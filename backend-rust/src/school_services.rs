@@ -61,7 +61,7 @@ impl SchoolServices {
 }
 
 /// DB 오류는 서버에 기록하고 서비스 관리 호출자에게 공통 gRPC 오류를 보낸다.
-fn db_error(err: sqlx::Error) -> Status {
+pub(crate) fn db_error(err: sqlx::Error) -> Status {
     telemetry::log_db_error("service.registry", None, None, &err);
     Status::internal("서비스 관리 요청을 처리할 수 없습니다.")
 }
@@ -165,34 +165,21 @@ pub(crate) async fn require_service_account(
     hash: &[u8; 32],
     scope: &str,
 ) -> Result<ServiceCredential, Status> {
-    let result: Option<(i64, i64, i64, i64, bool)> = sqlx::query_as(
-        "SELECT a.service_id, a.id, a.credential_revision, s.lifecycle_revision, EXISTS(
-              SELECT 1 FROM service_account_permissions g JOIN permissions p ON p.id=g.permission_id
-              WHERE g.service_account_id=a.id AND p.code=$2 AND p.service_id IS NULL AND p.is_system AND p.is_active)
-         FROM service_accounts a JOIN services s ON s.id=a.service_id
-         WHERE a.token_hash=$1 AND a.status='ACTIVE' AND s.status='ACTIVE' FOR SHARE OF s,a",
-    )
-    .bind(hash.as_slice())
-    .bind(format!("service-account.{scope}"))
-    .fetch_optional(db)
-    .await
-    .map_err(db_error)?;
-    match result {
-        Some((service_id, account_id, credential_revision, lifecycle_revision, true)) => {
-            Ok(ServiceCredential {
-                service_id,
-                account_id,
-                credential_revision,
-                lifecycle_revision,
-            })
-        }
-        Some(_) => Err(Status::permission_denied(
-            "이 서비스 계정의 권한이 부족합니다.",
-        )),
-        None => Err(Status::unauthenticated(
-            "유효한 서비스 자격 증명이 필요합니다.",
-        )),
-    }
+    let (service_id, account_id, credential_revision, lifecycle_revision) =
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT a.service_id, a.id, a.credential_revision, s.lifecycle_revision
+             FROM service_accounts a JOIN services s ON s.id=a.service_id
+             WHERE a.token_hash=$1 AND a.status='ACTIVE' AND s.status='ACTIVE' FOR SHARE OF s,a",
+        )
+        .bind(hash.as_slice()).fetch_optional(&mut *db).await.map_err(db_error)?
+        .ok_or_else(|| Status::unauthenticated("유효한 서비스 자격 증명이 필요합니다."))?;
+    // 잠금을 기다린 동안 커밋된 범위 변경은 다음 SQL 문의 새 스냅샷에서 확인한다.
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM service_account_permissions g JOIN permissions p ON p.id=g.permission_id
+         WHERE g.service_account_id=$1 AND p.code=$2 AND p.service_id IS NULL AND p.is_system AND p.is_active)",
+    ).bind(account_id).bind(format!("service-account.{scope}")).fetch_one(db).await.map_err(db_error)?;
+    if !allowed { return Err(Status::permission_denied("이 서비스 계정의 권한이 부족합니다.")); }
+    Ok(ServiceCredential { service_id, account_id, credential_revision, lifecycle_revision })
 }
 
 #[tonic::async_trait]

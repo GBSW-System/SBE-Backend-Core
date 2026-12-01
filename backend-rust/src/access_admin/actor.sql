@@ -17,4 +17,3 @@ SELECT s.user_id, EXISTS (
 FROM user_sessions s
 JOIN users u ON u.id = s.user_id AND u.status = 'ACTIVE'
 WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > statement_timestamp()
-FOR SHARE OF s, u

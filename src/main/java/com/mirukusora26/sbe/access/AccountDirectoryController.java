@@ -101,6 +101,7 @@ public class AccountDirectoryController {
             p.matcher(POST, COMPLETE),
             p.matcher(POST, REQUEST),
             p.matcher(POST, PASSWORD),
+            p.matcher(DELETE, REQUESTS + "/{userId}"),
             p.matcher(PATCH, USER),
             p.matcher(DELETE, SESSIONS + "/{sessionId}"),
             p.matcher(DELETE, USER + "/sessions"),
@@ -346,7 +347,7 @@ public class AccountDirectoryController {
      * @param status 대상의 상태 값
      * @param revision 데이터의 변경 버전
      */
-    record User(long id, String name, String accountType, String status, long revision) {
+    record User(long id, String name, String accountType, String status, long revision, Long resetRequestedAt) {
         /**
          * 코어 응답에서 HTTP로 공개할 사용자 기본 정보 필드를 옮긴다.
          *
@@ -355,7 +356,7 @@ public class AccountDirectoryController {
          */
         static User of(UserSummary v) {
             return new User(
-                    v.getId(), v.getName(), v.getAccountType(), v.getStatus(), v.getRevision());
+                    v.getId(), v.getName(), v.getAccountType(), v.getStatus(), v.getRevision(), v.hasResetRequestedAt() ? v.getResetRequestedAt() : null);
         }
     }
 
@@ -465,6 +466,13 @@ public class AccountDirectoryController {
             @RequestParam(required = false) Long afterId, HttpServletRequest req) {
         var v = session(req).listResetRequests(query(afterId, null));
         return page(v.getItemsList(), User::of, v.hasNextAfterId() ? v.getNextAfterId() : null);
+    }
+
+    /** 검토가 끝난 재설정 요청을 닫는다. 이미 닫힌 요청도 동일하게 처리한다. */
+    @DeleteMapping(REQUESTS + "/{userId}")
+    ResponseEntity<Void> dismissResetRequest(@PathVariable long userId, HttpServletRequest req) {
+        session(req).dismissResetRequest(target(userId));
+        return ResponseEntity.noContent().build();
     }
 
     /**
@@ -617,7 +625,7 @@ public class AccountDirectoryController {
      * @param birthDate 계정에 등록된 생년월일
      * @param revision 데이터의 변경 버전
      */
-    record Profile(String schoolEmail, String phoneNumber, String birthDate, long revision) {
+    record Profile(String schoolEmail, String phoneNumber, String birthDate, long revision, String pendingSchoolEmail) {
         /**
          * 코어 응답에서 HTTP로 공개할 개인정보 프로필 필드를 옮긴다.
          *
@@ -629,7 +637,7 @@ public class AccountDirectoryController {
                     v.hasSchoolEmail() ? v.getSchoolEmail() : null,
                     v.hasPhoneNumber() ? v.getPhoneNumber() : null,
                     v.hasBirthDate() ? v.getBirthDate() : null,
-                    v.getRevision());
+                    v.getRevision(), v.hasPendingSchoolEmail() ? v.getPendingSchoolEmail() : null);
         }
 
         /**
@@ -939,7 +947,7 @@ public class AccountDirectoryController {
      * @param actorUserId 행위를 수행한 사용자 ID
      * @param recordedAt 변경 이력을 기록한 시각
      */
-    record History(long id, String eventType, Long actorUserId, long recordedAt) {}
+    record History(long id, String eventType, Long actorUserId, long recordedAt, String previousStatus, String newStatus, Long revision) {}
 
     /**
      * 계정을 변경한 사건과 작업자를 조회한다.
@@ -962,7 +970,10 @@ public class AccountDirectoryController {
                                 p.getId(),
                                 p.getEventType(),
                                 p.hasActorUserId() ? p.getActorUserId() : null,
-                                p.getRecordedAt()),
+                                p.getRecordedAt(),
+                                p.hasPreviousStatus() ? p.getPreviousStatus() : null,
+                                p.hasNewStatus() ? p.getNewStatus() : null,
+                                p.hasRevision() ? p.getRevision() : null),
                 v.hasNextAfterId() ? v.getNextAfterId() : null);
     }
 

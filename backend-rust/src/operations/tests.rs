@@ -55,7 +55,7 @@ async fn dependencies_schema_flags_windows_and_rotation(pool: PgPool) -> anyhow:
             .into_inner()
             .catalog_ready
     );
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let window = ops
         .schedule_maintenance(admin(MaintenanceRequest {
             service_id: 91,
@@ -309,6 +309,24 @@ async fn jobs_redrive_is_scoped_and_idempotent_and_audit_is_separate(
         .await?
         .into_inner();
     assert_eq!(private.entries.len(), 1);
+    sqlx::query("INSERT INTO audit_logs(actor_type,event_type,action,resource_type,resource_id,result,data) VALUES
+       ('USER','EDIT','private_profile.updated','private_profile','91','SUCCESS','{}'),
+       ('USER','ACCESS','delegation.used','timetable.self','27','SUCCESS','{}'),
+       ('ANONYMOUS','LOGIN','auth.login','user','91','DENIED','{}'),
+       ('USER','ADMINISTRATIVE','role.permission_added','role','5','SUCCESS','{\"permissionId\":11}'),
+       ('USER','ADMINISTRATIVE','service.account_rotated','service','7','SUCCESS','{\"accountId\":22}')")
+        .execute(&pool).await?;
+    let general = ops.search_audit(request(AuditQuery::default(),"auditor-test")).await?.into_inner();
+    assert!(general.entries.iter().all(|r| r.action!="private_profile.updated"));
+    for action in ["delegation.used","auth.login"] {
+        assert!(general.entries.iter().any(|r|r.action==action && r.resource_id.is_none()));
+    }
+    assert!(general.entries.iter().any(|r|r.permission_id==Some(11)));
+    assert!(general.entries.iter().any(|r|r.target_service_account_id==Some(22)));
+    let private=ops.search_audit(admin(AuditQuery{privacy:true,..Default::default()})).await?.into_inner();
+    assert!(private.entries.iter().any(|r|r.action=="private_profile.updated" && r.resource_id.as_deref()==Some("91")));
+    assert!(private.entries.iter().any(|r|r.action=="delegation.used" && r.resource_id.as_deref()==Some("27")));
+
     assert_eq!(
         ops.get_metrics(admin(())).await?.into_inner().waiting_jobs,
         1

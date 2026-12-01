@@ -4,8 +4,8 @@ use super::*;
 use serde::Deserialize;
 
 /// 조회 기준일을 정한다. 생략하면 서울 시간으로 오늘을 쓰고, 미래 날짜는 거부한다.
-async fn as_of(db: &mut PgConnection, raw: Option<&str>) -> Result<NaiveDate, Status> {
-    let today: NaiveDate =
+async fn as_of(db: &mut PgConnection, raw: Option<&str>) -> Result<Date, Status> {
+    let today: Date =
         sqlx::query_scalar("SELECT (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date")
             .fetch_one(db)
             .await
@@ -66,13 +66,13 @@ pub(super) async fn roster(
             return Err(denied());
         }
     }
-    let rows=sqlx::query_scalar("SELECT jsonb_build_object('studentId',e.student_id,'name',u.name,'studentNumber',h.student_number,'revision',h.revision)
+    let rows=sqlx::query_scalar("SELECT jsonb_build_object('studentId',e.student_id,'name',CASE WHEN $5 OR (e.status='ENROLLED' AND e.class_id=$2 AND (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date) THEN u.name END,'studentNumber',h.student_number,'revision',h.revision)
         FROM enrollments e JOIN users u ON u.id=e.student_id JOIN academic_years y ON y.year=e.academic_year
         JOIN LATERAL (SELECT class_id,status,student_number,revision FROM academic_effective_placements p
            WHERE p.enrollment_id=e.id AND p.known_since<=$3 ORDER BY p.slot DESC LIMIT 1) h ON true
         WHERE e.academic_year=$1 AND h.class_id=$2 AND h.status='ENROLLED' AND e.student_id>$4
           AND $3 BETWEEN y.start_date AND y.end_date ORDER BY e.student_id LIMIT 51")
-        .bind(year).bind(r.class_id).bind(day).bind(r.after_student_id).fetch_all(db).await.map_err(error)?;
+        .bind(year).bind(r.class_id).bind(day).bind(r.after_student_id).bind(manager).fetch_all(db).await.map_err(error)?;
     let mut result = page(rows, "studentId");
     result["date"] = json!(day);
     result["classId"] = json!(r.class_id);
@@ -183,12 +183,9 @@ pub(super) async fn correct(
         VALUES ($1,$2,$3,$4,$5::enrollments_status_type,$6,$7,$8,$9)")
         .bind(id).bind(new_rev).bind(class_id).bind(student_number).bind(&status).bind(day).bind(actor).bind(slot).bind(reason)
         .execute(&mut *db).await.map_err(error)?;
-    if slot == last
-        && status == "ENROLLED"
-        && let Some(class) = class_id
-    {
+    if slot == last && status == "ENROLLED" {
         crate::academics::placements::emit_class_change(
-            db, id, student, year, old_class, class, new_rev,
+            db, id, student, year, old_class, class_id, new_rev,
         )
         .await?;
     }

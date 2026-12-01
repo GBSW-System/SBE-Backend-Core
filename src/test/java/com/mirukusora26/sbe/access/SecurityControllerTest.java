@@ -47,7 +47,7 @@ class SecurityControllerTest {
      */
     @Test
     void loginReturnsUncachedSessionAndKeepsPasswordWhitespace() throws Exception {
-        when(client.login("student", " pass ")).thenReturn(LoginResponse.newBuilder()
+        when(client.login("student", " pass ", "127.0.0.1")).thenReturn(LoginResponse.newBuilder()
                 .setAccessToken("new-session").setExpiresAtUnixSeconds(16000).build());
         mvc.perform(post("/auth/login").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"loginId\":\"student\",\"password\":\" pass \"}"))
@@ -110,7 +110,7 @@ class SecurityControllerTest {
     @ParameterizedTest
     @CsvSource({"UNAUTHENTICATED,401,AUTHENTICATION_REQUIRED", "RESOURCE_EXHAUSTED,429,RESOURCE_EXHAUSTED"})
     void loginMapsRustFailureWithoutUpstreamDetails(Status.Code code, int statusCode, String apiCode) throws Exception {
-        when(client.login("someone", "pass")).thenThrow(Status.fromCode(code)
+        when(client.login("someone", "pass", "127.0.0.1")).thenThrow(Status.fromCode(code)
                 .withDescription("internal credential detail").asRuntimeException());
         mvc.perform(post("/auth/login").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"loginId\":\"someone\",\"password\":\"pass\"}"))

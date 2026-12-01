@@ -173,7 +173,7 @@ async fn period(
     if c == SchoolCatalog::Years {
         crate::academics::validate_year_period(db, year, start, end).await?;
     }
-    let (ys, ye): (NaiveDate, NaiveDate) =
+    let (ys, ye): (Date, Date) =
         sqlx::query_as("SELECT start_date,end_date FROM academic_years WHERE year=$1 FOR UPDATE")
             .bind(year)
             .fetch_one(&mut *db)

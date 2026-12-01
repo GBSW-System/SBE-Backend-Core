@@ -13,7 +13,7 @@ struct ClassChanged {
     student_id: i64,
     academic_year: i32,
     previous_class_id: Option<i64>,
-    class_id: i64,
+    class_id: Option<i64>,
     revision: i64,
 }
 
@@ -23,7 +23,8 @@ impl ClassChanged {
         self.student_id > 0
             && (0..=65535).contains(&self.academic_year)
             && self.previous_class_id.is_none_or(|id| id > 0)
-            && self.class_id > 0
+            && self.class_id.is_none_or(|id| id > 0)
+            && (self.class_id.is_some() || self.previous_class_id.is_some())
             && self.revision > 0
     }
 }
@@ -53,20 +54,24 @@ pub(super) async fn dispatch_one(pool: &PgPool) -> Result<bool, sqlx::Error> {
         .ok()
         .filter(ClassChanged::valid);
     match (event.event_version, payload) {
-        (1, Some(payload)) => {
+        (v, Some(payload))
+            if (v == 1 && payload.class_id.is_some()) || (v == 2 && payload.class_id.is_none()) =>
+        {
             // 작업 생성만 되돌릴 수 있도록 savepoint를 두고, 실패 횟수는 바깥 트랜잭션에 남긴다.
             let mut savepoint = tx.begin().await?;
             let delivery = sqlx::query(
                 "WITH recipients AS (
-                    SELECT sub.service_id FROM event_subscriptions sub
+                    SELECT sub.service_id,e.created_at FROM event_subscriptions sub
                     JOIN services s ON s.id=sub.service_id
                     JOIN event_outbox e ON e.id=$1
                     WHERE s.status='ACTIVE' AND sub.event_type=$2 AND sub.subscribed_at <= e.created_at
                     AND NOT EXISTS (SELECT 1 FROM processed_events p WHERE p.consumer_code='service:' || sub.service_id::text AND p.event_id=e.event_id)
-                    ORDER BY sub.service_id FOR SHARE OF sub
+                    ORDER BY sub.service_id FOR SHARE OF sub,s
                  )
                  INSERT INTO jobs (service_id, job_type, payload, source_outbox_id)
-                 SELECT service_id, $3, $4, $1 FROM recipients
+                 SELECT service_id, $3, filtered.body, $1 FROM recipients
+                 CROSS JOIN LATERAL (SELECT scoped_class_event(service_id, $4::jsonb, recipients.created_at) AS body) filtered
+                 WHERE filtered.body IS NOT NULL
                  ON CONFLICT (service_id, source_outbox_id) DO NOTHING",
             ).bind(event.id).bind(CLASS_CHANGED).bind(DELIVERY).bind(Json(payload)).execute(&mut *savepoint).await;
             match delivery {
@@ -118,6 +123,8 @@ pub(super) async fn expire_one(pool: &PgPool) -> Result<bool, sqlx::Error> {
 
 /// 이벤트 발행과 리스 회수를 반복한다. 처리할 작업이 없으면 250ms 대기하고, 취소 신호가 오면 대기 중이거나 DB 작업 중이어도 루프를 끝낸다.
 pub async fn run(db: Database, stop: CancellationToken) {
+    let mut maintenance = tokio::time::interval(Duration::from_secs(60));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if stop.is_cancelled() {
             break;
@@ -127,7 +134,14 @@ pub async fn run(db: Database, stop: CancellationToken) {
             Ok::<_, sqlx::Error>(dispatch_one(db.pool()).await? || expired)
         };
         let ready = tokio::select! {
+            biased;
             _ = stop.cancelled() => break,
+            _ = maintenance.tick() => {
+                if let Err(error) = purge_expired(db.pool()).await {
+                    telemetry::log_db_error("academic.maintenance", None, None, &error);
+                }
+                false
+            }
             result = tick => match result {
                 Ok(ready) => ready,
                 Err(error) => {
@@ -143,4 +157,27 @@ pub async fn run(db: Database, stop: CancellationToken) {
             }
         }
     }
+}
+
+/// 만료된 개인정보와 예약 이력을 작은 배치로 정리한다. 신규 요청 없이도 주기적으로 실행된다.
+pub(super) async fn purge_expired(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let overdue: Option<i64> = sqlx::query_scalar("SELECT extract(epoch FROM statement_timestamp()-min(expires_at))::bigint FROM academic_batch_previews WHERE result IS NULL AND expires_at<=statement_timestamp()").fetch_one(pool).await?;
+    if let Some(seconds) = overdue.filter(|v| *v >= 120) {
+        tracing::warn!(
+            event = "academic.preview_cleanup_lag",
+            seconds,
+            "만료된 미리보기 정리 지연"
+        );
+    }
+    for sql in [
+        "DELETE FROM academic_batch_previews WHERE id IN (SELECT id FROM academic_batch_previews WHERE expires_at<=statement_timestamp() AND (result IS NULL OR expires_at<statement_timestamp()-interval '30 days') ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM user_delegations WHERE token_hash IN (SELECT token_hash FROM user_delegations WHERE expires_at<=statement_timestamp() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM roster_snapshots WHERE id IN (SELECT id FROM roster_snapshots WHERE expires_at<=statement_timestamp() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM roster_changes WHERE cursor_value IN (SELECT cursor_value FROM roster_changes WHERE recorded_at<statement_timestamp()-interval '8 days' AND cursor_value<=COALESCE((SELECT min(watermark) FROM roster_snapshots WHERE expires_at>statement_timestamp()),(SELECT cursor_value FROM roster_stream_clock WHERE singleton)) ORDER BY cursor_value LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "UPDATE jobs SET status='CANCELLED',completed_at=clock_timestamp(),payload='{}' WHERE id IN (SELECT id FROM jobs WHERE source_outbox_id IS NOT NULL AND status='PENDING' AND scoped_class_event(service_id,payload,created_at) IS NULL ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE schedule_key IS NOT NULL AND status IN ('COMPLETED','FAILED','CANCELLED','DEAD_LETTER') AND completed_at<statement_timestamp()-interval '30 days' ORDER BY completed_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+    ] {
+        sqlx::query(sql).execute(pool).await?;
+    }
+    Ok(())
 }

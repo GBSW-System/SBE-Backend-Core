@@ -250,7 +250,7 @@ async fn schedules_preserve_time_and_permissions_across_retries_and_cancellation
             .code(),
         Code::Unauthenticated
     );
-    let when = Utc::now().timestamp() + 3600;
+    let when = OffsetDateTime::now_utc().unix_timestamp() + 3600;
     let (a, b) = tokio::join!(
         api.schedule_task(auth("dorm", schedule(when, "same"))),
         api.schedule_task(auth("dorm", schedule(when, "same")))
@@ -342,6 +342,116 @@ async fn publication_rollback_keeps_outbox_retryable_and_rejects_unknown_schemas
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs")
+            .fetch_one(&pool)
+            .await?,
+        1
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
+async fn move_delivers_only_approved_endpoints_and_rechecks_on_receipt(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = EventExecution::new(Database::from_pool(pool.clone()));
+    for id in [71, 72] {
+        api.set_subscription(subscription(id, true)).await?;
+    }
+    sqlx::query("INSERT INTO service_roster_scopes VALUES(72,6)")
+        .execute(&pool)
+        .await?;
+    let eid = add_event(&pool, 1).await?;
+    sqlx::query("UPDATE event_outbox SET payload=jsonb_set(jsonb_set(payload,'{previous_class_id}','5'),'{class_id}','6') WHERE id=$1").bind(eid).execute(&pool).await?;
+    dispatch::dispatch_one(&pool).await?;
+    sqlx::query("DELETE FROM service_roster_scopes WHERE service_id=72 AND class_id=5")
+        .execute(&pool)
+        .await?;
+    let removed = api
+        .claim_job(auth("timetable", ()))
+        .await?
+        .into_inner()
+        .job
+        .unwrap();
+    let joined = api
+        .claim_job(auth("dorm", ()))
+        .await?
+        .into_inner()
+        .job
+        .unwrap();
+    let old: serde_json::Value = serde_json::from_str(&removed.payload_json)?;
+    let new: serde_json::Value = serde_json::from_str(&joined.payload_json)?;
+    assert_eq!(
+        (
+            removed.event_version,
+            old["previous_class_id"].as_i64(),
+            old["class_id"].as_i64()
+        ),
+        (2, Some(5), None)
+    );
+    assert_eq!(
+        (
+            joined.event_version,
+            new["previous_class_id"].as_i64(),
+            new["class_id"].as_i64()
+        ),
+        (1, None, Some(6))
+    );
+    let recipients:Vec<i64>=sqlx::query_scalar("SELECT actor_service_account_id FROM audit_logs WHERE action='event.class_claimed' ORDER BY actor_service_account_id").fetch_all(&pool).await?;
+    assert_eq!(recipients, [71, 72]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
+async fn schedule_limit_keeps_retries_and_fair_delivery(pool: PgPool) -> anyhow::Result<()> {
+    let api = EventExecution::new(Database::from_pool(pool.clone()));
+    let req = || auth("timetable", schedule(1, "retained"));
+    let id = api.schedule_task(req()).await?.into_inner().job_id;
+    sqlx::query(
+        "INSERT INTO jobs(service_id,job_type,payload,schedule_key,available_at,scheduled_for)
+        SELECT 71,'service.task','{}',i::text,now(),now() FROM generate_series(1,255)i",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(api.schedule_task(req()).await?.into_inner().job_id, id);
+    assert_eq!(
+        api.schedule_task(auth("timetable", schedule(1, "fresh")))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    api.set_subscription(subscription(71, true)).await?;
+    add_event(&pool, 1).await?;
+    dispatch::dispatch_one(&pool).await?;
+    assert_eq!(
+        api.claim_job(auth("timetable", ()))
+            .await?
+            .into_inner()
+            .job
+            .unwrap()
+            .event_type,
+        CLASS_CHANGED
+    );
+    assert_eq!(
+        api.claim_job(auth("timetable", ()))
+            .await?
+            .into_inner()
+            .job
+            .unwrap()
+            .event_type,
+        TASK
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
+async fn maintenance_expires_abandoned_preview_without_new_submissions(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO academic_batch_previews(id,actor_id,entries,expires_at) VALUES($1,71,'{}',now()-interval '10 minutes'),($2,71,'{}',now()+interval '10 minutes')").bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&pool).await?;
+    dispatch::purge_expired(&pool).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM academic_batch_previews")
             .fetch_one(&pool)
             .await?,
         1

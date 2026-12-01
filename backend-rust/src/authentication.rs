@@ -13,13 +13,17 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const FAILURE_LIMIT: i64 = 5;
+const FAILURE_LIMIT: i32 = 5;
 const LOCK_MINUTES: i32 = 15;
 const SESSION_HOURS: i32 = 8;
 // 한 서버에서 로그인·가입·비밀번호 변경이 같은 Argon2 작업 한도를 공유한다.
@@ -30,10 +34,54 @@ pub(crate) fn password_hash_slots() -> Arc<Semaphore> {
 // 등록되지 않은 아이디도 기본 비용의 Argon2id 연산을 거친다. 실제 계정에 쓰는 해시가 아니다.
 const DUMMY_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2JlLWR1bW15LXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+static LOGOUT_DENIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 주기별 익명 로그아웃 거부 횟수를 한 건으로 집계한다.
+pub(crate) fn log_logout_denials() {
+    let count = LOGOUT_DENIALS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if count > 0 {
+        tracing::warn!(
+            event = "auth.logout_denied",
+            reason = "invalid_session",
+            count
+        );
+    }
+}
+
+/// 출처당 로그인 처리량을 제한한다. 미등록 아이디를 바꾸어도 동일한 예산을 사용한다.
+struct SourceBudget {
+    windows: HashMap<[u8; 32], (Instant, u32, u32)>,
+    next_cleanup: Instant,
+}
+impl SourceBudget {
+    fn admit(&mut self, source: [u8; 32], now: Instant) -> bool {
+        let window = Duration::from_secs(10);
+        if now >= self.next_cleanup {
+            self.windows
+                .retain(|_, (start, _, _)| now.duration_since(*start) < window);
+            self.next_cleanup = now + window;
+        }
+        if self.windows.len() >= 4096 && !self.windows.contains_key(&source) {
+            return false;
+        }
+        let entry = self.windows.entry(source).or_insert((now, 0, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 0, 0);
+        }
+        if entry.1 >= 20 {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+}
+
 /// PostgreSQL 세션 저장소와 비밀번호 해시 작업의 동시 실행 한도를 공유하는 인증 핸들러다.
 pub struct AuthenticationHandler {
     db: Database,
     hash_slots: Arc<Semaphore>,
+    login_slots: Arc<Semaphore>,
+    sources: Mutex<SourceBudget>,
 }
 
 /// DB 접근 실패, 해시 슬롯 부족과 내부 처리 실패를 구분해 로그인 RPC 상태로 전달한다.
@@ -92,7 +140,7 @@ async fn audit(
     .bind(if event == "LOGIN" { "auth.login" } else { "auth.logout" })
     .bind(success)
     .bind(if success { target } else { None })
-    .bind(target.map(|id| id.to_string()))
+    .bind(if success { target.map(|id| id.to_string()) } else {None})
     .execute(conn)
     .await?;
     Ok(())
@@ -115,29 +163,18 @@ pub(crate) fn verify(password: &[u8], encoded: &str) -> bool {
         && Argon2::default().verify_password(password, &hash).is_ok()
 }
 
-/// 실패 횟수를 저장하고 임계 횟수에 도달하면 계정의 잠금 종료 시각을 기록한다.
+/// 같은 접속 출처에서 한 계정으로 시도한 실패만 일정 시간 합산한다.
 async fn failed_attempt(
     conn: &mut PgConnection,
     user_id: i64,
-    count: i64,
+    source: &[u8],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE user_credentials SET failed_attempts = $2 WHERE user_id = $1")
-        .bind(user_id)
-        .bind(count)
-        .execute(&mut *conn)
-        .await?;
-    if count == FAILURE_LIMIT {
-        sqlx::query(
-            "INSERT INTO user_password_locks (user_id, lock_end_time, cause)
-             VALUES ($1, statement_timestamp() + make_interval(mins => $2), 'LOGIN_FAILURES')
-             ON CONFLICT (user_id) DO UPDATE SET locked_at = EXCLUDED.locked_at,
-                 lock_end_time = EXCLUDED.lock_end_time, cause = EXCLUDED.cause",
-        )
-        .bind(user_id)
-        .bind(LOCK_MINUTES)
-        .execute(conn)
-        .await?;
-    }
+    sqlx::query("INSERT INTO account_login_failures(user_id,source_hash,attempts,expires_at)
+        VALUES($1,$2,1,statement_timestamp()+make_interval(mins=>$3))
+        ON CONFLICT(user_id,source_hash) DO UPDATE SET
+        attempts=CASE WHEN account_login_failures.expires_at<=statement_timestamp() THEN 1 ELSE least(account_login_failures.attempts+1,$4) END,
+        expires_at=CASE WHEN account_login_failures.expires_at<=statement_timestamp() THEN EXCLUDED.expires_at ELSE account_login_failures.expires_at END")
+        .bind(user_id).bind(source).bind(LOCK_MINUTES).bind(FAILURE_LIMIT).execute(conn).await?;
     Ok(())
 }
 
@@ -149,6 +186,17 @@ async fn issue_session(conn: &mut PgConnection, user_id: i64) -> Result<LoginRes
         .map_err(|_| LoginError::Internal)?;
     let access_token = URL_SAFE_NO_PAD.encode(&*bytes);
     let digest = Sha256::digest(access_token.as_bytes());
+    // 같은 사용자 행을 잠근 상태에서 이전 세션을 정리하고 활성 세션은 열 개까지 유지한다.
+    sqlx::query(
+        "DELETE FROM user_sessions WHERE id IN (SELECT id FROM user_sessions WHERE user_id=$1
+        AND (revoked_at IS NOT NULL OR expires_at<=statement_timestamp()) ORDER BY id LIMIT 100)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE user_sessions SET revoked_at=statement_timestamp() WHERE id IN
+        (SELECT id FROM user_sessions WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>statement_timestamp() ORDER BY created_at DESC,id DESC OFFSET 9)")
+        .bind(user_id).execute(&mut *conn).await?;
     let expires_at_unix_seconds = sqlx::query_scalar(
         "INSERT INTO user_sessions (user_id, token_hash, expires_at)
          VALUES ($1, $2, statement_timestamp() + make_interval(hours => $3))
@@ -170,7 +218,15 @@ async fn issue_session(conn: &mut PgConnection, user_id: i64) -> Result<LoginRes
 impl AuthenticationHandler {
     /// DB 핸들과 인증·계정 관리가 공유하는 해시 작업 세마포어를 받는다.
     pub fn new(db: Database, hash_slots: Arc<Semaphore>) -> Self {
-        Self { db, hash_slots }
+        Self {
+            db,
+            hash_slots,
+            login_slots: Arc::new(Semaphore::new(3)),
+            sources: Mutex::new(SourceBudget {
+                windows: HashMap::new(),
+                next_cleanup: Instant::now(),
+            }),
+        }
     }
 
     /// 비밀번호 검증을 블로킹 작업으로 분리하고 그동안 DB 연결을 놓는다. 이어서 세션 발급 여부와 감사 기록을 한 트랜잭션에서 확정한다.
@@ -179,22 +235,35 @@ impl AuthenticationHandler {
         login_id: String,
         password: Zeroizing<String>,
         request_id: Uuid,
+        source: [u8; 32],
     ) -> Result<Option<LoginResponse>, LoginError> {
+        if !self
+            .sources
+            .lock()
+            .map_err(|_| LoginError::Internal)?
+            .admit(source, Instant::now())
+        {
+            return Err(LoginError::Busy);
+        }
+        let login_permit = self
+            .login_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| LoginError::Busy)?;
         let permit = self
             .hash_slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| LoginError::Busy)?;
-        let credential: Option<(i64, String)> = sqlx::query_as(
-            "SELECT user_id, password_hash FROM user_credentials WHERE login_id = $1",
-        )
-        .bind(&login_id)
-        .fetch_optional(self.db.pool())
-        .await?;
+        let credential: Option<(i64, String)> =
+            sqlx::query_as("SELECT user_id,password_hash FROM user_credentials WHERE login_id=$1")
+                .bind(&login_id)
+                .fetch_optional(self.db.pool())
+                .await?;
 
         // 비용이 큰 검증 동안 DB 연결과 행 잠금을 점유하지 않는다.
         let (credential, verified) = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = (permit, login_permit);
             let encoded = credential
                 .as_ref()
                 .map_or(DUMMY_PHC, |(_, encoded)| encoded.as_str());
@@ -208,12 +277,31 @@ impl AuthenticationHandler {
         let user_id = credential.as_ref().map(|(id, _)| *id);
         let session = match credential {
             Some((id, encoded)) => {
-                Self::finish_login(&mut tx, id, &login_id, &encoded, verified).await?
+                Self::finish_login(&mut tx, id, &login_id, &encoded, verified, &source).await?
             }
             None => None,
         };
         audit(&mut tx, request_id, "LOGIN", session.is_some(), user_id).await?;
         tx.commit().await?;
+        // 같은 출처의 미등록 아이디와 등록 아이디에 동일한 실패 지연을 적용한다.
+        let mut delay = 0;
+        if let Some(window) = self
+            .sources
+            .lock()
+            .map_err(|_| LoginError::Internal)?
+            .windows
+            .get_mut(&source)
+        {
+            if session.is_some() {
+                window.2 = 0;
+            } else {
+                window.2 = (window.2 + 1).min(5);
+                delay = 25_u64 << window.2;
+            }
+        }
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         Ok(session)
     }
 
@@ -224,41 +312,30 @@ impl AuthenticationHandler {
         login_id: &str,
         encoded: &str,
         verified: bool,
+        source: &[u8],
     ) -> Result<Option<LoginResponse>, LoginError> {
         // 비밀번호 변경·계정 정지·동시 실패를 반영한 최종 상태에서 세션을 발급한다.
-        let count: Option<i64> = sqlx::query_scalar(
-            "SELECT c.failed_attempts FROM user_credentials c JOIN users u ON u.id = c.user_id
-             WHERE c.user_id = $1 AND c.login_id = $2 AND c.password_hash = $3
-               AND u.status = 'ACTIVE' AND NOT c.must_change_password FOR UPDATE OF c, u",
-        )
-        .bind(user_id)
-        .bind(login_id)
-        .bind(encoded)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some(mut count) = count else {
+        let eligible:Option<i64>=sqlx::query_scalar("SELECT c.user_id FROM user_credentials c JOIN users u ON u.id=c.user_id
+            WHERE c.user_id=$1 AND c.login_id=$2 AND c.password_hash=$3 AND u.status='ACTIVE' AND NOT c.must_change_password FOR UPDATE OF c,u")
+            .bind(user_id).bind(login_id).bind(encoded).fetch_optional(&mut **tx).await?;
+        if eligible.is_none() {
             return Ok(None);
-        };
-
-        let locked: Option<bool> = sqlx::query_scalar(
-            "SELECT lock_end_time > statement_timestamp() FROM user_password_locks WHERE user_id = $1 FOR UPDATE",
-        )
-        .bind(user_id).fetch_optional(&mut **tx).await?;
-        match locked {
-            Some(true) => return Ok(None),
-            Some(false) => {
-                sqlx::query("DELETE FROM user_password_locks WHERE user_id = $1")
-                    .bind(user_id)
-                    .execute(&mut **tx)
-                    .await?;
-                count = 0;
-            }
-            None => {}
+        }
+        let locked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM user_password_locks WHERE user_id=$1 AND lock_end_time>statement_timestamp())
+            OR EXISTS(SELECT FROM account_login_failures WHERE user_id=$1 AND source_hash=$2 AND attempts>=$3 AND expires_at>statement_timestamp())")
+            .bind(user_id).bind(source).bind(FAILURE_LIMIT).fetch_one(&mut **tx).await?;
+        if locked {
+            return Ok(None);
         }
         if !verified {
-            failed_attempt(tx, user_id, (count + 1).min(FAILURE_LIMIT)).await?;
+            failed_attempt(tx, user_id, source).await?;
             return Ok(None);
         }
+        sqlx::query("DELETE FROM account_login_failures WHERE user_id=$1 AND source_hash=$2")
+            .bind(user_id)
+            .bind(source)
+            .execute(&mut **tx)
+            .await?;
         Ok(Some(issue_session(tx, user_id).await?))
     }
 }
@@ -271,6 +348,14 @@ impl Authentication for AuthenticationHandler {
         request: Request<LoginRequest>,
     ) -> Result<Response<LoginResponse>, Status> {
         let request_id = telemetry::request_id(request.metadata());
+        let origin = request
+            .metadata()
+            .get("x-login-source")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "gateway".to_owned());
+        let source = Sha256::digest(origin.as_bytes()).into();
         let input = request.into_inner();
         let password = Zeroizing::new(input.password);
         if input.login_id.trim().is_empty()
@@ -283,7 +368,7 @@ impl Authentication for AuthenticationHandler {
                 "아이디 또는 비밀번호 형식이 유효하지 않습니다.",
             ));
         }
-        self.login_inner(input.login_id, password, request_id)
+        self.login_inner(input.login_id, password, request_id, source)
             .await
             .map_err(|error| error.status(request_id))?
             .map(Response::new)
@@ -304,7 +389,12 @@ impl Authentication for AuthenticationHandler {
             .bind(&digest[..])
             .fetch_optional(&mut *tx)
             .await?;
-            audit(&mut tx, request_id, "LOGOUT", user_id.is_some(), user_id).await?;
+            if user_id.is_some() {
+                audit(&mut tx, request_id, "LOGOUT", true, user_id).await?;
+            } else {
+                // 세션 없는 호출은 감사 테이블을 늘리지 않고 프로세스에서 누적 관측한다.
+                LOGOUT_DENIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             tx.commit().await?;
             Ok::<_, sqlx::Error>(user_id)
         }

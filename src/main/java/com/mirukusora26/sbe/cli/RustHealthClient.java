@@ -1,6 +1,7 @@
 package com.mirukusora26.sbe.cli;
 
-import io.grpc.ManagedChannelBuilder;
+import com.mirukusora26.sbe.rpc.RegistryGrpcConfig;
+import java.io.IOException;
 import io.grpc.health.v1.HealthCheckRequest;
 import io.grpc.health.v1.HealthGrpc;
 
@@ -13,7 +14,7 @@ public class RustHealthClient {
      *
      * @throws InterruptedException 채널이 종료되기를 기다리는 동안 현재 스레드가 중단된 경우
      */
-    static void main() throws InterruptedException {
+    static void main() throws InterruptedException, IOException {
         checkHealth();
     }
     
@@ -22,10 +23,8 @@ public class RustHealthClient {
      *
      * @throws InterruptedException 채널이 종료되기를 기다리는 동안 현재 스레드가 중단된 경우
      */
-    public static void checkHealth() throws InterruptedException {
-        var channel = ManagedChannelBuilder.forAddress("127.0.0.1", 50051)
-                .usePlaintext()
-                .build();
+    public static void checkHealth() throws InterruptedException, IOException {
+        var channel = RegistryGrpcConfig.cliChannel();
 
         try {
             // 빈 요청의 service 이름은 ""이다.

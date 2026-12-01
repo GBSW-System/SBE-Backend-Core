@@ -65,7 +65,7 @@ pub(super) async fn edit_scope(db: &mut PgConnection, r: &RosterScope) -> Result
 
 /// 승인된 학급에 재학 중인 학생을 기준 시점에 고정하고, 새 변경 내역을 읽을 커서를 함께 발급한다.
 /// 서비스와 변경 커서가 같고 유효 기간이 충분한 스냅샷은 다시 사용한다.
-pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<Snapshot, Status> {
+pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<(Snapshot, bool), Status> {
     let approved: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM service_roster_scopes WHERE service_id=$1)")
             .bind(service)
@@ -90,15 +90,12 @@ pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<Snapsho
     .fetch_one(&mut *db)
     .await
     .map_err(db_error)?;
-    sqlx::query("DELETE FROM roster_snapshots WHERE expires_at<=statement_timestamp()")
-        .execute(&mut *db)
-        .await
-        .map_err(db_error)?;
-    // 만료 전에 발급된 모든 커서를 재개할 수 있는 기간 동안 변경분을 보존한다.
-    sqlx::query("DELETE FROM roster_changes WHERE recorded_at < statement_timestamp()-interval '8 days' AND cursor_value <= COALESCE((SELECT min(watermark) FROM roster_snapshots),$1)")
-        .bind(watermark).execute(&mut *db).await.map_err(db_error)?;
-    let existing:Option<(Uuid,DateTime<Utc>)>=sqlx::query_as("SELECT id,expires_at FROM roster_snapshots WHERE service_id=$1 AND watermark=$2 AND expires_at>statement_timestamp()+interval '1 hour' ORDER BY expires_at DESC LIMIT 1")
+    let existing:Option<(Uuid,OffsetDateTime)>=sqlx::query_as("SELECT h.id,h.expires_at FROM roster_snapshots h WHERE h.service_id=$1 AND NOT EXISTS(
+ SELECT FROM roster_changes c JOIN academic_years y ON y.year=c.academic_year WHERE c.cursor_value>h.watermark AND c.cursor_value<=$2
+ AND (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date
+ AND EXISTS(SELECT FROM service_roster_scopes s WHERE s.service_id=$1 AND (s.class_id=c.previous_class OR (s.class_id=c.class_id AND c.status='ENROLLED')))) AND expires_at>statement_timestamp()+interval '1 minute' ORDER BY expires_at DESC LIMIT 1")
         .bind(service).bind(watermark).fetch_optional(&mut *db).await.map_err(db_error)?;
+    let created = existing.is_none();
     let (id, expires) = if let Some(snapshot) = existing {
         snapshot
     } else {
@@ -109,20 +106,25 @@ pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<Snapsho
         let expires=sqlx::query_scalar("INSERT INTO roster_snapshots(id,service_id,scope_revision,watermark) SELECT $1,id,roster_scope_revision,$3 FROM services WHERE id=$2 RETURNING expires_at")
             .bind(id).bind(service).bind(watermark).fetch_one(&mut *db).await.map_err(db_error)?;
         sqlx::query("INSERT INTO roster_snapshot_rows SELECT $1,e.id,e.placement_revision,e.student_id,e.academic_year,e.class_id,e.student_number,e.status::text
-            FROM enrollments e JOIN service_roster_scopes s ON s.class_id=e.class_id WHERE s.service_id=$2 AND e.status='ENROLLED'")
+            FROM enrollments e JOIN academic_years y ON y.year=e.academic_year AND (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date JOIN service_roster_scopes s ON s.class_id=e.class_id WHERE s.service_id=$2 AND e.status='ENROLLED'")
             .bind(id).bind(service).execute(db).await.map_err(db_error)?;
         (id, expires)
     };
-    Ok(Snapshot {
-        snapshot_id: id.to_string(),
-        change_cursor: watermark,
-        expires_at: expires.to_rfc3339(),
-    })
+    Ok((
+        Snapshot {
+            snapshot_id: id.to_string(),
+            change_cursor: 1,
+            expires_at: expires.format(&time::format_description::well_known::Rfc3339).map_err(|_| Status::internal("만료 시간 형식 오류"))?,
+        },
+        created,
+    ))
 }
 
 /// DB에서 읽은 명단 한 행이다. 조회 범위를 벗어난 학적은 개인 정보 필드가 비어 있는 제거 항목으로 전달된다.
 #[derive(sqlx::FromRow)]
 struct Row {
+    #[sqlx(default)]
+    private_cursor: Option<i64>,
     cursor_value: i64,
     enrollment_id: i64,
     revision: i64,
@@ -190,25 +192,38 @@ pub(super) async fn read(
             .bind(id).bind(r.after).bind(n+1).fetch_all(db).await.map_err(db_error)?;
         return Ok(page(rows, n, r.after));
     }
-    let head: i64 =
-        sqlx::query_scalar("SELECT cursor_value FROM roster_stream_clock WHERE singleton")
-            .fetch_one(&mut *db)
-            .await
-            .map_err(db_error)?;
-    if r.after < watermark || r.after > head {
+    if r.after < 1 {
         return Err(Status::invalid_argument(
-            "스냅샷의 변경 커서 범위를 확인하세요.",
+            "스냅샷 변경 커서가 유효하지 않습니다.",
         ));
     }
-    let rows = sqlx::query_as(include_str!("changes.sql"))
-        .bind(service)
+    // 공개 커서는 승인된 변경의 순번이다. 다른 서비스의 활동이 있어도 값이 달라지지 않는다.
+    let watermark = if r.after == 1 {
+        watermark
+    } else {
+        sqlx::query_scalar(
+            "SELECT watermark FROM roster_change_cursors WHERE snapshot_id=$1 AND position=$2",
+        )
+        .bind(id)
         .bind(r.after)
-        .bind(head)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::invalid_argument("이 스냅샷의 변경 커서가 아닙니다."))?
+    };
+    let rows: Vec<Row> = sqlx::query_as(include_str!("changes.sql"))
+        .bind(service)
+        .bind(watermark)
+        .bind(r.after)
         .bind(n + 1)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await
         .map_err(db_error)?;
-    Ok(page(rows, n, head))
+    if let Some(last) = rows.iter().take(n as usize).last() {
+        sqlx::query("INSERT INTO roster_change_cursors(snapshot_id,position,watermark) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(id).bind(last.cursor_value).bind(last.private_cursor).execute(db).await.map_err(db_error)?;
+    }
+    Ok(page(rows, n, r.after))
 }
 /// 서울 날짜 기준으로 현재 학년도에 속하고 지정한 학급에 재학 중인 학생을 학적 ID 순으로 조회한다.
 pub(super) async fn class_page(

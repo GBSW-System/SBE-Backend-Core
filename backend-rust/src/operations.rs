@@ -118,11 +118,11 @@ fn label(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.contains('\0')
 }
 /// 지원하는 Unix 초를 UTC 시각으로 변환하고 범위 밖 입력을 거부한다.
-fn unix(value: i64) -> Result<chrono::DateTime<chrono::Utc>, Status> {
+fn unix(value: i64) -> Result<time::OffsetDateTime, Status> {
     if !(0..=253402300799).contains(&value) {
         return Err(invalid());
     }
-    chrono::DateTime::from_timestamp(value, 0).ok_or_else(invalid)
+    time::OffsetDateTime::from_unix_timestamp(value).map_err(|_| invalid())
 }
 /// 최대 20행을 반환한다. 여분의 행이 있으면 마지막으로 반환한 항목의 키를 다음 커서로 제공한다.
 fn page<T>(mut rows: Vec<T>, key: impl Fn(&T) -> i64) -> (Vec<T>, Option<i64>) {

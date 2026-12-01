@@ -79,7 +79,15 @@ final class ServicePortReporter {
         }
         // 기본값은 바인딩이 끝난 실제 포트이고, 컨테이너 포트를 매핑하면 공개 포트를 지정할 수 있다.
         int port = publishedPort != null ? publishedPort : event.getWebServer().getPort();
-        var report = new Report(instanceId, List.of(new Port("http", port)));
+        var context = event.getApplicationContext();
+        var factory = context.getBean(org.springframework.boot.web.server.AbstractConfigurableWebServerFactory.class);
+        String local = org.springframework.boot.web.server.Ssl.isEnabled(factory.getSsl()) ? "https" : "http";
+        String protocol = publishedPort == null ? local : context.getEnvironment()
+                .getProperty("sbe.core.published-http-protocol", context.getEnvironment().getProperty("SBE_PUBLISHED_HTTP_PROTOCOL", local));
+        if (!"http".equals(protocol) && !"https".equals(protocol)) {
+            throw new IllegalArgumentException("공개 HTTP 프로토콜은 http 또는 https여야 합니다.");
+        }
+        var report = new Report(instanceId, List.of(new Port(protocol, port)));
         heartbeat = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofPlatform().daemon().name("sbe-port-report").factory());
         // 첫 보고는 즉시 시작하고, 각 보고가 완료된 시점부터 설정한 간격을 적용한다.

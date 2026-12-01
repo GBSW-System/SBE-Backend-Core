@@ -117,9 +117,15 @@ async fn failed_logins_lock_the_account_until_expiry(pool: PgPool) -> anyhow::Re
         "SELECT count(*) FROM audit_logs WHERE event_type = 'LOGIN' AND result = 'DENIED' AND actor_user_id IS NULL",
     )
     .fetch_one(&pool).await?;
-    assert_eq!(failures, FAILURE_LIMIT + 2);
-    sqlx::query("UPDATE user_password_locks SET locked_at = now() - interval '1 hour', lock_end_time = now() - interval '1 second'")
-        .execute(&pool).await?;
+    assert_eq!(failures, i64::from(FAILURE_LIMIT) + 2);
+    let mut school_client = login("teacher", PASSWORD);
+    school_client
+        .metadata_mut()
+        .insert("x-login-source", "192.0.2.7".parse()?);
+    handler.login(school_client).await?;
+    sqlx::query("UPDATE account_login_failures SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await?;
     handler.login(login("teacher", PASSWORD)).await?;
     let attempts: i64 = sqlx::query_scalar("SELECT failed_attempts FROM user_credentials")
         .fetch_one(&pool)
@@ -198,5 +204,30 @@ async fn audit_failure_rolls_back_session_changes(pool: PgPool) -> anyhow::Resul
             .fetch_one(&pool)
             .await?;
     assert_eq!((total, revoked), (1, 0));
+    Ok(())
+}
+
+/// 로그인 세션은 계정별 상한을 유지하며 폐기·만료된 행은 유지보수로 제거된다.
+#[sqlx::test(migrations = "./migrations")]
+async fn session_budget_and_pruning(pool: PgPool) -> anyhow::Result<()> {
+    let _handler = fixture(&pool).await?;
+    let uid: i64 = sqlx::query_scalar("SELECT user_id FROM user_credentials")
+        .fetch_one(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    for _ in 0..11 {
+        issue_session(&mut tx, uid).await?;
+    }
+    tx.commit().await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(total, 10);
+    crate::account_directory::prune_expired(&pool).await?;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM user_sessions")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(total, 10);
     Ok(())
 }

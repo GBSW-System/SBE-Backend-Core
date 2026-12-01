@@ -6,11 +6,19 @@ pub(super) fn routes() -> Router<App> {
     Router::new().nest(
         "/api/dorm",
         Router::new()
+            .route("/terms", get(terms))
             .route("/applications", get(mine).post(apply))
             .route("/applications/{id}/withdraw", post(withdraw))
             .route("/admin/applications", get(inbox))
             .route("/admin/applications/{id}/decision", put(decide)),
     )
+}
+/// 학생에게 현재 신청 가능한 학기를 제공한다. 학기 개설은 운영자가 서비스 DB에서 관리한다.
+async fn terms(State(app): State<App>, h: HeaderMap) -> Reply {
+    app.actor(&h, "dormitory.self").await?;
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM dorm_terms WHERE accepting ORDER BY id")
+        .fetch_all(&app.db).await?;
+    Ok(Json(json!({"items":names})))
 }
 /// 사용자가 기숙사에 지원할 학기 식별값이다.
 #[derive(Deserialize)]
@@ -26,13 +34,23 @@ async fn apply(State(app): State<App>, h: HeaderMap, Json(r): Json<Application>)
         return Err(invalid());
     }
     let mut tx = app.db.begin().await?;
-    let row:Option<(i64,String)>=sqlx::query_as("INSERT INTO dorm_applications(user_id,term,request_id) VALUES($1,$2,$3)
-        ON CONFLICT(user_id,request_id) DO UPDATE SET request_id=EXCLUDED.request_id RETURNING id,term")
-        .bind(user).bind(&r.term).bind(key).fetch_optional(&mut *tx).await?;
-    let (id, term) = row.ok_or_else(conflict)?;
-    if term != r.term {
-        return Err(conflict());
-    }
+    let (term_id, accepting): (i64,bool) = sqlx::query_as(
+        "SELECT id,accepting FROM dorm_terms WHERE term_key=dorm_term_key($1) FOR SHARE")
+        .bind(&r.term).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
+    let existing: Option<(i64,i64)> = sqlx::query_as(
+        "SELECT id,term_id FROM dorm_applications WHERE user_id=$1 AND request_id=$2")
+        .bind(user).bind(key).fetch_optional(&mut *tx).await?;
+    let id = match existing {
+        Some((id, old_term)) if old_term == term_id => id,
+        Some(_) => return Err(conflict()),
+        None if !accepting => return Err(invalid()),
+        None => sqlx::query_scalar(
+            "INSERT INTO dorm_applications(user_id,term,term_id,request_id)
+             SELECT $1,name,id,$3 FROM dorm_terms WHERE id=$2
+             ON CONFLICT(user_id,request_id) DO UPDATE SET request_id=EXCLUDED.request_id
+             WHERE dorm_applications.term_id=EXCLUDED.term_id RETURNING id")
+            .bind(user).bind(term_id).bind(key).fetch_optional(&mut *tx).await?.ok_or_else(conflict)?,
+    };
     sqlx::query("INSERT INTO dorm_decisions(application_id,revision,state,actor_id) VALUES($1,1,'APPLIED',$2) ON CONFLICT DO NOTHING")
         .bind(id).bind(user).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -50,10 +68,13 @@ async fn list(app: App, h: HeaderMap, p: Page, admin: bool) -> Reply {
             },
         )
         .await?;
+    let mut tx = app.db.begin().await?;
     let items=sqlx::query_scalar("SELECT jsonb_build_object('id',a.id,'userId',a.user_id,'term',a.term,'state',d.state,'revision',d.revision,'room',d.room)
        FROM dorm_applications a CROSS JOIN LATERAL (SELECT * FROM dorm_decisions WHERE application_id=a.id ORDER BY revision DESC LIMIT 1) d
        WHERE ($1 OR a.user_id=$2) AND a.id>$3 ORDER BY a.id LIMIT 51")
-        .bind(admin).bind(actor.user_id).bind(cursor(&p)?).fetch_all(&app.db).await?;
+        .bind(admin).bind(actor.user_id).bind(cursor(&p)?).fetch_all(&mut *tx).await?;
+    if admin { audit_page(&mut tx, actor.user_id, &h, &items).await?; }
+    tx.commit().await?;
     Ok(listing(items))
 }
 /// 본인의 위임으로 해당 사용자가 제출한 지원 목록을 조회한다.

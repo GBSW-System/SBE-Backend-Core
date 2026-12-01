@@ -103,13 +103,17 @@ impl Database {
 
     /// 조회 종류에 맞는 SQL만 실행한다. 단일 행이 없는 경우 이름과 설정은 None이고 집계 결과는 0이다.
     pub async fn read(&self, query: ReadQuery) -> Result<ReadResult, sqlx::Error> {
+        Self::read_on(&mut *self.pool.acquire().await?, query).await
+    }
+
+    pub async fn read_on(db: &mut sqlx::PgConnection, query: ReadQuery) -> Result<ReadResult, sqlx::Error> {
         match query {
             ReadQuery::ServiceName(code) => {
                 // query_scalar는 결과에서 값 한 개를 읽는다.
                 // bind(code)는 SQL의 $1 자리에 값을 별도로 전달했다.
                 let name = sqlx::query_scalar("SELECT name FROM services WHERE code = $1")
                     .bind(code)
-                    .fetch_optional(&self.pool) // 행이 없을 수 있다.
+                    .fetch_optional(&mut *db) // 행이 없을 수 있다.
                     .await?;
 
                 Ok(ReadResult::ServiceName(name))
@@ -121,7 +125,7 @@ impl Database {
                     "SELECT COUNT(*) FROM enrollments WHERE academic_year = $1 AND status = 'ENROLLED'",
                 )
                 .bind(year)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *db)
                 .await?;
 
                 Ok(ReadResult::EnrolledCount(count))
@@ -135,7 +139,7 @@ impl Database {
                             WHERE id = $1",
                 )
                 .bind(service_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *db)
                 .await?;
 
                 Ok(ReadResult::ServiceConfiguration(row))
@@ -153,7 +157,7 @@ impl Database {
                 )
                 .bind(service_id)
                 .bind(revision)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *db)
                 .await?;
 
                 Ok(ReadResult::ServiceConfiguration(row))
@@ -162,8 +166,20 @@ impl Database {
     }
 
     /// 한 서비스에서 커서보다 작은 번호를 최신순으로 최대 20개 반환한다. 한 행을 더 읽어 다음 페이지의 존재를 판단한다.
+    #[cfg(test)]
     pub async fn list_configuration_revisions(
         &self,
+        service_id: i64,
+        before_revision: Option<i64>,
+    ) -> Result<ConfigurationRevisionPage, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let result = Self::list_configuration_revisions_on(&mut tx, service_id, before_revision).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub async fn list_configuration_revisions_on(
+        db: &mut sqlx::PgConnection,
         service_id: i64,
         before_revision: Option<i64>,
     ) -> Result<ConfigurationRevisionPage, sqlx::Error> {
@@ -179,7 +195,7 @@ impl Database {
         .bind(service_id)
         .bind(before_revision)
         .bind((CONFIGURATION_HISTORY_PAGE_SIZE + 1) as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *db)
         .await?;
 
         // 21번 째 행이 있어야 다음 페이지가 있다. 사용자에게는 20개의 행만 돌려준다.
@@ -226,8 +242,22 @@ impl Database {
     }
 
     /// 기대 리비전이 현재 값과 일치할 때 새 설정과 변경자의 이력을 한 SQL 문으로 저장하고 새 리비전을 반환한다.
+    #[cfg(test)]
     pub async fn update_service_configuration(
         &self,
+        service_id: i64,
+        expected_revision: i64,
+        configuration: Option<&serde_json::Value>,
+        changed_by: i64,
+    ) -> Result<i64, ConfigUpdateError> {
+        let mut tx = self.pool.begin().await?;
+        let result = Self::update_service_configuration_on(&mut tx, service_id, expected_revision, configuration, changed_by).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub async fn update_service_configuration_on(
+        db: &mut sqlx::PgConnection,
         service_id: i64,
         expected_revision: i64,
         configuration: Option<&serde_json::Value>,
@@ -254,7 +284,7 @@ impl Database {
         .bind(expected_revision)
         .bind(configuration)
         .bind(changed_by)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *db)
         .await?;
 
         if let Some(revision) = new_revision {
@@ -267,7 +297,7 @@ impl Database {
             "SELECT configuration_revision FROM services WHERE id = $1",
         )
         .bind(service_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *db)
         .await?;
 
         match current {
@@ -280,6 +310,7 @@ impl Database {
     }
 
     /// 원본 리비전의 값을 새 리비전으로 복사한다. 기대 리비전 충돌과 원본 부재를 서로 다른 오류로 돌려준다.
+    #[cfg(test)]
     pub async fn restore_service_configuration(
         &self,
         service_id: i64,
@@ -288,13 +319,26 @@ impl Database {
         changed_by: i64,
     ) -> Result<i64, ConfigRestoreError> {
         let mut tx = self.pool.begin().await?;
+        let result = Self::restore_service_configuration_on(&mut tx, service_id, expected_revision, source_revision, changed_by).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub async fn restore_service_configuration_on(
+        db: &mut sqlx::PgConnection,
+        service_id: i64,
+        expected_revision: i64,
+        source_revision: i64,
+        changed_by: i64,
+    ) -> Result<i64, ConfigRestoreError> {
+
 
         // 이 서비스의 현재 리비전을 읽고, 트랜잭션이 끝날 때까지 행을 잠근다.
         let current = sqlx::query_scalar::<_, i64>(
             "SELECT configuration_revision FROM services WHERE id = $1 FOR NO KEY UPDATE",
         )
             .bind(service_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *db)
             .await?
             .ok_or(ConfigRestoreError::ServiceNotFound(service_id))?;
 
@@ -314,20 +358,24 @@ impl Database {
             .bind(expected_revision)  // $2: 호출자가 확인한 현재 리비전
             .bind(source_revision)    // $3: 복원할 과거 리비전
             .bind(changed_by)         // $4: 인증된 작업자의 사용자 ID
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *db)
             .await?
             .ok_or(ConfigRestoreError::SourceRevisionNotFound {
                 service_id,
                 revision: source_revision,
             })?;
 
-        tx.commit().await?;
         Ok(revision)
     }
 
     /// 유효한 세션이면 사용자 ID와 해당 서비스에 대한 `action`의 허용 여부를 반환하고, 세션이 없으면 `None`을 반환한다.
-    pub(crate) async fn configuration_access(
-        &self,
+    #[cfg(test)]
+    pub(crate) async fn configuration_access(&self, token_hash: &[u8;32], service_id: i64, action: ConfigurationAction)
+        -> Result<Option<(i64,bool)>, sqlx::Error> {
+        Self::configuration_access_on(&mut *self.pool.acquire().await?, token_hash, service_id, action).await
+    }
+    pub(crate) async fn configuration_access_on(
+        db: &mut sqlx::PgConnection,
         token_hash: &[u8; 32],
         service_id: i64,
         action: ConfigurationAction,
@@ -342,7 +390,7 @@ impl Database {
             .bind(token_hash.as_slice())
             .bind(service_id)
             .bind(action_name)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *db)
             .await
     }
 }

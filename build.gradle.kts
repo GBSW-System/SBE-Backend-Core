@@ -1,6 +1,10 @@
 import com.google.protobuf.gradle.id
 import com.google.protobuf.gradle.proto
 
+buildscript {
+    configurations.classpath { resolutionStrategy.force("org.apache.commons:commons-lang3:3.21.0") }
+}
+
 plugins {
     java
     id("org.springframework.boot") version "4.2.0"
@@ -25,6 +29,7 @@ repositories {
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-security")
+    implementation("com.google.guava:guava:33.7.2-jre")
     implementation("io.grpc:grpc-stub")
     implementation("io.grpc:grpc-protobuf")
     implementation("io.grpc:grpc-services") // 표준 gRPC Health의 Java 클라이언트

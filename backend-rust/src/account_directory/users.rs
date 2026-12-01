@@ -11,11 +11,12 @@ fn summary(r: PgRow) -> UserSummary {
         account_type: r.get("account_type"),
         status: r.get("status"),
         revision: r.get("version"),
+        reset_requested_at: r.get("reset_requested_at"),
     }
 }
 /// 지정된 사용자 ID의 현재 계정 요약을 읽고 없는 계정에는 조회 오류를 반환한다.
 async fn user(conn: &mut PgConnection, target: i64) -> Result<UserSummary, Status> {
-    sqlx::query("SELECT id,name,account_type::text,status::text,version FROM users WHERE id=$1")
+    sqlx::query("SELECT id,name,account_type::text,status::text,version,NULL::bigint AS reset_requested_at FROM users WHERE id=$1")
         .bind(id(target)?)
         .fetch_optional(conn)
         .await
@@ -44,9 +45,10 @@ async fn list(
     if q.query.as_ref().is_some_and(|t| !valid_text(t, 100)) {
         return Err(invalid());
     }
-    let mut items=sqlx::query("SELECT id,name,account_type::text,status::text,version FROM users u WHERE id>$1
+    let mut items=sqlx::query("SELECT id,name,account_type::text,status::text,version,
+        (CASE WHEN $3 THEN (SELECT extract(epoch FROM pr.requested_at)::bigint FROM password_reset_requests pr WHERE pr.user_id=u.id) END) AS reset_requested_at FROM users u WHERE id>$1
       AND ($2::text IS NULL OR strpos(lower(name COLLATE \"C\"),lower($2 COLLATE \"C\"))>0)
-      AND (NOT $3 OR EXISTS(SELECT FROM password_reset_requests pr WHERE pr.user_id=u.id)) ORDER BY id LIMIT 21")
+      AND (NOT $3 OR EXISTS(SELECT FROM password_reset_requests pr WHERE pr.user_id=u.id AND pr.dismissed_at IS NULL AND pr.requested_at>statement_timestamp()-interval '24 hours')) ORDER BY id LIMIT 21")
        .bind(after(q.after_id)?).bind(q.query).bind(resets).fetch_all(&mut *s.tx).await.map_err(db_err)?
        .into_iter().map(summary).collect();
     let next_after_id = page(&mut items, |r| r.id);
@@ -99,7 +101,7 @@ pub(super) async fn update_user(
     let updated=sqlx::query("UPDATE users SET name=coalesce($3,name),status=coalesce($4::text::users_status_type,status),
         stopped_at=CASE WHEN $4='STOPPED' THEN coalesce(stopped_at,statement_timestamp()) WHEN $4 IS NOT NULL THEN NULL ELSE stopped_at END,
         stopped_cause=CASE WHEN $4 IS NOT NULL AND $4!='STOPPED' THEN NULL ELSE stopped_cause END,version=version+1
-        WHERE id=$1 AND version=$2 RETURNING id,name,account_type::text,status::text,version")
+        WHERE id=$1 AND version=$2 RETURNING id,name,account_type::text,status::text,version,NULL::bigint AS reset_requested_at")
         .bind(target).bind(rev).bind(q.name).bind(&q.status).fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(summary).ok_or_else(conflict)?;
     if status_changed {
         sqlx::query("DELETE FROM account_tickets WHERE user_id=$1")
@@ -107,20 +109,19 @@ pub(super) async fn update_user(
             .execute(&mut *s.tx)
             .await
             .map_err(db_err)?;
-        sqlx::query("UPDATE user_sessions SET revoked_at=statement_timestamp() WHERE user_id=$1 AND revoked_at IS NULL").bind(target).execute(&mut *s.tx).await.map_err(db_err)?;
+        sqlx::query("UPDATE user_sessions SET revoked_at=statement_timestamp() WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>statement_timestamp()").bind(target).execute(&mut *s.tx).await.map_err(db_err)?;
     }
-    history(
-        &mut s.tx,
-        s.actor,
-        target,
-        if status_changed {
-            "STATUS_CHANGED"
-        } else {
-            "UPDATED"
-        },
-    )
-    .await?;
-    s.log("EDIT", "account.updated", "user", target).await?;
+    if status_changed {
+        let data = serde_json::json!({"previousStatus":prev.status,"newStatus":updated.status,"revision":updated.revision});
+        sqlx::query("INSERT INTO user_history(user_id,actor_user_id,event_type,data) VALUES($1,$2,'STATUS_CHANGED',$3)")
+            .bind(target).bind(s.actor).bind(&data).execute(&mut *s.tx).await.map_err(db_err)?;
+        sqlx::query("INSERT INTO audit_logs(request_id,actor_type,actor_user_id,event_type,action,resource_type,resource_id,result,data)
+            VALUES($1,'USER',$2,'EDIT','account.status_changed','user',$3,'SUCCESS',$4)")
+            .bind(s.request_id.to_string()).bind(s.actor).bind(target.to_string()).bind(data).execute(&mut *s.tx).await.map_err(db_err)?;
+    } else {
+        history(&mut s.tx, s.actor, target, "UPDATED").await?;
+        s.log("EDIT", "account.updated", "user", target).await?;
+    }
     s.finish(updated).await
 }
 /// 로그인 사용자의 만료·폐기되지 않은 세션을 페이지로 읽고 토큰 해시를 비교해 현재 세션을 표시한다.
@@ -129,8 +130,8 @@ pub(super) async fn list_sessions(
     req: Request<SessionPageRequest>,
 ) -> Result<Response<SessionPage>, Status> {
     let mut s = d.session(&req, None, false).await?;
-    let mut items=sqlx::query("SELECT id,extract(epoch FROM created_at)::bigint AS created,extract(epoch FROM expires_at)::bigint AS expires,token_hash=$3 AS current FROM user_sessions
-      WHERE user_id=$1 AND id>$2 AND revoked_at IS NULL AND expires_at>statement_timestamp() ORDER BY id LIMIT 21")
+    let mut items=sqlx::query("SELECT public_id AS id,extract(epoch FROM created_at)::bigint AS created,extract(epoch FROM expires_at)::bigint AS expires,token_hash=$3 AS current FROM user_sessions
+      WHERE user_id=$1 AND public_id>$2 AND revoked_at IS NULL AND expires_at>statement_timestamp() ORDER BY public_id LIMIT 21")
        .bind(s.actor).bind(after(req.get_ref().after_id)?).bind(s.hash.as_slice()).fetch_all(&mut *s.tx).await.map_err(db_err)?
        .into_iter().map(|r|SessionSummary{id:r.get("id"),created_at:r.get("created"),expires_at:r.get("expires"),current:r.get("current")}).collect();
     let next_after_id = page(&mut items, |r| r.id);
@@ -156,12 +157,14 @@ pub(super) async fn revoke_sessions(
         user(&mut s.tx, target).await?;
         guard_privileged(&mut s.tx, s.actor, target).await?;
     }
-    let n=sqlx::query("UPDATE user_sessions SET revoked_at=coalesce(revoked_at,statement_timestamp()) WHERE user_id=$1 AND ($2::bigint IS NULL OR id=$2)")
+    let n=sqlx::query("UPDATE user_sessions SET revoked_at=statement_timestamp() WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>statement_timestamp() AND ($2::bigint IS NULL OR public_id=$2)")
         .bind(target).bind(session).execute(&mut *s.tx).await.map_err(db_err)?.rows_affected();
     if session.is_some() && n == 0 {
         return Err(missing());
     }
-    s.log("SECURITY", "session.revoked", "user", target).await?;
+    if n > 0 {
+        s.log("SECURITY", "session.revoked", "user", target).await?;
+    }
     s.finish(()).await
 }
 /// 저장된 테마·언어·시간대·알림 여부 및 리비전을 환경설정 메시지로 변환한다.
@@ -237,6 +240,7 @@ pub(super) async fn update_preferences(
 fn private(r: PgRow) -> PrivateProfile {
     PrivateProfile {
         school_email: r.get("school_email"),
+        pending_school_email: r.get("pending_school_email"),
         phone_number: r.get("phone_number"),
         birth_date: r.get("birth_date"),
         revision: r.get("revision"),
@@ -251,7 +255,7 @@ pub(super) async fn get_private_profile(
     let mut s = d.session(&req, target.map(|_| PRIVATE), false).await?;
     let target = id(target.unwrap_or(s.actor))?;
     user(&mut s.tx, target).await?;
-    let p=sqlx::query("SELECT school_email,phone_number,birth_date::text,revision FROM user_private_profiles WHERE user_id=$1")
+    let p=sqlx::query("SELECT pending_school_email,school_email,phone_number,birth_date::text,revision FROM user_private_profiles WHERE user_id=$1")
         .bind(target).fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(private).unwrap_or_default();
     s.log("ACCESS", "private_profile.read", "private_profile", target)
         .await?;
@@ -299,10 +303,11 @@ pub(super) async fn update_private_profile(
         .execute(&mut *s.tx)
         .await
         .map_err(db_err)?;
-    let item=sqlx::query("UPDATE user_private_profiles SET school_email=CASE WHEN $3::text IS NULL THEN school_email ELSE nullif($3,'') END,
+    let item=sqlx::query("UPDATE user_private_profiles SET school_email=CASE WHEN $3::text IS NULL OR NOT $6 THEN school_email ELSE nullif($3,'') END,
+        pending_school_email=CASE WHEN $3::text IS NULL THEN pending_school_email WHEN $6 THEN NULL ELSE nullif($3,'') END,
         phone_number=CASE WHEN $4::text IS NULL THEN phone_number ELSE nullif($4,'') END,
         birth_date=CASE WHEN $5::text IS NULL THEN birth_date ELSE nullif($5,'')::date END,revision=revision+1 WHERE user_id=$1 AND revision=$2
-        RETURNING school_email,phone_number,birth_date::text,revision").bind(target).bind(rev).bind(q.school_email).bind(q.phone_number).bind(q.birth_date)
+        RETURNING pending_school_email,school_email,phone_number,birth_date::text,revision").bind(target).bind(rev).bind(q.school_email).bind(q.phone_number).bind(q.birth_date).bind(q.user_id.is_some())
         .fetch_optional(&mut *s.tx).await.map_err(db_err)?.map(private).ok_or_else(conflict)?;
     s.log("EDIT", "private_profile.updated", "private_profile", target)
         .await?;
@@ -319,8 +324,10 @@ pub(super) async fn user_history(
     let q = req.into_inner();
     let target = id(q.user_id.unwrap_or(s.actor))?;
     user(&mut s.tx, target).await?;
-    let mut items=sqlx::query("SELECT id,event_type::text,actor_user_id,extract(epoch FROM created_at)::bigint AS recorded FROM user_history WHERE user_id=$1 AND id>$2 ORDER BY id LIMIT 21")
-        .bind(target).bind(after(q.after_id)?).fetch_all(&mut *s.tx).await.map_err(db_err)?.into_iter().map(|r|HistoryEntry{id:r.get("id"),event_type:r.get("event_type"),actor_user_id:r.get("actor_user_id"),recorded_at:r.get("recorded")}).collect();
+    let mut items=sqlx::query("SELECT user_sequence AS id,event_type::text,actor_user_id,extract(epoch FROM created_at)::bigint AS recorded,CASE WHEN event_type='STATUS_CHANGED' AND data->>'previousStatus' IN ('PENDING','ACTIVE','INACTIVE','STOPPED') THEN data->>'previousStatus' END AS old_status,
+        CASE WHEN event_type='STATUS_CHANGED' AND data->>'newStatus' IN ('PENDING','ACTIVE','INACTIVE','STOPPED') THEN data->>'newStatus' END AS new_status,
+        CASE WHEN event_type='STATUS_CHANGED' AND pg_input_is_valid(data->>'revision','bigint') THEN (data->>'revision')::bigint END AS revision FROM user_history WHERE user_id=$1 AND user_sequence>$2 ORDER BY user_sequence LIMIT 21")
+        .bind(target).bind(after(q.after_id)?).fetch_all(&mut *s.tx).await.map_err(db_err)?.into_iter().map(|r|HistoryEntry{id:r.get("id"),event_type:r.get("event_type"),actor_user_id:r.get("actor_user_id"),recorded_at:r.get("recorded"),previous_status:r.get("old_status"),new_status:r.get("new_status"),revision:r.get("revision")}).collect();
     let next_after_id = page(&mut items, |r| r.id);
     s.finish(HistoryPage {
         items,

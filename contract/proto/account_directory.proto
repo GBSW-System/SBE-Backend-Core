@@ -8,6 +8,7 @@ service AccountDirectory {
   rpc IssueTicket(IssueTicketRequest) returns (IssuedTicket);
   rpc RedeemTicket(RedeemTicketRequest) returns (google.protobuf.Empty);
   rpc RequestPasswordReset(ResetRequest) returns (google.protobuf.Empty);
+  rpc DismissResetRequest(UserTarget) returns (google.protobuf.Empty);
   rpc ListResetRequests(PageRequest) returns (UserPage);
   rpc ChangePassword(PasswordChange) returns (google.protobuf.Empty);
   rpc GetUser(UserTarget) returns (UserSummary);
@@ -39,7 +40,7 @@ message UserTarget { optional int64 user_id=1; }
 message PageRequest { optional int64 after_id=1; optional string query=2; }
 message UserPageRequest { optional int64 user_id=1; optional int64 after_id=2; }
 message UserChange { int64 user_id=1; optional int64 expected_revision=2; optional string name=3; optional string status=4; }
-message UserSummary { int64 id=1; string name=2; string account_type=3; string status=4; int64 revision=5; }
+message UserSummary { int64 id=1; string name=2; string account_type=3; string status=4; int64 revision=5; optional int64 reset_requested_at=6; }
 message UserPage { repeated UserSummary items=1; optional int64 next_after_id=2; }
 message SessionPageRequest { optional int64 after_id=1; }
 message SessionSummary { int64 id=1; int64 created_at=2; int64 expires_at=3; bool current=4; }
@@ -47,7 +48,7 @@ message SessionPage { repeated SessionSummary items=1; optional int64 next_after
 message RevokeRequest { optional int64 user_id=1; optional int64 session_id=2; }
 message Preferences { string theme=1; string language=2; string timezone=3; bool notifications=4; bool email_notifications=5; int64 revision=6; }
 message PreferenceChange { optional int64 expected_revision=1; optional string theme=2; optional string language=3; optional string timezone=4; optional bool notifications=5; optional bool email_notifications=6; }
-message PrivateProfile { optional string school_email=1; optional string phone_number=2; optional string birth_date=3; int64 revision=4; }
+message PrivateProfile { optional string school_email=1; optional string phone_number=2; optional string birth_date=3; int64 revision=4; optional string pending_school_email=5; }
 message PrivateChange { optional int64 user_id=1; optional int64 expected_revision=2; optional string school_email=3; optional string phone_number=4; optional string birth_date=5; }
 message CatalogQuery { CatalogKind kind=1; optional int64 after_id=2; }
 message ServicePermissionsQuery { int64 service_id=1; optional int64 after_id=2; }
@@ -59,5 +60,5 @@ message RoleBinding { int64 role_id=1; int64 permission_id=2; optional int64 exp
 message RolePageRequest { int64 role_id=1; optional int64 after_id=2; }
 message EffectivePermission { int64 id=1; string code=2; optional int64 service_id=3; string effect=4; string source=5; optional int64 expires_at=6; }
 message EffectivePage { repeated EffectivePermission items=1; optional int64 next_after_id=2; }
-message HistoryEntry { int64 id=1; string event_type=2; optional int64 actor_user_id=3; int64 recorded_at=4; }
+message HistoryEntry { int64 id=1; string event_type=2; optional int64 actor_user_id=3; int64 recorded_at=4; optional string previous_status=5; optional string new_status=6; optional int64 revision=7; }
 message HistoryPage { repeated HistoryEntry items=1; optional int64 next_after_id=2; }

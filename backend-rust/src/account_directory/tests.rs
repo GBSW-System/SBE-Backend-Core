@@ -106,6 +106,31 @@ async fn ticket_purpose_single_use_reset_and_session_revocation(
         .into_inner();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, 13);
+    assert!(page.items[0].reset_requested_at.is_some());
+    d.dismiss_reset_request(request(ADMIN, UserTarget { user_id: Some(13) }))
+        .await?;
+    assert!(
+        d.list_reset_requests(request(ADMIN, PageRequest::default()))
+            .await?
+            .into_inner()
+            .items
+            .is_empty()
+    );
+    sqlx::query("UPDATE password_reset_requests SET requested_at=now()-interval '25 hours'")
+        .execute(&pool)
+        .await?;
+    d.request_password_reset(Request::new(ResetRequest {
+        login_id: "new-student".into(),
+    }))
+    .await?;
+    assert_eq!(
+        d.list_reset_requests(request(ADMIN, PageRequest::default()))
+            .await?
+            .into_inner()
+            .items
+            .len(),
+        1
+    );
     let r = d
         .issue_ticket(request(
             ADMIN,
@@ -144,6 +169,25 @@ async fn ticket_purpose_single_use_reset_and_session_revocation(
             .code(),
         Code::Unauthenticated
     );
+    let issuer_link:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM audit_logs done JOIN audit_logs issued ON issued.data->>'ticketId'=done.data->>'ticketId'
+        WHERE done.action='password.reset' AND done.actor_type='ANONYMOUS' AND done.actor_user_id IS NULL AND done.data->>'issuerUserId'='11' AND issued.action='password.reset_issued')")
+        .fetch_one(&pool).await?;
+    assert!(issuer_link);
+    sqlx::query("UPDATE password_change_attempts SET attempts=5 WHERE user_id=13")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        d.change_password(change("classroom-testing-passphrase"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    sqlx::query(
+        "UPDATE password_change_attempts SET expires_at=now()-interval '1 second' WHERE user_id=13",
+    )
+    .execute(&pool)
+    .await?;
     d.change_password(change("classroom-testing-passphrase"))
         .await?;
     let pwd: String =
@@ -234,6 +278,44 @@ async fn preferences_private_scope_audit_and_account_revision(pool: PgPool) -> a
         .await?
         .into_inner();
     assert_eq!(private.revision, 1);
+    sqlx::query(
+        "INSERT INTO user_private_profiles(user_id,school_email) VALUES(11,'owner@example.edu')",
+    )
+    .execute(&pool)
+    .await?;
+    let pending = d
+        .update_private_profile(request(
+            USER,
+            PrivateChange {
+                expected_revision: Some(1),
+                school_email: Some("owner@example.edu".into()),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner();
+    assert!(pending.school_email.is_none());
+    assert_eq!(
+        pending.pending_school_email.as_deref(),
+        Some("owner@example.edu")
+    );
+    let approved = d
+        .update_private_profile(request(
+            ADMIN,
+            PrivateChange {
+                user_id: Some(12),
+                expected_revision: Some(2),
+                school_email: Some("student@example.edu".into()),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(
+        approved.school_email.as_deref(),
+        Some("student@example.edu")
+    );
+    assert!(approved.pending_school_email.is_none());
     let other = UserTarget { user_id: Some(12) };
     assert_eq!(
         d.get_private_profile(request(USER, other))
@@ -287,6 +369,9 @@ async fn preferences_private_scope_audit_and_account_revision(pool: PgPool) -> a
         .await?
         .into_inner();
     assert_eq!(h.items[0].event_type, "STATUS_CHANGED");
+    assert_eq!(h.items[0].previous_status.as_deref(), Some("ACTIVE"));
+    assert_eq!(h.items[0].new_status.as_deref(), Some("STOPPED"));
+    assert_eq!(h.items[0].revision, Some(1));
     Ok(())
 }
 /// 서비스별 권한을 커서로 조회해도 전역 권한이나 다른 서비스의 권한이 섞이지 않는지 확인한다.
@@ -483,9 +568,10 @@ async fn directory_managers_cannot_reset_privileged_accounts_and_members_only_re
             .code(),
         Code::PermissionDenied
     );
-    let admin_session: i64 = sqlx::query_scalar("SELECT id FROM user_sessions WHERE user_id=11")
-        .fetch_one(&pool)
-        .await?;
+    let admin_session: i64 =
+        sqlx::query_scalar("SELECT public_id FROM user_sessions WHERE user_id=11")
+            .fetch_one(&pool)
+            .await?;
     assert_eq!(
         d.revoke_sessions(request(
             USER,

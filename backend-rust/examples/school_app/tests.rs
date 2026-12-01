@@ -3,7 +3,6 @@
 use super::*;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
-use chrono::NaiveDate;
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -42,7 +41,7 @@ fn service_state(pool: &PgPool, core: &MockServer, service: &str) -> Result<App>
     Ok(App {
         db: pool.clone(),
         client: Client::builder().timeout(Duration::from_secs(3)).build()?,
-        resolve: core_url::core_api_base(&core.uri())?
+        resolve: core_url::core_api_base_with_policy(&core.uri(), true)?
             .join("service-account/delegations/resolve")?,
         service_token: service.into(),
     })
@@ -92,7 +91,7 @@ async fn call(
 async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<()> {
     let core = MockServer::start().await;
     let dates: Vec<_> = (0..7)
-        .map(|n| NaiveDate::from_ymd_opt(2024, 3, 4).unwrap() + Days::days(n))
+        .map(|n| time::macros::date!(2024-03-04) + Days::days(n))
         .collect();
     let days:Vec<_>=dates.iter().enumerate().map(|(i,date)|json!({"date":date,"classId":match i {0|1=>Some(10),2..=4=>Some(20),_=>None}})).collect();
     authorize(
@@ -218,6 +217,8 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     .await?;
     assert_eq!(queued["items"].as_array().unwrap().len(), 1);
     assert_eq!(queued["items"][0]["sourceCode"], "print(4)");
+    let (reader, viewed): (i64,Vec<i64>)=sqlx::query_as("SELECT actor_id,viewed_ids FROM admin_read_audit ORDER BY id DESC LIMIT 1").fetch_one(&pool).await?;
+    assert_eq!((reader,viewed),(9,vec![id]));
     let result = format!("/api/oj/admin/submissions/{id}/result");
     let grade = json!({"expectedRevision":1,"verdict":"ACCEPTED","score":100});
     call(
@@ -276,12 +277,104 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
             .await?,
         2
     );
+    sqlx::query("INSERT INTO oj_submissions(user_id,request_id,problem_code,problem_revision,language,source_code)
+        SELECT 7,gen_random_uuid(),'add',1,'python','pass' FROM generate_series(1,32)").execute(&pool).await?;
+    call(&app,Method::POST,"/api/oj/submissions",STUDENT,Some(json!({"problemCode":"add","language":"python","sourceCode":"pass"})),
+        Some(Uuid::new_v4()),StatusCode::TOO_MANY_REQUESTS).await?;
+    Ok(())
+}
+
+/// 기존 제출의 숫자 커서를 이어서 읽고, 같은 사용자의 제출을 차례마다 한 건씩 제공한다.
+#[sqlx::test(migrations = false)]
+async fn oj_judge_queue_preserves_turns_and_legacy_cursors(pool: PgPool) -> Result<()> {
+    sqlx::raw_sql(include_str!("../oj_migrations/0001_submissions.sql"))
+        .execute(&pool)
+        .await?;
+    sqlx::raw_sql("INSERT INTO oj_problems VALUES('sum',1,'Sum',true,9,now());
+        INSERT INTO oj_submissions(user_id,request_id,problem_code,problem_revision,language,source_code)
+        SELECT CASE WHEN n<=32 THEN 7 ELSE 8 END,gen_random_uuid(),'sum',1,'python','answer'
+        FROM generate_series(1,56)n ORDER BY n;
+        INSERT INTO oj_results(submission_id,revision,verdict,actor_id) SELECT id,1,'QUEUED',user_id FROM oj_submissions;")
+        .execute(&pool).await?;
+    sqlx::raw_sql(include_str!(
+        "../oj_migrations/0002_submission_limits_and_access.sql"
+    ))
+    .execute(&pool)
+    .await?;
+    let core = MockServer::start().await;
+    authorize(
+        &core,
+        "oj",
+        json!({"scope":"oj.manage","token":ADMIN}),
+        json!({"userId":9}),
+    )
+    .await;
+    let app = submissions::routes().with_state(service_state(&pool, &core, "oj")?);
+    let url = "/api/oj/admin/submissions";
+    let page = call(&app, Method::GET, url, ADMIN, None, None, StatusCode::OK).await?;
+    let first: Vec<i64> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(&first[..6], &[1, 33, 2, 34, 3, 35]);
+    assert_eq!(first.len(), 50);
+    assert_eq!(page["hasMore"], true);
+    let next = page["nextCursor"].as_i64().unwrap();
+    assert!(next > 56);
+    let legacy = call(
+        &app,
+        Method::GET,
+        &format!("{url}?after=1"),
+        ADMIN,
+        None,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let legacy_items = legacy["items"].as_array().unwrap();
+    assert_eq!(legacy_items[0]["id"], 33);
+    assert!(legacy_items.iter().all(|r| r["id"] != 1));
+    // 직전 페이지의 마지막 항목이 채점돼도 위치는 남고, 새 학생은 이미 반환한 페이지 뒤에 합류한다.
+    sqlx::query("INSERT INTO oj_results(submission_id,revision,verdict,score,actor_id) VALUES($1,2,'ACCEPTED',100,9)")
+        .bind(*first.last().unwrap()).execute(&pool).await?;
+    sqlx::raw_sql("WITH inserted AS (
+        INSERT INTO oj_submissions(user_id,request_id,problem_code,problem_revision,language,source_code)
+        VALUES(11,gen_random_uuid(),'sum',1,'java','answer') RETURNING id)
+        INSERT INTO oj_results(submission_id,revision,verdict,actor_id) SELECT id,1,'QUEUED',11 FROM inserted;")
+        .execute(&pool).await?;
+    let path = format!("{url}?after={next}");
+    let page = call(&app, Method::GET, &path, ADMIN, None, None, StatusCode::OK).await?;
+    let rest: Vec<i64> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(rest.len(), 7);
+    assert!(rest.iter().all(|id| !first.contains(id)));
+    assert!(rest.contains(&57));
+    assert_eq!(
+        page,
+        call(&app, Method::GET, &path, ADMIN, None, None, StatusCode::OK).await?
+    );
+    let path = format!("{url}?after={}", legacy["nextCursor"].as_i64().unwrap());
+    let resumed = call(&app, Method::GET, &path, ADMIN, None, None, StatusCode::OK).await?;
+    assert!(
+        resumed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != 1)
+    );
     Ok(())
 }
 
 /// 기숙사 지원 재요청과 다른 학생의 신청 철회, 오래된 리비전의 상태 변경을 구분해 처리하는지 확인한다.
 #[sqlx::test(migrations = "./examples/dormitory_migrations")]
 async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Result<()> {
+    sqlx::query("INSERT INTO dorm_terms(name,accepting) VALUES ('2024 spring', true)").execute(&pool).await?;
     let core = MockServer::start().await;
     for (token, id) in [(STUDENT, 7), (OTHER, 8)] {
         authorize(
@@ -293,6 +386,7 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
         .await;
     }
     deny(&core, "dormitory", STUDENT, "dormitory.manage").await;
+    authorize(&core,"dormitory",json!({"scope":"dormitory.manage","token":ADMIN}),json!({"userId":9})).await;
     let app = applications::routes().with_state(service_state(&pool, &core, "dormitory")?);
     let path = "/api/dorm/applications";
     let key = Uuid::new_v4();
@@ -338,6 +432,11 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
         StatusCode::FORBIDDEN,
     )
     .await?;
+    call(&app,Method::GET,"/api/dorm/admin/applications",ADMIN,None,None,StatusCode::OK).await?;
+    let (reader,viewed):(i64, Vec<i64>)=sqlx::query_as("SELECT actor_id,viewed_ids FROM admin_read_audit").fetch_one(&pool).await?;
+    assert_eq!((reader,viewed),(9,vec![first["id"].as_i64().unwrap()]));
+    call(&app,Method::POST,path,STUDENT,Some(json!({"term":" 2024   SPRING "})),Some(Uuid::new_v4()),StatusCode::CONFLICT).await?;
+    call(&app,Method::POST,path,STUDENT,Some(json!({"term":"closed"})),Some(Uuid::new_v4()),StatusCode::BAD_REQUEST).await?;
     let withdraw = format!("{path}/{}/withdraw", first["id"]);
     let revision = || Some(json!({"expectedRevision":1}));
     call(

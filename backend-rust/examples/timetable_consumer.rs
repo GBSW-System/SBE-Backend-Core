@@ -28,18 +28,30 @@ struct Delivery {
 struct Placement {
     student_id: i64,
     academic_year: i32,
-    class_id: i64,
+    class_id: Option<i64>,
     revision: i64,
 }
 
 /// 지원하는 반 이동 이벤트인지 검사하고 이벤트 ID와 학급 배정을 같은 트랜잭션에 쓴다. 중복 이벤트와 더 오래된 배정은 건너뛴다.
 async fn apply(pool: &PgPool, delivery: &Delivery) -> Result<()> {
     ensure!(
-        delivery.event_type == "academic.student.class_changed" && delivery.event_version == 1,
+        delivery.event_type == "academic.student.class_changed"
+            && matches!(delivery.event_version, 1 | 2),
         "지원하지 않는 시간표 이벤트입니다."
     );
     let event_id = delivery.event_id.context("이벤트 ID가 필요합니다.")?;
     let p = serde_json::from_value::<Placement>(delivery.payload.clone())?;
+    ensure!(
+        p.student_id > 0
+            && p.revision > 0
+            && (1..=9999).contains(&p.academic_year)
+            && match delivery.event_version {
+                1 => p.class_id.is_some_and(|id| id > 0),
+                2 => p.class_id.is_none(),
+                _ => false,
+            },
+        "유효하지 않은 학급 변경입니다."
+    );
     let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO received_class_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING",
@@ -53,8 +65,9 @@ async fn apply(pool: &PgPool, delivery: &Delivery) -> Result<()> {
         sqlx::query(
             "INSERT INTO timetable_placements (student_id, academic_year, class_id, revision)
                      VALUES ($1,$2,$3,$4) ON CONFLICT (student_id,academic_year)
-                     DO UPDATE SET class_id=EXCLUDED.class_id, revision=EXCLUDED.revision
-                     WHERE timetable_placements.revision < EXCLUDED.revision",
+                     DO UPDATE SET class_id=EXCLUDED.class_id, revision=EXCLUDED.revision, needs_reconciliation=false
+                     WHERE timetable_placements.revision < EXCLUDED.revision OR
+                       (timetable_placements.needs_reconciliation AND timetable_placements.revision=EXCLUDED.revision)",
         )
         .bind(p.student_id)
         .bind(p.academic_year)
@@ -166,6 +179,19 @@ mod tests {
             .fetch_one(&pool)
             .await?;
         assert_eq!(count, 2);
+        let mut removal = event(4, 12);
+        removal.event_version = 2;
+        removal.payload["class_id"] = serde_json::Value::Null;
+        apply(&pool, &removal).await?;
+        apply(&pool, &event(3, 13)).await?;
+        assert_eq!(
+            sqlx::query_as::<_, (i64, Option<i64>)>(
+                "SELECT revision,class_id FROM timetable_placements"
+            )
+            .fetch_one(&pool)
+            .await?,
+            (4, None)
+        );
         Ok(())
     }
 }

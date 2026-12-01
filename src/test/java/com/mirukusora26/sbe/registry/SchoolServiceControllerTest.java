@@ -56,7 +56,7 @@ class SchoolServiceControllerTest {
      */
     @Test
     void malformedRevisionNeverReachesRust() throws Exception {
-        mvc.perform(put("/admin/services/7/status").contentType(MediaType.APPLICATION_JSON)
+        mvc.perform(put("/admin/services/7/status").header("Authorization", "Bearer test").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"active\":true,\"expectedRevision\":9223372036854775808}"))
                 .andExpect(status().isBadRequest());
         verifyNoInteractions(client);

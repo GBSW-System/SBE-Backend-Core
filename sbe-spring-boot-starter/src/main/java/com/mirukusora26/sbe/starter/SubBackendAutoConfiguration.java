@@ -130,7 +130,8 @@ public final class SubBackendAutoConfiguration {
     CoreApiClient subBackendCoreClient(RestClient.Builder builder, CoreSettings settings, Environment environment) {
         // 토큰은 표현식으로 평가하지 않고 읽는다. 설정 레코드의 문자열 출력에도 포함되지 않는다.
         String token = environment.getRequiredProperty("sbe.core.service-token");
-        return new CoreApiClient(builder, settings.baseUrl(), token, settings.connectTimeout(), settings.readTimeout());
+        return new CoreApiClient(builder, settings.baseUrl(), token, settings.connectTimeout(), settings.readTimeout(),
+                environment.getProperty("sbe.core.allow-loopback-http", Boolean.class, false));
     }
 
     /**

@@ -5,7 +5,7 @@
 mod core_url;
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool};
@@ -18,7 +18,8 @@ use uuid::Uuid;
 struct Snapshot {
     snapshot_id: Uuid,
     change_cursor: i64,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
 }
 /// 학적 행과 다음 커서, 뒤에 더 읽을 페이지가 있는지를 나타내는 응답이다.
 #[derive(Deserialize)]
@@ -113,7 +114,7 @@ async fn clear(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("DELETE FROM timetable_roster_rows")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE timetable_roster_checkpoint SET snapshot_id=NULL,snapshot_expires_at=NULL,watermark=0,page_cursor=0,published=false WHERE singleton").execute(tx).await?;
+    sqlx::query("UPDATE timetable_roster_checkpoint SET verified_until=NULL,snapshot_id=NULL,snapshot_expires_at=NULL,watermark=0,page_cursor=0,published=false WHERE singleton").execute(tx).await?;
     Ok(())
 }
 /// 동기화 루프에 다음 페이지 진행, 현재까지 완료, 스냅샷 재발급 또는 권한 거부를 알린다.
@@ -202,8 +203,14 @@ async fn step(pool: &PgPool, feed: &Feed) -> Result<Step> {
                         && page.entries.len() <= 100,
                     "유효하지 않은 페이지 커서입니다."
                 );
+                sqlx::query("UPDATE timetable_roster_checkpoint SET verified_until=LEAST(snapshot_expires_at,statement_timestamp()+interval '90 seconds') WHERE singleton").execute(&mut *tx).await?;
                 apply_entries(&mut tx, !point.published, page.entries).await?;
                 if !point.published && !page.has_more {
+                    // 예전 버전이 보관한 배정은 완성된 승인 범위 스냅샷으로만 복구한다.
+                    sqlx::query("UPDATE timetable_placements p SET class_id=r.class_id, revision=r.revision, needs_reconciliation=false
+                        FROM timetable_roster_stage r WHERE p.needs_reconciliation AND p.student_id=r.student_id
+                        AND p.academic_year=r.academic_year AND p.revision<=r.revision")
+                        .execute(&mut *tx).await?;
                     sqlx::query("DELETE FROM timetable_roster_rows")
                         .execute(&mut *tx)
                         .await?;
@@ -353,7 +360,7 @@ mod tests {
     /// 격리된 모의 HTTP 서버를 대상으로 동작할 명단 클라이언트를 구성한다.
     fn mock_feed(server: &MockServer) -> Feed {
         Feed {
-            base: core_url::core_api_base(&server.uri()).unwrap(),
+            base: core_url::core_api_base_with_policy(&server.uri(), true).unwrap(),
             token: "fixture".into(),
             client: Client::new(),
         }
@@ -395,7 +402,7 @@ mod tests {
             .and(header("Authorization", "Bearer fixture"))
             .respond_with(
                 ResponseTemplate::new(201).set_body_json(json!({"snapshotId":id,"changeCursor":90,
-                "expiresAt":Utc::now()+chrono::Duration::hours(1)})),
+                "expiresAt":(OffsetDateTime::now_utc()+time::Duration::hours(1)).format(&time::format_description::well_known::Rfc3339).unwrap()})),
             )
             .expect(1)
             .mount(&server)
@@ -494,6 +501,23 @@ mod tests {
                 .await?,
             0
         );
+        Ok(())
+    }
+    /// 코어를 재확인하지 못하면 스냅샷 자체가 남아 있어도 로컬 열람 기한에서 닫힌다.
+    #[sqlx::test(migrations = "./examples/timetable_migrations")]
+    async fn local_reads_require_recent_verification(pool: PgPool) -> Result<()> {
+        sqlx::query("UPDATE timetable_roster_checkpoint SET snapshot_id=$1,snapshot_expires_at=now()+interval '4 minutes',verified_until=now()-interval '1 second',published=true")
+            .bind(Uuid::new_v4()).execute(&pool).await?;
+        sqlx::query("INSERT INTO timetable_roster_rows VALUES(1,1,2,2026,7,4,'ENROLLED')")
+            .execute(&pool)
+            .await?;
+        assert_eq!(count(&pool).await?, 0);
+        sqlx::query(
+            "UPDATE timetable_roster_checkpoint SET verified_until=now()+interval '90 seconds'",
+        )
+        .execute(&pool)
+        .await?;
+        assert_eq!(count(&pool).await?, 1);
         Ok(())
     }
 }

@@ -4,6 +4,12 @@
 
 Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 95개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
 
+실행 환경은 패치된 JDK 25.0.5 이상과 PostgreSQL 18.7 이상을 사용합니다. 코어는 마이그레이션 전에 실제 DB 서버 버전을 확인합니다. 기존 5432 서버를 사용하는 경우 먼저 데이터 백업과 DB의 마이너 버전 업데이트를 완료하세요.
+
+Java → Rust의 기본 전송은 서버 인증 TLS입니다. `./run.sh`는 로컬 전용 인증서를 생성해 게이트웨이가 신뢰하도록 설정합니다. 별도 배포에서는 Rust에 `SBE_GRPC_TLS_CERT_FILE`·`SBE_GRPC_TLS_KEY_FILE`, Java와 CLI에 `SBE_GRPC_TLS_CA_FILE`을 지정하세요. 외부 HTTP API는 HTTPS로 공개합니다. 개발 게이트웨이의 기본 수신 주소는 `127.0.0.1`입니다.
+
+게이트웨이의 쓰기 본문은 128 KiB, 학사 일괄 미리보기는 512 KiB까지 허용합니다. 초과하면 HTTP 413을 반환합니다. 서비스 설정 JSON은 64 KiB까지이며, 서비스별 16 MiB 이력 예산에는 중복을 제거한 본문 바이트와 리비전당 128바이트가 포함됩니다. 예산을 다 쓰면 HTTP 429가 반환되며 기존 리비전은 유지됩니다.
+
 ## 목차
 
 1. [Java 빠른 시작 · 공통 Starter와 위임 검증](#java) · [급식·시간표 API 입력과 반환값](#subservices)
@@ -63,7 +69,7 @@ class ServiceConfig {
 | 학생 본인의 주간 시간표 | `requireTimetableWeek(authorization, monday)`가 돌려준 날짜별 학급으로 데이터를 조회합니다. 주중 반 이동이 있으면 해당 날짜의 학급을 사용합니다. |
 | 포트 보고 | 서비스 토큰에 `ports.report`를 부여하면 Starter가 실제로 열린 포트를 자동 보고하고 기본 30초마다 갱신합니다. 보고 주기(`SBE_PORT_REPORT_INTERVAL`)는 90초보다 짧게 설정합니다. 마지막 보고 후 90초가 지나면 코어 목록에서 빠집니다. |
 
-`SBE_API_URL`에는 코어 주소, `SBE_SERVICE_ID`와 `SBE_SERVICE_TOKEN`에는 해당 서비스에 발급한 값을 넣습니다. 원격 코어는 HTTPS를 사용합니다. 컨테이너 내부 수신 포트와 공개 포트가 다르면 `SBE_PUBLISHED_HTTP_PORT`에 외부 포트를 설정하세요. [서비스 등록·실행 가이드](HowToContain.md)
+`SBE_API_URL`에는 코어 주소, `SBE_SERVICE_ID`와 `SBE_SERVICE_TOKEN`에는 해당 서비스에 발급한 값을 넣습니다. 코어 연결에는 HTTPS와 신뢰된 인증서를 사용합니다. 격리된 로컬 개발에서만 숫자 루프백 주소와 `SBE_ALLOW_LOOPBACK_HTTP=true` 조합을 사용할 수 있습니다. 컨테이너 내부 수신 포트와 공개 포트가 다르면 `SBE_PUBLISHED_HTTP_PORT`에 외부 포트를 설정하세요. TLS 프록시의 공개 프로토콜은 `SBE_PUBLISHED_HTTP_PROTOCOL=https`로 지정합니다. [서비스 등록·실행 가이드](HowToContain.md)
 
 ### 2. 관리 기능에서 모든 페이지 읽기
 
@@ -201,14 +207,16 @@ public record AdminPermissionReader(RestClient core) {
 | `POST /admin/users/{userId}/invitations` | 계정 | 본문 `{loginId: String}` | `201 Ticket` · 로그인 자격증명이 아직 없는 PENDING 또는 ACTIVE 계정에 초대 티켓 발급 |
 | `POST /auth/activate` | 공개 | 본문 `{token: String, newPassword: String}` | `204` · 초대 티켓 사용, 로그인 자격증명 설정 및 계정 활성화 |
 | `POST /auth/password-reset/requests` | 공개 | 본문 `{loginId: String}` | `202` · 관리자에게 재설정 요청. 형식이 유효한 미등록 아이디에도 같은 응답 |
-| `GET /admin/password-reset/requests` | 계정 | 쿼리 `afterId?: Long` | `200 Page<User>` · 재설정을 요청한 계정 목록 |
+| `GET /admin/password-reset/requests` | 계정 | 쿼리 `afterId?: Long` | `200 Page<User>` · 최근 24시간 이내 접수된 대기 요청, 접수 시각은 `resetRequestedAt` |
+| `DELETE /admin/password-reset/requests/{userId}` | 계정 | 경로의 사용자 ID | `204` · 검토한 요청 반려. 같은 24시간 접수창의 재요청은 중복 처리 |
 | `POST /admin/users/{userId}/password-resets` | 계정 | 경로의 사용자 ID | `201 Ticket` · 로그인 자격증명이 있는 ACTIVE 계정에 재설정 티켓 발급 |
 | `POST /auth/password-reset/complete` | 공개 | 본문 `{token: String, newPassword: String}` | `204` · 재설정 티켓 사용, 비밀번호 변경 및 기존 세션 폐기 |
 | `POST /me/password` | 본인 | 본문 `{currentPassword: String, newPassword: String}` | `204` · 현재 비밀번호 대조 후 변경. 현재 세션을 포함한 기존 세션 폐기 |
 
 - `SessionToken` = `{accessToken: String, expiresAtUnixSeconds: long}`. `Ticket` = `{token: String, expiresAt: long}`. `SessionView` = `{id: long, createdAt: long, expiresAt: long, current: boolean}`. 시간은 Unix 초다. 로그인 응답의 `accessToken`은 후속 요청의 Bearer 값이고, `Ticket.token`은 초대·재설정 완료 본문에 넣는다. 티켓은 일회용이며 유효시간은 15분이다. 같은 사용자의 티켓을 재발급하면 이전 티켓이 교체된다.
-- 로그인 아이디는 최대 100자이며 비밀번호는 UTF-8 최대 1,024바이트다. 새 비밀번호는 최소 12자이며 NUL은 허용하지 않는다. 로그인 본문이 16 KiB를 초과하면 `413 LOGIN_BODY_TOO_LARGE`, 유효하지 않은 자격증명·잠긴 계정·만료된 티켓은 `401`이다. 로그인 5회 실패 시 15분 동안 잠긴다. 로그인·티켓 발급 응답에는 `Cache-Control: no-store`가 적용된다.
-- 시스템 권한을 보유한 대상의 티켓 발급, 계정 변경, 전체 세션 폐기에는 담당자의 `core.access.manage` 권한도 확인한다.
+- 로그인 아이디는 최대 100자이며 비밀번호는 UTF-8 최대 1,024바이트다. 새 비밀번호는 최소 12자이며 NUL은 허용하지 않는다. 로그인 본문이 16 KiB를 초과하면 `413 LOGIN_BODY_TOO_LARGE`, 유효하지 않은 자격증명·잠긴 계정·만료된 티켓은 `401`이다. 같은 접속 출처에서 같은 계정으로 실패하면 지연이 늘고, 첫 실패부터 15분인 창에서 5회 실패하면 해당 조합의 로그인이 제한된다. 코어는 출처당 10초에 20회까지 처리한다. 게이트웨이는 실제 연결의 원격 주소를 전달하며 프록시 뒤에서는 그 프록시를 같은 출처로 취급한다. 비밀번호 변경은 계정별 15분에 5회까지다. 로그인·티켓 발급 응답에는 `Cache-Control: no-store`가 적용된다.
+- 시스템·서비스 권한 보유자의 티켓 발급·사용, 계정 변경, 전체 세션 폐기에는 기간 제한 없는 접근 관리자 권한도 필요하다. 관리자는 검증된 학교 연락 채널로 소유자를 확인한 뒤 15분짜리 티켓을 전달한다.
+- 활성 세션은 계정마다 10개까지 유지한다. 새 로그인이 한도를 넘으면 가장 오래된 세션이 폐기된다. 만료·폐기 세션은 주기적으로 정리한다. 배포 후 클라이언트는 세션·이력 목록을 새로 읽고 반환받은 ID와 커서를 사용한다.
 
 <a id="profiles"></a>
 
@@ -229,11 +237,12 @@ public record AdminPermissionReader(RestClient core) {
 | `GET /me/history` | 본인 | 쿼리 `afterId?: Long` | `200 Page<History>` · 내 계정 변경 이력 |
 | `GET /admin/users/{userId}/history` | 계정 | 쿼리 `afterId?: Long` | `200 Page<History>` · 대상 사용자 계정 변경 이력 |
 
-- `User` = `{id: long, name: String, accountType: String, status: String, revision: long}`. `accountType`은 `STUDENT`, `TEACHER`, `OTHER`, `OFFICIAL` 중 하나다. `status`는 `PENDING`, `ACTIVE`, `INACTIVE`, `STOPPED` 중 하나다.
+- `User` = `{id: long, name: String, accountType: String, status: String, revision: long, resetRequestedAt: Long ∪ null}`. `accountType`은 `STUDENT`, `TEACHER`, `OTHER`, `OFFICIAL` 중 하나다. `status`는 `PENDING`, `ACTIVE`, `INACTIVE`, `STOPPED` 중 하나다.
 - `Settings` = `{theme: String, language: String, timezone: String, notifications: boolean, emailNotifications: boolean, revision: long}`. 초기값은 순서대로 `SYSTEM`, `ko-KR`, `Asia/Seoul`, `true`, `true`, `0`이다.
 - `PreferencesPatch` = `{expectedRevision: long, theme?: String, language?: String, timezone?: String, notifications?: Boolean, emailNotifications?: Boolean}`. 변경 필드를 하나 이상 보낸다. 테마는 `LIGHT`, `DARK`, `SYSTEM` 중 하나다. 언어 코드는 영문·숫자·하이픈 최대 16자, 시간대는 PostgreSQL에서 인식하는 시간대 이름이다.
-- `Profile` = `{schoolEmail: String ∪ null, phoneNumber: String ∪ null, birthDate: LocalDate ∪ null, revision: long}`. `ProfilePatch` = `{expectedRevision: long, schoolEmail?: String ∪ null, phoneNumber?: String ∪ null, birthDate?: LocalDate ∪ null}`. 변경 필드를 하나 이상 보내며 명시적인 `null`은 값을 지운다. 날짜는 `YYYY-MM-DD` 형식이다.
-- `History` = `{id: long, eventType: String, actorUserId: Long ∪ null, recordedAt: long}`. `recordedAt`은 Unix 초다.
+- `Profile` = `{schoolEmail: String ∪ null, phoneNumber: String ∪ null, birthDate: LocalDate ∪ null, revision: long, pendingSchoolEmail: String ∪ null}`. `ProfilePatch` = `{expectedRevision: long, schoolEmail?: String ∪ null, phoneNumber?: String ∪ null, birthDate?: LocalDate ∪ null}`. 변경 필드를 하나 이상 보내며 명시적인 `null`은 값을 지운다. 날짜는 `YYYY-MM-DD` 형식이다.
+- 본인이 제출한 학교 이메일은 `pendingSchoolEmail`에 저장된다. 학교 담당자가 소유자를 확인하고 관리자 프로필 경로에서 주소를 확정하면 `schoolEmail`로 표시된다. 기존에 확인 기록이 없던 주소도 확인 대기 상태로 표시된다. 본인 요청으로 대기 주소를 비울 수 있다.
+- `History` = `{id: long, eventType: String, actorUserId: Long ∪ null, recordedAt: long, previousStatus: String ∪ null, newStatus: String ∪ null, revision: Long ∪ null}`. `recordedAt`은 Unix 초다.
 
 <a id="permissions"></a>
 
@@ -265,7 +274,8 @@ public record AdminPermissionReader(RestClient core) {
 - 코드 첫 글자는 영문 소문자이고 나머지에는 영문 소문자·숫자·점·밑줄·하이픈을 쓸 수 있다. 역할은 최대 64자, 권한은 128자다. `core.`와 `service-account.`는 예약 접두사다. 서비스 전용 권한은 `serviceId`와 코드 `service.<동일 ID>.<기능 코드>`를 함께 보낸다. 표시 이름은 최대 100자다.
 - `Effective` = `{id: long, code: String, serviceId: Long ∪ null, effect: String, source: String, expiresAt: Long ∪ null}`. 직접 지정한 `USER` 결과가 역할에서 온 `ROLE` 결과에 우선한다. `effect`는 `ALLOW` 또는 `DENY`, `expiresAt`은 Unix 초다.
 - `Page<T>` = `{items: List<T>, nextAfterId: Long ∪ null}`. 이 절의 해당 응답은 한 페이지 최대 20개다. 다음 요청의 `afterId`에 직전 응답의 `nextAfterId`를 전달한다.
-- `AccessAuditPage` = `{entries: List<AccessAuditEntry>, nextBeforeId?: Long}`. 최대 20개이며 마지막 페이지에서는 `nextBeforeId` 필드를 생략한다. `AccessAuditEntry` = `{id: long, actorUserId: long, userId: long, action: String, resourceType: String, resourceId: long, requestId: String, occurredAtUnixSeconds: long}`.
+- `AccessAuditPage` = `{entries: List<AccessAuditEntry>, nextBeforeId?: Long}`. 최대 20개이며 마지막 페이지에서는 `nextBeforeId` 필드를 생략한다. `AccessAuditEntry` = `{id: long, actorUserId: long, userId: long, action: String, resourceType: String, resourceId: long, requestId: String, occurredAtUnixSeconds: long, expiresAtUnixSeconds?: Long}`.
+- 기간제 접근 관리자는 자신의 권한 만료 시각 이내에서 일반 역할·권한을 부여할 수 있다. 영구 부여·접근 관리 권한 변경·카탈로그 수정·회수에는 영구 접근 관리자 권한이 필요하다.
 - 사용자 역할·권한에 만료 시각을 지정하면 미래의 Unix 초여야 한다. 비활성 항목 부여는 `409 ACCESS_TARGET_INACTIVE`, 지원하지 않는 직접 권한 효과는 `400 INVALID_PERMISSION_EFFECT`이다. 계정 디렉터리 API에서 대상 누락은 `404 ACCOUNT_TARGET_NOT_FOUND`, revision 충돌은 `409 REVISION_CONFLICT`, 중복 카탈로그 코드 등은 `409 ACCOUNT_CONFLICT`이다.
 
 구현 근거는 [인증·권한 컨트롤러](../src/main/java/com/mirukusora26/sbe/access/SecurityController.java), [계정 디렉터리 컨트롤러](../src/main/java/com/mirukusora26/sbe/access/AccountDirectoryController.java), [Rust 계정·권한 처리](../backend-rust/src/account_directory.rs)에서 확인할 수 있다.
@@ -396,9 +406,9 @@ public record AdminPermissionReader(RestClient core) {
 | `Department` | `{id: long, code: String, name: String, type: DepartmentType, description: String ∪ null, active: boolean, revision: long}`. `DepartmentType`은 문자열 `ACADEMIC`(기본값), `ADMINISTRATIVE`, `OTHER` |
 | `Club` | `{id: long, code: String, name: String, advisorId: Long ∪ null, description: String ∪ null, active: boolean, revision: long}`. 부서·동아리 생성 시 기본 `active=true`. 코드 32자, 이름 100자, 설명 2000자 이하 |
 | `Placement` | `{studentId: long, year: int, enrollmentId: long, classId: Long ∪ null, studentNumber: Integer ∪ null, status: EnrollmentStatus, effectiveDate: LocalDate ∪ null, revision: long, currentRevision: long}`. 조회 기준일의 리비전과 현재 학적 리비전을 각각 제공 |
-| `StudentRow` | `{studentId: long, name: String, studentNumber: Integer ∪ null, revision: long}`. 기준일 학적·명단은 기본값이 서울 오늘이며 미래 날짜는 `400` |
+| `StudentRow` | `{studentId: long, name: String ∪ null, studentNumber: Integer ∪ null, revision: long}`. 기준일은 서울 오늘이며 미래 날짜는 `400`이다. 현재 담당 범위에서 벗어난 학생의 과거 명단에서 담임에게 보이는 이름은 null이다. |
 | `Member` / `Application` | `Member = {userId: long, name: String, role: String, joinedAt: OffsetDateTime}`(역할 `MEMBER`, `VICE_LEADER`, `LEADER`, `ADVISOR`). `Application = {userId: long, name: String, appliedAt: OffsetDateTime}` |
-| `ClubChange` / `ClubHistory` | `ClubChange = {userId: long, action: String, revision: long}`, `ClubHistory = {id: long, action: String, recordedAt: OffsetDateTime}`. 동작은 `APPLY`, `APPROVE`, `REJECT`, `LEAVE` |
+| `ClubChange` / `ClubHistory` | `ClubChange = {userId: long, action: String, revision: long}`, `ClubHistory = {id: long, action: String, actorKind: String, recordedAt: OffsetDateTime}`. 이력 ID와 리비전은 동아리·학년도·학생별 순번이다. 처리 주체 `actorKind`는 `SELF`, `STAFF`, `UNKNOWN`이다. 동작은 `APPLY`, `APPROVE`, `REJECT`, `LEAVE` |
 | `Correction` | `{targetRevision: long, expectedRevision: long, reason: String, effectiveDate: LocalDate, classId?: Long ∪ null, studentNumber?: Integer ∪ null}`. 두 리비전은 양수, 사유는 1–500자. 선택 필드를 생략하면 기존 값 유지, 명시적 `null`은 해당 값 해제 |
 | `BatchKind` / `BatchEntry` | 문자열 `INTAKE` 또는 `PROMOTION`. 행은 `{studentId?: Long ∪ null, name?: String ∪ null, profileNumber?: String ∪ null, classId: long, studentNumber?: Integer ∪ null, effectiveDate: LocalDate, expectedRevision: long, sourceRevision?: Long ∪ null}` |
 | `BatchResult` | `{studentId: long, enrollmentId: long, revision: long}` |
@@ -426,7 +436,7 @@ public record AdminPermissionReader(RestClient core) {
 | `POST /service-account/delegations/roster` | 위임으로 담당 학급의 현재 재학생 명단 조회 · 서비스 `roster.delegated` | 본문 `{token: String, scope: "roster.delegated", classId: long}`. 쿼리 `after?: Long = 0, limit?: Integer = 50` | `200 RosterPage` |
 
 - `RosterPage = {entries: List<RosterEntry>, nextCursor: long, hasMore: boolean}`. `RosterEntry = {enrollmentId: long, revision: long, operation: String, studentId?: Long, academicYear?: Integer, classId?: Long, studentNumber?: Integer, status?: EnrollmentStatus}`. `operation`은 저장·갱신 `UPSERT` 또는 삭제 `REMOVE`입니다. `after`는 0 이상, `limit`은 1–100입니다.
-- 스냅샷의 최초 목록은 `after=0`에서 시작합니다. 변경 내역의 최초 `after`에는 **스냅샷 생성 응답의 `changeCursor`**를 쓰고, 이후에는 변경 내역의 `nextCursor`를 사용합니다. 승인 범위가 바뀌거나 스냅샷이 만료되어 `404 RESOURCE_NOT_FOUND`가 오면 새 스냅샷을 요청합니다. 새 스냅샷은 기본 7일간 유효합니다. 승인 변경의 `expectedRevision` 불일치는 `409 SCOPE_REVISION_CONFLICT`입니다.
+- 스냅샷의 최초 목록은 `after=0`에서 시작합니다. 변경 내역의 최초 `after`에는 **스냅샷 생성 응답의 `changeCursor`**를 쓰고, 이후에는 변경 내역의 `nextCursor`를 사용합니다. 승인 범위가 바뀌거나 스냅샷이 만료되어 `404 RESOURCE_NOT_FOUND`가 오면 새 스냅샷을 요청합니다. 스냅샷은 최대 5분간 유효하며 서울 자정에 만료됩니다. 변경 커서는 해당 스냅샷에서 반환한 값만 사용합니다. 시간표 예제는 코어 재확인이 90초 이상 지연되면 로컬 명단을 숨깁니다. 승인 변경의 `expectedRevision` 불일치는 `409 SCOPE_REVISION_CONFLICT`입니다.
 - `DelegationScope`는 문자열 `roster.delegated`, `timetable.self`, `meals.read`, `dormitory.self`, `oj.self`, `timetable.manage`, `meals.manage`, `dormitory.manage`, `oj.manage` 중 하나입니다. `roster.delegated`는 승인된 학급의 현재 담임과 양수 `classId`가 필요합니다. 다른 scope는 `classId`를 생략합니다. `.manage`에는 사용자 권한 `school.<scope>`도 필요합니다. 대상 서비스와 해당 scope를 가진 서비스 계정이 활성 상태여야 합니다.
 - 위임 토큰은 최대 5분이고 원래 사용자 세션이 먼저 만료되면 함께 만료됩니다. 서비스가 확인할 때도 사용자 세션, 대상 서비스, scope 및 현재 권한을 다시 검사합니다. `weekOf`는 `timetable.self`에서만 사용하며, 해당 주 월요일부터 일요일까지 `DayClass = {date: LocalDate, classId?: Long}`를 반환합니다.
 
@@ -492,12 +502,12 @@ public record AdminPermissionReader(RestClient core) {
 | 메서드와 경로 | 기능 | 인증 | 입력 | 성공 응답 |
 |---|---|---|---|---|
 | `GET /admin/audit` | 일반 감사 기록 조회 | 사용자 `core.audit.read` | 감사 쿼리 | 200 `이전ID페이지<감사기록>` |
-| `GET /admin/privacy/access` | 개인정보 프로필 열람 기록 조회 | 사용자 `core.privacy.audit.read` | 감사 쿼리 | 200 `이전ID페이지<감사기록>` |
+| `GET /admin/privacy/access` | 개인정보 수정·열람과 학사·명단 접근 감사 조회 | 사용자 `core.privacy.audit.read` | 감사 쿼리 | 200 `이전ID페이지<감사기록>` |
 | `GET /admin/ops/metrics` | 작업·이벤트 대기열과 DB 풀 지표 | 사용자 `core.ops.read` | 없음 | 200 `운영지표` |
 | `GET /admin/ops/readiness` | 코어의 DB 연결을 사용하는 요청이 처리되는지 확인 | 사용자 `core.ops.read` | 없음 | 200 `{databaseReady: boolean}`. 성공 시 true |
 
 - **감사 쿼리** — `beforeId?: Long`, `actorUserId?: Long`, `targetUserId?: Long`, `serviceId?: Long`, `requestId?: String`(UUID), `from?: Long`, `until?: Long`. 시각 범위는 `from ≤ occurredAt < until`. 양쪽을 지정하면 `from < until`이어야 한다.
-- **감사기록** — `{id: long, actorType: String, actorUserId: Long ∪ null, serviceId: Long ∪ null, action: String, result: String, resourceType: String ∪ null, resourceId: String ∪ null, requestId: String ∪ null, occurredAt: long}`. `result`는 `SUCCESS`, `FAILURE`, `DENIED` 중 하나다.
+- **감사기록** — `{id: long, actorType: String, actorUserId: Long ∪ null, serviceId: Long ∪ null, action: String, result: String, resourceType: String ∪ null, resourceId: String ∪ null, requestId: String ∪ null, occurredAt: long, actorServiceAccountId?: Long, targetServiceAccountId?: Long, permissionId?: Long, previousStatus?: String, newStatus?: String, revision?: Long}`. `result`는 `SUCCESS`, `FAILURE`, `DENIED` 중 하나다.
 - **운영지표** — `{waitingJobs: long, runningJobs: long, deadLetterJobs: long, waitingEvents: long, deadLetterEvents: long, oldestReadyJobAgeSeconds: long, poolSize: long, idleConnections: long}`.
 - 버전 불일치는 `409 REVISION_CONFLICT`. 순환 의존, 닫혔거나 겹치는 점검 구간, 기존 설정과 새 스키마의 충돌 등은 `409 OPERATION_PRECONDITION_FAILED`다. 계정 scope 교체와 토큰 교체에는 활성 서비스와 활성 계정이 필요하다.
 
@@ -514,7 +524,7 @@ public record AdminPermissionReader(RestClient core) {
 | `GET /service-account/subscriptions` | 호출 계정 소속 서비스의 구독 조회 | 계정 `events.consume` | 없음 | 200 `List<String>` |
 | `PUT /admin/services/{serviceId}/subscriptions/{eventType}` | 활성 서비스의 이벤트 구독 시작 | 관리 | 경로 `eventType: String`. 현재 `academic.student.class_changed` 지원 | 204 본문 없음 |
 | `DELETE /admin/services/{serviceId}/subscriptions/{eventType}` | 구독 해제 및 해당 구독의 대기·실행 중 작업 취소 | 관리 | 경로 `eventType: String` | 204 본문 없음 |
-| `POST /service-account/jobs` | 서비스 작업 예약 | 계정 `jobs.schedule` | 본문 `{taskKey: String, runAtUnixSeconds: long, idempotencyKey: String}`. 키는 영문자·숫자와 `._-:`를 허용하고 길이는 각각 1~64자, 1~128자. 예약 시각 0~253402300799 | 200 `{jobId: long}`. 같은 서비스에서 같은 키·작업·예약 시각으로 재요청하면 같은 ID |
+| `POST /service-account/jobs` | 서비스 작업 예약 | 계정 `jobs.schedule` | 본문 `{taskKey: String, runAtUnixSeconds: long, idempotencyKey: String}`. 키는 영문자·숫자와 `._-:`를 허용하고 길이는 각각 1~64자, 1~128자. 예약은 최대 30일 뒤까지 가능하며 과거 시각은 즉시 실행 대상으로 처리 | 200 `{jobId: long}`. 같은 서비스에서 같은 키·작업·예약 시각으로 재요청하면 같은 ID |
 | `DELETE /service-account/jobs/{jobId}` | 소속 서비스의 예약 작업 취소 | 계정 `jobs.schedule` | 경로만 | 204 본문 없음. 이미 취소된 작업도 204 |
 | `GET /service-account/jobs/{jobId}` | 소속 서비스 작업 상태 확인 | 계정 `events.consume` | 경로만 | 200 `{jobId: long, status: String, attempts: long, maxAttempts: long, availableAtUnixSeconds: long}` |
 | `POST /service-account/jobs/claim` | 현재 실행 가능한 작업 1건을 리스로 수령 | 계정 `events.consume` | 없음 | 200 `작업전달`, 수령할 작업이 없으면 204 본문 없음 |
@@ -533,7 +543,8 @@ public record AdminPermissionReader(RestClient core) {
 | 작업전달 | `{jobId: long, eventId: String ∪ null, eventType: String, eventVersion: int, payload: ObjectNode, attempt: long, leaseToken: String, leaseUntilUnixSeconds: long}`. 예약은 `eventId=null`. 이벤트 ID와 리스 토큰은 UUID 문자열 |
 
 - 작업의 `status` 응답·목록 필터 값은 `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`, `DEAD_LETTER`다. 오류 코드는 `LEASE_EXPIRED`, `WORKER_RETRY`, `OTHER` 또는 null이다.
-- **전달 payload** — `academic.student.class_changed` v1은 `{student_id: long, academic_year: int, previous_class_id: Long ∪ null, class_id: long, revision: long}`, `service.task` v1은 `{taskKey: String}`이다. 재전달되는 학사 이벤트는 동일한 `eventId`를 유지한다.
+- 서비스별 활성 예약은 256건, 최근 24시간 신규 예약은 1,024건까지 가능합니다. 종료된 예약과 멱등 키는 30일간 보관합니다. 실행 가능한 예약과 학사 이벤트가 함께 있으면 두 종류를 번갈아 전달합니다.
+- **전달 payload** — `academic.student.class_changed` v1은 `{student_id: long, academic_year: int, previous_class_id: Long ∪ null, class_id: long, revision: long}`, `service.task` v1은 `{taskKey: String}`이다. 현재 승인된 학급 ID만 전달하며 승인 범위를 떠난 학생은 v2에서 `class_id=null`과 마지막 `revision`으로 배정을 해제한다. 양쪽 모두 범위 밖이면 전달하지 않는다. 재전달 시 같은 `eventId`를 유지한다.
 - 구독 시작을 비활성 서비스에 요청하면 `409 SERVICE_INACTIVE`다. 같은 멱등 키로 예약 내용을 바꾸거나, 만료·교체된 리스를 제출하면 `409 JOB_CONFLICT`다. 소속 서비스에서 찾을 수 없는 단건 작업은 `404 JOB_OR_SERVICE_NOT_FOUND`다.
 
 <a id="grpc"></a>
@@ -907,7 +918,7 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | <a id="pb-sbe-ops-v1-attemptpage"></a>`AttemptPage` | `attempts: Attempt[]`, `next_before_id?: int64` |
 | <a id="pb-sbe-ops-v1-redriverequest"></a>`RedriveRequest` | `service_id: int64`, `job_id: int64`, `expected_attempts?: int64` |
 | <a id="pb-sbe-ops-v1-auditquery"></a>`AuditQuery` | `before_id?: int64`, `actor_user_id?: int64`, `target_user_id?: int64`, `service_id?: int64`, `request_id?: string`, `from_time?: int64`, `until_time?: int64`, `privacy: bool` |
-| <a id="pb-sbe-ops-v1-auditrecord"></a>`AuditRecord` | `id: int64`, `actor_type: string`, `actor_user_id?: int64`, `service_id?: int64`, `action: string`, `result: string`, `resource_type?: string`, `resource_id?: string`, `request_id?: string`, `occurred_at: int64` |
+| <a id="pb-sbe-ops-v1-auditrecord"></a>`AuditRecord` | `id: int64`, `actor_type: string`, `actor_user_id?: int64`, `service_id?: int64`, `action: string`, `result: string`, `resource_type?: string`, `resource_id?: string`, `request_id?: string`, `occurred_at: int64`, `actor_service_account_id?: int64`, `target_service_account_id?: int64`, `permission_id?: int64`, `previous_status?: string`, `new_status?: string`, `revision?: int64` |
 | <a id="pb-sbe-ops-v1-auditpage"></a>`AuditPage` | `entries: AuditRecord[]`, `next_before_id?: int64` |
 | <a id="pb-sbe-ops-v1-metrics"></a>`Metrics` | `waiting_jobs: int64`, `running_jobs: int64`, `dead_letter_jobs: int64`, `waiting_events: int64`, `dead_letter_events: int64`, `oldest_ready_job_age_seconds: int64`, `pool_size: int64`, `idle_connections: int64` |
 | <a id="pb-sbe-ops-v1-corehealth"></a>`CoreHealth` | `database_ready: bool` |

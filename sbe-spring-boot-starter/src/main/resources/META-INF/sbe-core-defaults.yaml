@@ -1,7 +1,8 @@
 # 하위 서비스의 application.yaml에서 sbe.core.* 값을 지정하면 이 기본값보다 우선한다.
 sbe:
   core:
-    base-url: "${SBE_API_URL:http://127.0.0.1:8080}"
+    allow-loopback-http: "${SBE_ALLOW_LOOPBACK_HTTP:false}"
+    base-url: "${SBE_API_URL:https://127.0.0.1:8080}"
     service-token: "${SBE_SERVICE_TOKEN:}"
     service-id: "${SBE_SERVICE_ID:0}"
     instance-id: "${SBE_INSTANCE_ID:}"

@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use chrono::{Datelike, Duration as Days, NaiveDate};
+use time::{Date, Duration as Days};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ struct Subject {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DayClass {
-    date: NaiveDate,
+    date: Date,
     class_id: Option<i64>,
 }
 
@@ -108,7 +108,7 @@ impl App {
         &self,
         headers: &HeaderMap,
         scope: &str,
-        week: Option<NaiveDate>,
+        week: Option<Date>,
     ) -> Result<Subject, ApiError> {
         let token = headers
             .get(header::AUTHORIZATION)
@@ -164,6 +164,15 @@ fn cursor(p: &Page) -> Result<i64, ApiError> {
     }
 }
 /// 조회 결과를 최대 50개로 자르고 마지막 ID와 다음 페이지 존재 여부를 JSON에 담는다.
+async fn audit_page(db: &mut sqlx::PgConnection, actor: i64, headers: &HeaderMap, items: &[Value]) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = items.iter().take(50).filter_map(|row| row["id"].as_i64()).collect();
+    let request_id = headers.get("x-request-id").and_then(|v|v.to_str().ok())
+        .and_then(|v|Uuid::parse_str(v).ok()).unwrap_or_else(Uuid::new_v4);
+    sqlx::query("INSERT INTO admin_read_audit(actor_id,request_id,viewed_ids) VALUES($1,$2,$3)")
+        .bind(actor).bind(request_id).bind(ids).execute(db).await?;
+    Ok(())
+}
+
 fn listing(mut items: Vec<Value>) -> Json<Value> {
     let more = items.len() > 50;
     items.truncate(50);
@@ -214,13 +223,20 @@ async fn main() -> Result<()> {
             .timeout(Duration::from_secs(4))
             .build()?,
     };
-    let listener = tokio::net::TcpListener::bind(
-        env::var("SCHOOL_APP_LISTEN").unwrap_or_else(|_| "127.0.0.1:8090".into()),
-    )
-    .await?;
+    let addr: std::net::SocketAddr = env::var("SCHOOL_APP_LISTEN")
+        .unwrap_or_else(|_| "127.0.0.1:8090".into()).parse()?;
+    ensure!(addr.ip().is_loopback(), "예제 HTTP 리스너는 루프백에만 열 수 있습니다. 외부 접근에는 HTTPS 프록시를 사용하세요.");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(
         listener,
         app.layer(DefaultBodyLimit::max(384 * 1024))
+            .layer(axum::middleware::from_fn(|mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let id = axum::http::HeaderValue::from_str(&Uuid::new_v4().to_string()).expect("UUID is ASCII");
+                request.headers_mut().insert("x-request-id", id.clone());
+                let mut response = next.run(request).await;
+                response.headers_mut().insert("x-request-id", id);
+                response
+            }))
             .layer(axum::middleware::map_response(
                 |mut res: Response| async move {
                     res.headers_mut().insert(

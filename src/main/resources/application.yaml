@@ -9,6 +9,8 @@ spring:
       lifecycle-management: start-only
 
 server:
+  address: "${SERVER_ADDRESS:127.0.0.1}"
+  forward-headers-strategy: none
   servlet:
     context-path: /api/sbe
 
@@ -18,5 +20,5 @@ sbe:
     port: "${SBE_GRPC_PORT:50051}"
     tls:
       # 루프백에서도 TLS를 테스트하려면 true로 설정한다. 원격 주소에는 항상 TLS를 쓴다.
-      enabled: "${SBE_GRPC_TLS_ENABLED:false}"
+      enabled: "${SBE_GRPC_TLS_ENABLED:true}"
       ca-file: "${SBE_GRPC_TLS_CA_FILE:}"

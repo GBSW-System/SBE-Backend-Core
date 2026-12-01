@@ -30,9 +30,22 @@ public class RegistryGrpcConfig {
     public ManagedChannel registryChannel(
             @Value("${sbe.grpc.host:127.0.0.1}") String host,
             @Value("${sbe.grpc.port:50051}") int port,
-            @Value("${sbe.grpc.tls.enabled:false}") boolean requireTls,
+            @Value("${sbe.grpc.tls.enabled:true}") boolean requireTls,
             @Value("${sbe.grpc.tls.ca-file:}") String caFile
     ) throws IOException {
+        return channel(host, port, requireTls, caFile);
+    }
+
+    /** CLI도 게이트웨이와 같은 호스트 검증과 신뢰 저장소를 사용한다. */
+    public static ManagedChannel cliChannel() throws IOException {
+        var env = System.getenv();
+        return channel(env.getOrDefault("SBE_GRPC_HOST", "127.0.0.1"),
+                Integer.parseInt(env.getOrDefault("SBE_GRPC_PORT", "50051")),
+                true,
+                env.getOrDefault("SBE_GRPC_TLS_CA_FILE", ""));
+    }
+
+    private static ManagedChannel channel(String host, int port, boolean requireTls, String caFile) throws IOException {
         String loopback = plaintextLoopback(host, requireTls, caFile);
         if (loopback != null) {
             return Grpc.newChannelBuilderForAddress(loopback, port,

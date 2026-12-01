@@ -165,7 +165,7 @@ public class ServicePortsController {
     @GetMapping(ADMIN_PORTS)
     ResponseEntity<Inventory> allInstances(@RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String bearer,
             @RequestParam(required = false) Long afterId, HttpServletRequest http) {
-        return inventory(bearer, false, afterId, http.getLocalPort());
+        return inventory(bearer, false, afterId, http.getLocalPort(), http.isSecure());
     }
 
     /**
@@ -179,7 +179,7 @@ public class ServicePortsController {
     @GetMapping(SERVICE_PORTS)
     ResponseEntity<Inventory> serviceInventory(@RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String bearer,
             @RequestParam(required = false) Long afterId, HttpServletRequest http) {
-        return inventory(bearer, true, afterId, http.getLocalPort());
+        return inventory(bearer, true, afterId, http.getLocalPort(), http.isSecure());
     }
 
     /**
@@ -191,7 +191,7 @@ public class ServicePortsController {
      * @param localPort 프록시 전달 헤더와 독립적인 게이트웨이 수신 포트
      * @return 코어 포트와 활성 인스턴스의 포트 및 다음 커서
      */
-    private ResponseEntity<Inventory> inventory(String bearer, boolean serviceCaller, Long afterId, int localPort) {
+    private ResponseEntity<Inventory> inventory(String bearer, boolean serviceCaller, Long afterId, int localPort, boolean secure) {
         var caller = gateway.forSession(stub, bearer);
         var query = ListPortsRequest.newBuilder().setServiceCaller(serviceCaller);
         if (afterId != null) {
@@ -201,7 +201,7 @@ public class ServicePortsController {
         var page = caller.listPorts(query.build());
         var corePorts = new ArrayList<Port>();
         // 프록시의 공개 포트와 실제 게이트웨이 리스너 포트가 다를 수 있다.
-        corePorts.add(new Port("http", localPort));
+        corePorts.add(new Port(secure ? "https" : "http", localPort));
         page.getCorePortsList().stream().map(Port::from).forEach(corePorts::add);
         var result = new Inventory(corePorts, page.getInstancesList().stream().map(Instance::from).toList(),
                 page.hasNextAfterId() ? page.getNextAfterId() : null);

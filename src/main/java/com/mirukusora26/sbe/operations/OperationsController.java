@@ -273,7 +273,8 @@ public class OperationsController {
      * @param occurredAt 감사 대상 행위가 발생한 시각
      */
     record AuditView(long id, String actorType, Long actorUserId, Long serviceId, String action, String result,
-                    String resourceType, String resourceId, String requestId, long occurredAt) {}
+                    String resourceType, String resourceId, String requestId, long occurredAt, Long actorServiceAccountId,
+                    Long targetServiceAccountId, Long permissionId, String previousStatus, String newStatus, Long revision) {}
     /**
      * 대기·실행·최종 실패 작업 및 이벤트와 DB 연결 풀 상태를 요약한다.
      *
@@ -898,7 +899,10 @@ public class OperationsController {
                 x.hasActorUserId() ? x.getActorUserId() : null, x.hasServiceId() ? x.getServiceId() : null,
                 x.getAction(), x.getResult(), x.hasResourceType() ? x.getResourceType() : null,
                 x.hasResourceId() ? x.getResourceId() : null, x.hasRequestId() ? x.getRequestId() : null,
-                x.getOccurredAt())).toList(), r.hasNextBeforeId() ? r.getNextBeforeId() : null));
+                x.getOccurredAt(), x.hasActorServiceAccountId() ? x.getActorServiceAccountId() : null,
+                x.hasTargetServiceAccountId() ? x.getTargetServiceAccountId() : null, x.hasPermissionId() ? x.getPermissionId() : null,
+                x.hasPreviousStatus() ? x.getPreviousStatus() : null, x.hasNewStatus() ? x.getNewStatus() : null,
+                x.hasRevision() ? x.getRevision() : null)).toList(), r.hasNextBeforeId() ? r.getNextBeforeId() : null));
     }
 
     /**

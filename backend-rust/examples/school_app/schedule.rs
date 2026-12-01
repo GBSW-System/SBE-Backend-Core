@@ -22,15 +22,15 @@ pub(super) fn meals() -> Router<App> {
 /// 조회할 주를 정하는 날짜를 받는다. 생략하면 한국 시각의 현재 날짜를 사용한다.
 #[derive(Deserialize)]
 struct Week {
-    date: Option<NaiveDate>,
+    date: Option<Date>,
 }
 /// 코어가 확인한 날짜별 배정 학급에 맞춰 과목이 있는 최신 수업만 읽고 월요일과 함께 반환한다.
 async fn week(State(app): State<App>, h: HeaderMap, Query(q): Query<Week>) -> Reply {
     let day = q
         .date
-        .unwrap_or_else(|| (chrono::Utc::now() + Days::hours(9)).date_naive());
+        .unwrap_or_else(|| (time::OffsetDateTime::now_utc() + Days::hours(9)).date());
     let start = day
-        .checked_sub_signed(Days::days(day.weekday().num_days_from_monday().into()))
+        .checked_sub(Days::days(day.weekday().number_days_from_monday().into()))
         .ok_or_else(invalid)?;
     let subject = app
         .resolve_subject(&h, "timetable.self", Some(start))
@@ -58,7 +58,7 @@ struct Lesson {
 async fn save_lesson(
     State(app): State<App>,
     h: HeaderMap,
-    Path((class, date, period)): Path<(i64, NaiveDate, i16)>,
+    Path((class, date, period)): Path<(i64, Date, i16)>,
     Json(r): Json<Lesson>,
 ) -> Reply {
     let actor = app.actor(&h, "timetable.manage").await?;
@@ -81,7 +81,7 @@ async fn save_lesson(
 /// 조회할 급식 날짜를 쿼리에서 받는다.
 #[derive(Deserialize)]
 struct MealDate {
-    date: NaiveDate,
+    date: Date,
 }
 /// 급식 읽기 위임을 확인한 뒤 해당 날짜의 최신 메뉴를 반환한다. 등록된 메뉴가 없으면 404다.
 async fn menu(State(app): State<App>, h: HeaderMap, Query(q): Query<MealDate>) -> Reply {
@@ -108,7 +108,7 @@ struct Menu {
 async fn save_menu(
     State(app): State<App>,
     h: HeaderMap,
-    Path(day): Path<NaiveDate>,
+    Path(day): Path<Date>,
     Json(r): Json<Menu>,
 ) -> Reply {
     let actor = app.actor(&h, "meals.manage").await?;

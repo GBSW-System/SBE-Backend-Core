@@ -297,7 +297,7 @@ async fn migration_keeps_legacy_placement_with_unknown_effective_date(
     sqlx::raw_sql(include_str!("../../migrations/0004_academics.sql"))
         .execute(&mut *tx)
         .await?;
-    let snapshot:(i64,i64,i32,Option<NaiveDate>,Option<i64>)=sqlx::query_as("SELECT revision,class_id,student_number,effective_date,actor_user_id FROM enrollment_placement_history")
+    let snapshot:(i64,i64,i32,Option<Date>,Option<i64>)=sqlx::query_as("SELECT revision,class_id,student_number,effective_date,actor_user_id FROM enrollment_placement_history")
         .fetch_one(&mut *tx).await?;
     assert_eq!(snapshot, (1, 9, 2, None, None));
     let next: i64 = sqlx::query_scalar(
@@ -346,7 +346,7 @@ async fn enrollment_status_and_transfer_share_one_revision_chain(
         api.set_enrollment_status(change("COMPLETED", 3, "2024-11-30"))
     );
     assert!(matches!((&left,&right),(Ok(_),Err(e))|(Err(e),Ok(_)) if e.code()==Code::Aborted));
-    let (terminal,ended,class,number,revision):(String,NaiveDate,i64,Option<i32>,i64)=sqlx::query_as(
+    let (terminal,ended,class,number,revision):(String,Date,i64,Option<i32>,i64)=sqlx::query_as(
         "SELECT status::text,(ended_at AT TIME ZONE 'Asia/Seoul')::date,class_id,student_number,placement_revision FROM enrollments")
         .fetch_one(&pool).await?;
     assert!(terminal == "GRADUATED" || terminal == "COMPLETED");
@@ -380,9 +380,49 @@ async fn enrollment_status_and_transfer_share_one_revision_chain(
             .collect::<Vec<_>>(),
         vec!["ENROLLED", "LEAVE_OF_ABSENCE", "ENROLLED"]
     );
-    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
-        .fetch_one(&pool)
+    // 배정·휴학·복학·종료의 네 전이는 각 리비전에 맞는 갱신 또는 해제 이벤트를 남긴다.
+    let events:Vec<(i32,i64,Option<i64>)>=sqlx::query_as("SELECT event_version,(payload->>'revision')::bigint,(payload->>'class_id')::bigint FROM event_outbox ORDER BY id")
+        .fetch_all(&pool).await?;
+    assert_eq!(
+        events,
+        [(1, 1, Some(a)), (2, 2, None), (1, 3, Some(a)), (2, 4, None)]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn stopped_students_can_leave_but_cannot_be_reassigned(pool: PgPool) -> anyhow::Result<()> {
+    let api = manager(&pool).await?;
+    let (student, a, b) = school(&api).await?;
+    api.set_placement(set(student, a, 0, "2024-03-01")).await?;
+    sqlx::query("UPDATE users SET status='STOPPED' WHERE id=$1")
+        .bind(student)
+        .execute(&pool)
         .await?;
-    assert_eq!(events, 1);
+    assert_eq!(
+        api.set_placement(set(student, b, 1, "2024-04-01"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    api.set_enrollment_status(request(
+        SetEnrollmentStatusRequest {
+            student_id: student,
+            year: 2024,
+            status: "TRANSFERRED".into(),
+            expected_revision: Some(1),
+            effective_date: "2024-04-01".into(),
+        },
+        MANAGER,
+    ))
+    .await?;
+    let (version, payload): (i32, serde_json::Value) =
+        sqlx::query_as("SELECT event_version,payload FROM event_outbox ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(version, 2);
+    assert_eq!(payload["previous_class_id"], a);
+    assert!(payload["class_id"].is_null());
     Ok(())
 }

@@ -28,12 +28,12 @@ read -rs 'ADMIN_TOKEN?관리자 accessToken: '; echo
 최초 한 번 등록합니다. `201 Created` 응답의 `id`와 `revision`으로 활성화하면 `200 OK`, `"status":"ACTIVE"`가 반환됩니다. 이미 활성 상태라면 기존 `PROJECT_ID`로 2단계부터 진행하세요.
 
 ```zsh
-curl -sS -i "$CORE_URL/admin/services" -H "Authorization: Bearer $ADMIN_TOKEN" \
+curl -sS -i "$CORE_URL/admin/services" -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") \
   --json "$(jq -n --arg code "$PROJECT_NAME" --arg name "$PROJECT_SUMMARY" '{code:$code, name:$name}')"
 
 read -r 'PROJECT_ID?등록 응답의 id: '
 read -r 'REVISION?등록 응답의 revision: '
-curl -sS -i -X PUT "$CORE_URL/admin/services/$PROJECT_ID/status" -H "Authorization: Bearer $ADMIN_TOKEN" \
+curl -sS -i -X PUT "$CORE_URL/admin/services/$PROJECT_ID/status" -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") \
   --json "$(jq -n --argjson r "$REVISION" '{expectedRevision:$r, active:true}')"
 ```
 
@@ -51,7 +51,7 @@ ENV_FILE=./.env
   umask 077
   touch "$ENV_FILE" && chmod 600 "$ENV_FILE"
   SERVICE_TOKEN=$(curl -fsS "$CORE_URL/admin/services/$PROJECT_ID/accounts" \
-    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") \
     --json '{"name":"slbe-local","scopes":["ports.report","meals.manage"]}' | jq -er '.accessToken | strings | select(length > 0)')
   printf '\nSBE_SERVICE_ID=%s\nSBE_SERVICE_TOKEN=%s\n' "$PROJECT_ID" "$SERVICE_TOKEN" >> "$ENV_FILE"
 )
@@ -59,7 +59,7 @@ ENV_FILE=./.env
 
 ### 3. 서브 백엔드 실행하기
 
-SLBE의 `.env`에서 `SBE_API_URL=http://127.0.0.1:8080/api/sbe`, `SERVER_PORT=8081`, 나이스 발급 키 `NEIS_TOKEN`을 확인합니다. 원격 코어를 쓰면 `SBE_API_URL`에 해당 HTTPS 주소를 넣으세요.
+SLBE의 `.env`에서 `SBE_API_URL=http://127.0.0.1:8080/api/sbe`, `SERVER_PORT=8081`, 나이스 발급 키 `NEIS_TOKEN`을 확인합니다. 로컬 개발에서만 평문 연결을 허용하려면 SBE_ALLOW_LOOPBACK_HTTP=true를 설정하세요. 원격 코어를 쓰면 `SBE_API_URL`에 해당 HTTPS 주소를 넣으세요.
 
 Docker Desktop과 JDK 25를 준비하고, SLBE의 `.env`에 전용 DB 비밀번호 `SLBE_DB_PASSWORD`를 설정합니다. 기존 볼륨을 사용한다면 처음 생성할 때 사용한 비밀번호를 넣으세요. Spring Boot가 Compose로 **SLBE 전용 PostgreSQL**을 띄우고, Gradle이 Java 앱을 실행합니다.
 

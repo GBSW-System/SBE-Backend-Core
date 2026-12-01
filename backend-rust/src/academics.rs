@@ -1,11 +1,11 @@
 //! 학사 프로필, 학년도·학기·학급 등록과 학생 배정 RPC를 처리한다. 호출자의 세션과 관리 권한은 DB 작업과 같은 트랜잭션에서 확인한다.
 
 use crate::{
-    rpc::academics::{academics_server::Academics as AcademicRpc, *},
     database::Database,
+    rpc::academics::{academics_server::Academics as AcademicRpc, *},
     security_support::{bearer_hash, global_actor, require_global},
 };
-use chrono::NaiveDate;
+use time::Date;
 use sqlx::{Postgres, Transaction};
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
@@ -46,16 +46,16 @@ fn required_text(value: &str, max: usize) -> Result<&str, Status> {
 }
 
 /// 연·월·일 10자리 문자열을 달력상의 날짜로 파싱한다. 형식이나 날짜가 맞지 않으면 입력 오류를 돌려준다.
-pub(crate) fn date(s: &str) -> Result<NaiveDate, Status> {
+pub(crate) fn date(s: &str) -> Result<Date, Status> {
     if s.len() != 10 {
         return Err(Status::invalid_argument("날짜는 YYYY-MM-DD 형식입니다."));
     }
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    Date::parse(s, time::macros::format_description!("[year]-[month]-[day]"))
         .map_err(|_| Status::invalid_argument("잘못된 날짜입니다."))
 }
 
 /// 학사 기간의 두 날짜를 읽고 시작일이 종료일보다 앞서는지 확인한다.
-fn period(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Status> {
+fn period(start: &str, end: &str) -> Result<(Date, Date), Status> {
     let (start, end) = (date(start)?, date(end)?);
     if start >= end {
         return Err(Status::invalid_argument("종료일은 시작일 이후여야 합니다."));
@@ -68,8 +68,8 @@ fn period(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Status> {
 pub(crate) async fn validate_year_period(
     db: &mut sqlx::PgConnection,
     year: i32,
-    start: NaiveDate,
-    end: NaiveDate,
+    start: Date,
+    end: Date,
 ) -> Result<(), Status> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('sbe.academic.year-period',0))")
         .execute(&mut *db)
@@ -82,6 +82,22 @@ pub(crate) async fn validate_year_period(
             "다른 학년도와 기간이 겹칩니다.",
         ));
     }
+    Ok(())
+}
+
+/// 개인정보 조회의 주체와 대상만 보존한다. 응답 본문이나 자격 증명은 감사 데이터로 받지 않는다.
+pub(crate) async fn audit_read(
+    db: &mut sqlx::PgConnection,
+    rid: uuid::Uuid,
+    actor: i64,
+    action: &str,
+    resource: &str,
+    target: i64,
+    context: serde_json::Value,
+) -> Result<(), Status> {
+    sqlx::query("INSERT INTO audit_logs(request_id,actor_type,actor_user_id,event_type,action,resource_type,resource_id,result,data)
+        VALUES($1,'USER',$2,'ACCESS',$3,$4,$5,'SUCCESS',$6)")
+        .bind(rid.to_string()).bind(actor).bind(action).bind(resource).bind(target.to_string()).bind(context).execute(db).await.map_err(db_error)?;
     Ok(())
 }
 
@@ -112,6 +128,7 @@ impl Academics {
         &self,
         metadata: &MetadataMap,
         target: i64,
+        action: &str,
     ) -> Result<Transaction<'_, Postgres>, Status> {
         let hash = bearer_hash(metadata)?;
         let mut tx = self.db.pool().begin().await.map_err(db_error)?;
@@ -120,6 +137,18 @@ impl Academics {
             return Err(Status::permission_denied(
                 "본인 또는 학사 관리자만 조회할 수 있습니다.",
             ));
+        }
+        if actor != target {
+            audit_read(
+                &mut tx,
+                crate::telemetry::request_id(metadata),
+                actor,
+                action,
+                "academic_user",
+                target,
+                serde_json::json!({}),
+            )
+            .await?;
         }
         Ok(tx)
     }
@@ -172,7 +201,9 @@ impl AcademicRpc for Academics {
         request: Request<ProfileRequest>,
     ) -> Result<Response<AcademicProfile>, Status> {
         let id = request.get_ref().user_id;
-        let mut tx = self.reader(request.metadata(), id).await?;
+        let mut tx = self
+            .reader(request.metadata(), id, "academic.profile_read")
+            .await?;
         let (name, account_type, status, version, profile_number): (
             String,
             String,
@@ -238,7 +269,7 @@ impl AcademicRpc for Academics {
         }
         let (start, end) = period(&r.start_date, &r.end_date)?;
         // 학년도 행을 잠가 같은 시점에 등록한 두 학기의 날짜가 겹치지 않게 한다.
-        let (year_start, year_end): (NaiveDate, NaiveDate) = sqlx::query_as(
+        let (year_start, year_end): (Date, Date) = sqlx::query_as(
             "SELECT start_date,end_date FROM academic_years WHERE year=$1 FOR UPDATE",
         )
         .bind(r.year)
@@ -331,7 +362,11 @@ impl AcademicRpc for Academics {
         request: Request<ListPlacementsRequest>,
     ) -> Result<Response<PlacementPage>, Status> {
         let mut tx = self
-            .reader(request.metadata(), request.get_ref().student_id)
+            .reader(
+                request.metadata(),
+                request.get_ref().student_id,
+                "academic.history_read",
+            )
             .await?;
         let result = placements::page(&mut tx, request.into_inner()).await?;
         tx.commit().await.map_err(db_error)?;

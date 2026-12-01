@@ -5,9 +5,12 @@ use std::{env, fs, path::Path};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 /// 인증서와 개인 키 파일 경로를 환경 변수에서 읽어 사용할 Tonic 서버 빌더를 만든다.
-pub(crate) fn server() -> Result<Server> {
+pub(crate) fn server(addr: std::net::SocketAddr) -> Result<Server> {
     let certificate = env::var_os("SBE_GRPC_TLS_CERT_FILE");
     let private_key = env::var_os("SBE_GRPC_TLS_KEY_FILE");
+    if certificate.is_none() && private_key.is_none() && !(addr.ip().is_loopback() && env::var("SBE_GRPC_TLS_ENABLED").as_deref() == Ok("false")) {
+        bail!("gRPC TLS 인증서와 키를 설정하세요. 로컬 개발에서만 명시적으로 평문을 사용할 수 있습니다.");
+    }
     configure(
         certificate.as_deref().map(Path::new),
         private_key.as_deref().map(Path::new),

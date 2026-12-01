@@ -180,12 +180,22 @@ async fn main() -> Result<()> {
             }
         };
 
+        let maintenance = async {
+            loop {
+                if let Err(error) = account_directory::prune_expired(db.pool()).await {
+                    telemetry::log_db_error("accounts.expired_cleanup", None, None, &error);
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        };
+
         // DB가 점검 중이거나 5초를 기다리는 중에도 종료 신호를 받을 수 있다.
         // 둘 다 준비됐으면 shutdown을 먼저 처리한다.
         tokio::select! {
             biased;
             _ = shutdown => {}
             _ = monitor => {}
+            _ = maintenance => {}
         }
 
         // 종료 신호를 받았으니, 이 시점부터 대기 시간을 샌다.
@@ -199,7 +209,7 @@ async fn main() -> Result<()> {
 
     tracing::info!(event = "server.starting", %addr, "gRPC 서버 시작 시도");
 
-    let server = transport::server()?
+    let server = transport::server(addr)?
         .add_service(health_service)
         .add_service(registry_service)
         .add_service(authentication_service)

@@ -5,7 +5,7 @@ use crate::{
     rpc::school::{academic_directory_server::AcademicDirectory as DirectoryService, *},
     security_support::{bearer_hash, global_actor},
 };
-use chrono::NaiveDate;
+use time::Date;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -68,7 +68,7 @@ fn positive(id: i64) -> Result<i64, Status> {
     if id > 0 { Ok(id) } else { Err(invalid()) }
 }
 /// 학사 RPC에서 공통으로 사용하는 연·월·일 형식으로 날짜를 읽는다.
-fn parse_date(s: &str) -> Result<NaiveDate, Status> {
+fn parse_date(s: &str) -> Result<Date, Status> {
     crate::academics::date(s)
 }
 /// 조회 결과의 51번째 행으로 다음 페이지 유무를 판단하고, 반환한 마지막 행의 식별자를 다음 커서에 넣는다.
@@ -126,13 +126,39 @@ impl DirectoryService for AcademicDirectory {
     /// 기준일의 학적을 본인 또는 학사 관리자에게 반환한다. 학생 ID를 생략하면 세션 사용자가 대상이다.
     async fn get_placement(&self, r: Request<DirectoryPlacementRequest>) -> Doc {
         let (mut tx, actor) = self.actor(r.metadata()).await?;
+        let rid = crate::telemetry::request_id(r.metadata());
+        let target = r.get_ref().student_id.unwrap_or(actor.0);
         let v = placement::get(&mut tx, actor, r.into_inner()).await?;
+        if target != actor.0 {
+            crate::academics::audit_read(
+                &mut tx,
+                rid,
+                actor.0,
+                "academic.placement_read",
+                "academic_user",
+                target,
+                json!({}),
+            )
+            .await?;
+        }
         finish(tx, v).await
     }
     /// 학급과 기준일을 기준으로 재학 중인 학생 명단을 조회한다. 처리 함수가 담임 또는 관리자인지 확인한다.
     async fn get_roster(&self, r: Request<DirectoryRosterRequest>) -> Doc {
         let (mut tx, actor) = self.actor(r.metadata()).await?;
+        let rid = crate::telemetry::request_id(r.metadata());
+        let class = r.get_ref().class_id;
         let v = placement::roster(&mut tx, actor, r.into_inner()).await?;
+        crate::academics::audit_read(
+            &mut tx,
+            rid,
+            actor.0,
+            "academic.roster_read",
+            "school_class",
+            class,
+            json!({"date":v["date"]}),
+        )
+        .await?;
         finish(tx, v).await
     }
     /// 인증된 세션으로 학사 기준 정보의 단건·목록 또는 현재 기간을 조회한다.
@@ -150,7 +176,32 @@ impl DirectoryService for AcademicDirectory {
     /// 세션 사용자의 신원·관리 권한과 요청한 동아리를 함께 넘겨 신청, 승인, 탈퇴 또는 조회를 처리한다.
     async fn club_membership(&self, r: Request<ClubMembershipRequest>) -> Doc {
         let (mut tx, actor) = self.actor(r.metadata()).await?;
-        let v = clubs::membership(&mut tx, actor, r.into_inner()).await?;
+        let rid = crate::telemetry::request_id(r.metadata());
+        let r = r.into_inner();
+        let (club, year, target) = (r.club_id, r.year, r.user_id.unwrap_or(actor.0));
+        let action = match MembershipAction::try_from(r.action) {
+            Ok(MembershipAction::History) if target != actor.0 => Some("club.history_read"),
+            Ok(MembershipAction::Members) => Some("club.members_read"),
+            Ok(MembershipAction::Applications) => Some("club.applications_read"),
+            _ => None,
+        };
+        let v = clubs::membership(&mut tx, actor, r).await?;
+        if let Some(action) = action {
+            let mut context = json!({"academicYear":year});
+            if action == "club.history_read" {
+                context["userId"] = json!(target);
+            }
+            crate::academics::audit_read(
+                &mut tx,
+                rid,
+                actor.0,
+                action,
+                "school_club",
+                club,
+                context,
+            )
+            .await?;
+        }
         finish(tx, v).await
     }
     /// 학사 관리자가 지정한 재학 기록의 과거 배정을 정정하고 새 리비전을 돌려준다.

@@ -145,16 +145,38 @@ pub(super) async fn search_audit(a: &mut Access<'_>, q: AuditQuery) -> Result<Au
         .transpose()
         .map_err(|_| invalid())?
         .map(|u| u.to_string());
-    let rows=sqlx::query("SELECT id,actor_type::text,actor_user_id,service_id,action,result::text,resource_type,resource_id,request_id::text,floor(extract(epoch from created_at))::bigint FROM audit_logs
-       WHERE ($1::bigint IS NULL OR id<$1) AND ($2::bigint IS NULL OR actor_user_id=$2)
-       AND ($3::bigint IS NULL OR (resource_type IN ('user','private_profile') AND resource_id=$3::text))
+    let rows=sqlx::query("WITH visible AS (
+        SELECT id, actor_type, CASE WHEN action='auth.login' AND result<>'SUCCESS' THEN NULL ELSE actor_user_id END AS actor_user_id,
+            service_id,action,result,resource_type,
+            CASE WHEN action='auth.login' AND result<>'SUCCESS' OR
+                  NOT $8 AND (action IN ('academic.profile_read','academic.history_read','academic.placement_read','academic.roster_read',
+                       'club.history_read','club.members_read','club.applications_read','event.class_claimed','roster.snapshot_reused',
+                       'roster.delegated_read','roster.snapshot_created','roster.snapshot_read','roster.changes_read')
+                       OR action IN ('delegation.used','delegation.issued') AND resource_type IN ('roster.delegated','timetable.self'))
+                 THEN NULL ELSE resource_id END AS resource_id,
+            request_id,created_at,actor_service_account_id,data
+        FROM audit_logs WHERE CASE WHEN $8 THEN
+              (resource_type='private_profile' AND (event_type='ACCESS' OR action='private_profile.updated'))
+              OR action IN ('academic.profile_read','academic.history_read','academic.placement_read','academic.roster_read',
+                       'club.history_read','club.members_read','club.applications_read','event.class_claimed','roster.snapshot_reused',
+                       'roster.delegated_read','roster.snapshot_created','roster.snapshot_read','roster.changes_read')
+              OR (resource_type IN ('timetable.self','roster.delegated') AND action IN ('delegation.used','delegation.issued'))
+            ELSE resource_type IS DISTINCT FROM 'private_profile' END)
+       SELECT id,actor_type::text,actor_user_id,service_id,action,result::text,resource_type,resource_id,
+          request_id::text,floor(extract(epoch from created_at))::bigint,actor_service_account_id,
+          CASE WHEN action IN ('service.account_issued','service.account_rotated','service.account_revoked','service.account_scopes_changed') THEN (data->>'accountId')::bigint END,
+          CASE WHEN action IN ('role.permission_added','role.permission_removed') THEN (data->>'permissionId')::bigint END,
+          CASE WHEN action='account.status_changed' THEN data->>'previousStatus' END,
+          CASE WHEN action='account.status_changed' THEN data->>'newStatus' END,
+          CASE WHEN action='account.status_changed' THEN (data->>'revision')::bigint END
+       FROM visible WHERE ($1::bigint IS NULL OR id<$1) AND ($2::bigint IS NULL OR actor_user_id=$2)
+       AND ($3::bigint IS NULL OR ((resource_type IN ('user','private_profile') OR $8 AND resource_type='academic_user') AND resource_id=$3::text))
        AND ($4::bigint IS NULL OR service_id=$4) AND ($5::text IS NULL OR request_id=$5)
        AND ($6::timestamptz IS NULL OR created_at>=$6) AND ($7::timestamptz IS NULL OR created_at<$7)
-       AND (CASE WHEN $8 THEN event_type='ACCESS' AND resource_type='private_profile' ELSE resource_type IS DISTINCT FROM 'private_profile' END)
        ORDER BY id DESC LIMIT 21")
        .bind(before(q.before_id)?).bind(before(q.actor_user_id)?).bind(before(q.target_user_id)?).bind(before(q.service_id)?)
        .bind(req_id).bind(from).bind(until).bind(q.privacy)
-       .map(|r:sqlx::postgres::PgRow|AuditRecord{id:r.get(0),actor_type:r.get(1),actor_user_id:r.get(2),service_id:r.get(3),action:r.get(4),result:r.get(5),resource_type:r.get(6),resource_id:r.get(7),request_id:r.get(8),occurred_at:r.get(9)})
+       .map(|r:sqlx::postgres::PgRow|AuditRecord{id:r.get(0),actor_type:r.get(1),actor_user_id:r.get(2),service_id:r.get(3),action:r.get(4),result:r.get(5),resource_type:r.get(6),resource_id:r.get(7),request_id:r.get(8),occurred_at:r.get(9),actor_service_account_id:r.get(10), target_service_account_id:r.get(11), permission_id:r.get(12), previous_status:r.get(13), new_status:r.get(14), revision:r.get(15)})
        .fetch_all(&mut *a.tx).await.map_err(db_error)?;
     let (entries, next_before_id) = page(rows, |x| x.id);
     Ok(AuditPage {

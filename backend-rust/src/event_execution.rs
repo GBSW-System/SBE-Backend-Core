@@ -6,12 +6,12 @@ pub use dispatch::run;
 use crate::{
     database::Database,
     rpc::execution::{event_execution_server::EventExecution as ExecutionRpc, *},
-    school_services::require_service,
+    school_services::{require_service, require_service_account},
     security_support::{bearer_hash, require_global},
     telemetry,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
 use tonic::{Request, Response, Status};
@@ -183,13 +183,14 @@ impl ExecutionRpc for EventExecution {
             .ok_or_else(|| Status::invalid_argument("구독 여부가 필요합니다."))?;
         let mut tx = self.db.pool().begin().await.map_err(db_error)?;
         let actor = require_global(&mut tx, &hash, "core.services.manage").await?;
-        let active: bool =
-            sqlx::query_scalar("SELECT status='ACTIVE' FROM services WHERE id=$1 FOR NO KEY UPDATE")
-                .bind(req.service_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_error)?
-                .ok_or_else(|| Status::not_found("서비스를 찾을 수 없습니다."))?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT status='ACTIVE' FROM services WHERE id=$1 FOR NO KEY UPDATE",
+        )
+        .bind(req.service_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::not_found("서비스를 찾을 수 없습니다."))?;
         if enabled && !active {
             return Err(Status::failed_precondition(
                 "활성화된 서비스만 구독할 수 있습니다.",
@@ -240,7 +241,7 @@ impl ExecutionRpc for EventExecution {
         let scheduled = req
             .run_at_unix_seconds
             .filter(|&v| (0..=253402300799).contains(&v))
-            .and_then(|v| DateTime::<Utc>::from_timestamp(v, 0))
+            .and_then(|v| OffsetDateTime::from_unix_timestamp(v).ok())
             .ok_or_else(|| Status::invalid_argument("예약 시각은 Unix 초 단위입니다."))?;
         if !valid_key(&req.task_key, 64) || !valid_key(&req.idempotency_key, 128) {
             return Err(Status::invalid_argument(
@@ -248,16 +249,38 @@ impl ExecutionRpc for EventExecution {
             ));
         }
         let payload = serde_json::json!({"taskKey":req.task_key});
-        let id: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO jobs(service_id,job_type,payload,schedule_key,available_at,scheduled_for)
-             VALUES ($1,$2,$3,$4,$5,$5) ON CONFLICT(service_id,schedule_key) DO NOTHING RETURNING id"
-        ).bind(service).bind(TASK).bind(&payload).bind(&req.idempotency_key).bind(scheduled).fetch_optional(&mut *tx).await.map_err(db_error)?;
-        let id = match id {
-            Some(id) => id,
-            None => sqlx::query_scalar(
-                "SELECT id FROM jobs WHERE service_id=$1 AND schedule_key=$2 AND payload=$3 AND scheduled_for=$4"
-            ).bind(service).bind(req.idempotency_key).bind(payload).bind(scheduled)
-            .fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or_else(|| Status::aborted("같은 멱등 키로 다른 작업이 예약되었습니다."))?,
+        // 같은 서비스의 두 신규 예약이 동시에 남은 한 칸을 차지할 수 없도록 직렬화한다.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('jobs.schedule:'||$1::bigint::text,0))",
+        )
+        .bind(service)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let existing:Option<(i64, bool)>=sqlx::query_as("SELECT id,payload=$3 AND scheduled_for=$4 FROM jobs WHERE service_id=$1 AND schedule_key=$2")
+            .bind(service).bind(&req.idempotency_key).bind(&payload).bind(scheduled).fetch_optional(&mut *tx).await.map_err(db_error)?;
+        let id = match existing {
+            Some((id, true)) => id,
+            Some(_) => {
+                return Err(Status::aborted(
+                    "같은 멱등 키로 다른 작업이 예약되었습니다.",
+                ));
+            }
+            None => {
+                if scheduled > OffsetDateTime::now_utc() + time::Duration::days(30) {
+                    return Err(Status::invalid_argument("예약 가능 기간은 30일입니다."));
+                }
+                let (pending, daily):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status IN ('PENDING','RUNNING')),count(*) FILTER(WHERE created_at>statement_timestamp()-interval '1 day') FROM jobs WHERE service_id=$1 AND schedule_key IS NOT NULL AND (status IN ('PENDING','RUNNING') OR created_at>statement_timestamp()-interval '1 day')")
+                    .bind(service).fetch_one(&mut *tx).await.map_err(db_error)?;
+                if pending >= 256 || daily >= 1024 {
+                    return Err(Status::resource_exhausted(
+                        "서비스 예약 한도에 도달했습니다.",
+                    ));
+                }
+                sqlx::query_scalar("INSERT INTO jobs(service_id,job_type,payload,schedule_key,available_at,scheduled_for)
+                    VALUES ($1,$2,$3,$4,GREATEST(statement_timestamp(),$5),$5) RETURNING id")
+                    .bind(service).bind(TASK).bind(&payload).bind(&req.idempotency_key).bind(scheduled).fetch_one(&mut *tx).await.map_err(db_error)?
+            }
         };
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(JobId { job_id: id }))
@@ -286,14 +309,39 @@ impl ExecutionRpc for EventExecution {
 
     /// 호출 서비스에서 지금 처리할 수 있는 작업 한 건에 리스를 발급한다. 작업이 없으면 응답의 job 필드를 비워 둔다.
     async fn claim_job(&self, request: Request<()>) -> Result<Response<ClaimJobResponse>, Status> {
-        let (mut tx, service) = self.worker(request.metadata(), "events.consume").await?;
+        let rid = telemetry::request_id(request.metadata());
+        let hash = bearer_hash(request.metadata())?;
+        let mut tx = self.db.pool().begin().await.map_err(db_error)?;
+        let account = require_service_account(&mut tx, &hash, "events.consume").await?;
+        let service = account.service_id;
+        sqlx::query(
+            "INSERT INTO service_dispatch_state(service_id) VALUES ($1) ON CONFLICT DO NOTHING",
+        )
+        .bind(service)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let last: bool = sqlx::query_scalar(
+            "SELECT last_was_event FROM service_dispatch_state WHERE service_id=$1 FOR UPDATE",
+        )
+        .bind(service)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
         let lease_token = Uuid::new_v4().to_string();
         let job: Option<Claimed> = sqlx::query_as(include_str!("event_execution/claim.sql"))
             .bind(service)
             .bind(receipt_hash(&lease_token))
+            .bind(account.account_id)
+            .bind(last)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?;
+        if let Some(j) = job.as_ref().filter(|j| j.event_id.is_some()) {
+            sqlx::query("INSERT INTO audit_logs(request_id,service_id,actor_type,actor_service_account_id,event_type,action,resource_type,resource_id,result,data)
+                VALUES($1,$2,'SERVICE',$3,'ACCESS','event.class_claimed','academic_event',$4,'SUCCESS',jsonb_build_object('attempt',$5::bigint,'jobId',$6::bigint))")
+                .bind(rid.to_string()).bind(service).bind(account.account_id).bind(&j.event_id).bind(j.attempts).bind(j.id).execute(&mut *tx).await.map_err(db_error)?;
+        }
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(ClaimJobResponse {
             job: job.map(|j| JobDelivery {
