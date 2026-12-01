@@ -5,6 +5,7 @@ import com.mirukusora26.sbe.academic.AcademicDirectoryController;
 import com.mirukusora26.sbe.access.AccountDirectoryController;
 import com.mirukusora26.sbe.access.BootstrapAccountController;
 import com.mirukusora26.sbe.bridge.SchoolBridgeController;
+import com.mirukusora26.sbe.chat.ChatController;
 import com.mirukusora26.sbe.execution.EventExecutionController;
 import com.mirukusora26.sbe.operations.OperationsController;
 import com.mirukusora26.sbe.operations.ServicePortsController;
@@ -73,6 +74,7 @@ public class WebSecurityConfig {
                         AcademicDirectoryController.writeMatchers(),
                         OperationsController.writeMatchers(),
                         SchoolBridgeController.writeMatchers(),
+                        ChatController.writeMatchers(),
                         ServicePortsController.writeMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         var reads = Stream.of(SchoolServiceController.readMatchers(), AcademicController.readMatchers(),
@@ -81,6 +83,7 @@ public class WebSecurityConfig {
                         AcademicDirectoryController.readMatchers(),
                         OperationsController.readMatchers(),
                         SchoolBridgeController.readMatchers(),
+                        ChatController.readMatchers(),
                         ServicePortsController.readMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         return http

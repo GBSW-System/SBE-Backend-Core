@@ -10,6 +10,11 @@ pub(crate) mod bridge {
     tonic::include_proto!("sbe.bridge.v1");
 }
 
+/// 인증된 사용자의 채팅방, 메시지, AI 응답을 저장하는 계약.
+pub(crate) mod chat {
+    tonic::include_proto!("sbe.chat.v1");
+}
+
 /// 사용자 계정, 개인정보, 환경설정과 접근 권한을 관리하는 계약.
 pub(crate) mod directory {
     tonic::include_proto!("sbe.directory.v1");

@@ -5,6 +5,7 @@ mod academics;
 mod access_admin;
 mod account_directory;
 mod authentication;
+mod chat;
 mod database;
 mod event_execution;
 mod gateway_auth;
@@ -123,6 +124,10 @@ async fn main() -> Result<()> {
         service_ports::PortRegistry::new(db.clone()),
         gateway_auth.clone(),
     );
+    let chat_service = rpc::chat::chat_server::ChatServer::with_interceptor(
+        chat::ChatHandler::new(db.clone()),
+        gateway_auth.clone(),
+    );
     let worker_db = db.clone();
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
@@ -185,6 +190,9 @@ async fn main() -> Result<()> {
                 if let Err(error) = account_directory::prune_expired(db.pool()).await {
                     telemetry::log_db_error("accounts.expired_cleanup", None, None, &error);
                 }
+                if let Err(error) = chat::prune_expired(db.pool()).await {
+                    telemetry::log_db_error("chat.expired_cleanup", None, None, &error);
+                }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         };
@@ -222,6 +230,7 @@ async fn main() -> Result<()> {
         .add_service(operations_service)
         .add_service(school_bridge_service)
         .add_service(port_service)
+        .add_service(chat_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.
