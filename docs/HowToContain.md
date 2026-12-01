@@ -12,6 +12,8 @@
 
 ## 시작하기
 
+아래 명령은 `SBackEnd`와 `SLBE`가 나란히 있는 상위 폴더에서 시작합니다.
+
 ### 0. 계정 발급하기
 
 `core.services.manage` 권한이 있는 관리자로 `POST /api/sbe/auth/login`에 로그인해 `accessToken`을 받습니다. 2단계까지 같은 터미널을 사용하세요.
@@ -44,7 +46,7 @@ SLBE에는 포트 보고용 `ports.report`와 학교 등록 시 사용자 권한
 아래 명령은 최초 한 번 실행합니다. `.env`에 `SBE_SERVICE_ID`와 `SBE_SERVICE_TOKEN`이 이미 있으면 3단계로 이동하세요. [기존 계정의 권한 변경·토큰 교체·폐기](bashCollection.md#service-accounts)
 
 ```zsh
-ENV_FILE=./.env
+ENV_FILE=./SLBE/.env
 (
   set -eo pipefail
   umask 077
@@ -63,11 +65,10 @@ SLBE의 `.env`에서 `SBE_API_URL=http://127.0.0.1:8080/api/sbe`, `SERVER_PORT=8
 Docker Desktop과 JDK 25를 준비하고, SLBE의 `.env`에 전용 DB 비밀번호 `SLBE_DB_PASSWORD`를 설정합니다. 기존 볼륨을 사용한다면 처음 생성할 때 사용한 비밀번호를 넣으세요. Spring Boot가 Compose로 **SLBE 전용 PostgreSQL**을 띄우고, Gradle이 Java 앱을 실행합니다.
 
 ```zsh
-cd /Users/drewdrew/SBE/SLBE
-./gradlew bootRun
+(cd ./SLBE && ./gradlew bootRun)
 ```
 
-기존 PostgreSQL을 쓰려면 SLBE 전용 DB를 준비하고 `SPRING_DATASOURCE_URL`(예: `jdbc:postgresql://127.0.0.1:5432/slbe`), `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`를 환경변수로 설정합니다. 위 실행 명령 앞에 `SPRING_DOCKER_COMPOSE_ENABLED=false`를 추가하세요.
+기존 PostgreSQL을 쓰려면 SLBE 전용 DB를 준비하고 `SPRING_DATASOURCE_URL`(예: `jdbc:postgresql://127.0.0.1:5432/slbe`), `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`를 환경변수로 설정합니다. 괄호 안의 `./gradlew bootRun` 앞에 `SPRING_DOCKER_COMPOSE_ENABLED=false`를 붙이세요.
 
 ### 4. 연결 확인하기
 
@@ -82,7 +83,7 @@ curl -fsS "http://127.0.0.1:8081/api/slbe/schools/$SCHOOL_ID/meals?date=$MEAL_DA
 
 ### 5. 시간표 서비스도 연결하기
 
-1. 0~2단계를 `PROJECT_NAME=stbe`, 계정 이름 `stbe-local`, scopes `["ports.report","timetable.self","timetable.manage"]`로 반복하고 발급값은 `SBE/STBE/.env`에 저장합니다.
+1. 상위 폴더에서 0~2단계를 `PROJECT_NAME=stbe`, 계정 이름 `stbe-local`, scopes `["ports.report","timetable.self","timetable.manage"]`, `ENV_FILE=./STBE/.env`로 반복합니다.
 2. STBE의 `.env`에 전용 DB 비밀번호 `STBE_DB_PASSWORD`를 설정하고 STBE에서 `./gradlew bootRun`을 실행합니다. 기본 포트는 8082입니다. 자체 PostgreSQL에 연결할 때는 3단계와 같이 Compose를 끄고 STBE 전용 데이터베이스의 JDBC 접속 정보를 지정하세요.
 3. 시간표 서비스 ID가 17이라면 로그인한 사용자가 코어 `POST /api/sbe/me/delegations`에 `{"serviceId":17,"scope":"timetable.self"}`를 보내면 `token`을 받습니다. 이 토큰을 Bearer 헤더로 보내 `GET /api/stbe/me/week?date=2026-11-30`을 호출하세요. 수업 저장 시에는 `timetable.manage` 위임이 필요합니다.
 
