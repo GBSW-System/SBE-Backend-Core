@@ -43,6 +43,23 @@ class RequestBoundaryFilterTest {
         assertThat(res.getStatus()).isEqualTo(401);
     }
 
+    @Test void localOnlyPathNeedsLoopbackPeerButNoBearerToken() throws Exception {
+        var local = request("/admin/create", 0, false);
+        local.removeHeader("Authorization");
+        local.setContent("{}".getBytes(StandardCharsets.UTF_8));
+        var forwarded = new boolean[1];
+        filter.doFilter(local, new MockHttpServletResponse(), (r, response) -> forwarded[0] = true);
+        assertThat(forwarded[0]).isTrue();
+
+        var remote = request("/admin/create", 0, false);
+        remote.setRemoteAddr("192.0.2.1");
+        remote.setSecure(true);
+        var res = new MockHttpServletResponse();
+        filter.doFilter(remote, res, (r, response) -> { throw new AssertionError("원격 요청이 전달됨"); });
+        assertThat(res.getStatus()).isEqualTo(403);
+        assertThat(res.getContentAsString()).contains("LOCAL_ONLY");
+    }
+
     @Test void listenersOnNonLoopbackAddressesRequireTls() {
         var factory = org.mockito.Mockito.mock(org.springframework.boot.web.server.AbstractConfigurableWebServerFactory.class);
         var policy = new WebSecurityConfig.GatewayListenerPolicy();

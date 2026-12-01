@@ -2,7 +2,7 @@
 
 급식·시간표 등 Java 서브 백엔드가 **Spring `RestClient`로 코어 REST API를 호출하는 방법**을 정리합니다. 각 API 표에서 경로·인증·요청 필드와 Java 응답 타입을 확인할 수 있습니다.
 
-Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 95개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
+Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 97개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
 
 실행 환경은 패치된 JDK 25.0.5 이상과 PostgreSQL 18.7 이상을 사용합니다. 코어는 마이그레이션 전에 실제 DB 서버 버전을 확인합니다. 기존 5432 서버를 사용하는 경우 먼저 데이터 백업과 DB의 마이너 버전 업데이트를 완료하세요.
 
@@ -179,7 +179,7 @@ public record AdminPermissionReader(RestClient core) {
 | --- | --- | --- |
 | 400 | `INVALID_ARGUMENT`, `INVALID_REQUEST_BODY` | 입력값, JSON 형식 또는 필수 필드 확인 |
 | 401 | `AUTHENTICATION_REQUIRED` | 토큰 누락·만료·폐기 등 인증 오류. `WWW-Authenticate: Bearer`가 함께 올 수 있습니다. |
-| 403 | `PERMISSION_DENIED` | 인증은 유효하지만 작업에 필요한 권한 부족 |
+| 403 | `PERMISSION_DENIED`, `LOCAL_ONLY`, `BOOTSTRAP_LIMIT_REACHED` | 인증은 유효하지만 작업에 필요한 권한 부족. `POST /admin/create`는 로컬이 아닌 호출 또는 2회 한도 소진 |
 | 404 | 대상별 코드 | 서비스·계정·리비전 등 요청 대상이 없음 |
 | 409 | `REVISION_CONFLICT` 등 | 오래된 리비전, 중복 또는 상태 충돌. 대상의 현재 값을 다시 조회합니다. |
 | 429 | `RESOURCE_EXHAUSTED` | 동시 작업 등 처리 한도 도달 |
@@ -205,6 +205,7 @@ public record AdminPermissionReader(RestClient core) {
 | `DELETE /me/sessions/{sessionId}` | 본인 | 경로의 세션 ID | `204` · 내 세션 한 개 폐기 |
 | `DELETE /admin/users/{userId}/sessions` | 계정 | 경로의 사용자 ID | `204` · 대상의 모든 세션 폐기 |
 | `POST /admin/users/{userId}/invitations` | 계정 | 본문 `{loginId: String}` | `201 Ticket` · 로그인 자격증명이 아직 없는 PENDING 또는 ACTIVE 계정에 초대 티켓 발급 |
+| `POST /admin/create` | 로컬 전용 | 본문 `{loginId: String, password: String, name: String, accountType?: String}` | `201 {userId: long, loginId: String, remainingUses: int}` · 최초 관리자 계정 생성. 활성 시스템 권한 전부를 부여하며 누적 2회까지만 성공 |
 | `POST /auth/activate` | 공개 | 본문 `{token: String, newPassword: String}` | `204` · 초대 티켓 사용, 로그인 자격증명 설정 및 계정 활성화 |
 | `POST /auth/password-reset/requests` | 공개 | 본문 `{loginId: String}` | `202` · 관리자에게 재설정 요청. 형식이 유효한 미등록 아이디에도 같은 응답 |
 | `GET /admin/password-reset/requests` | 계정 | 쿼리 `afterId?: Long` | `200 Page<User>` · 최근 24시간 이내 접수된 대기 요청, 접수 시각은 `resetRequestedAt` |
@@ -215,6 +216,10 @@ public record AdminPermissionReader(RestClient core) {
 
 - `SessionToken` = `{accessToken: String, expiresAtUnixSeconds: long}`. `Ticket` = `{token: String, expiresAt: long}`. `SessionView` = `{id: long, createdAt: long, expiresAt: long, current: boolean}`. 시간은 Unix 초다. 로그인 응답의 `accessToken`은 후속 요청의 Bearer 값이고, `Ticket.token`은 초대·재설정 완료 본문에 넣는다. 티켓은 일회용이며 유효시간은 15분이다. 같은 사용자의 티켓을 재발급하면 이전 티켓이 교체된다.
 - 로그인 아이디는 최대 100자이며 비밀번호는 UTF-8 최대 1,024바이트다. 새 비밀번호는 최소 12자이며 NUL은 허용하지 않는다. 로그인 본문이 16 KiB를 초과하면 `413 LOGIN_BODY_TOO_LARGE`, 유효하지 않은 자격증명·잠긴 계정·만료된 티켓은 `401`이다. 같은 접속 출처에서 같은 계정으로 실패하면 지연이 늘고, 첫 실패부터 15분인 창에서 5회 실패하면 해당 조합의 로그인이 제한된다. 코어는 출처당 10초에 20회까지 처리한다. 게이트웨이는 실제 연결의 원격 주소를 전달하며 프록시 뒤에서는 그 프록시를 같은 출처로 취급한다. 비밀번호 변경은 계정별 15분에 5회까지다. 로그인·티켓 발급 응답에는 `Cache-Control: no-store`가 적용된다.
+- `POST /admin/create`는 Bearer 토큰 없이 호출하는 **최초 관리자 부트스트랩**이다. 연결의 양끝(원격·로컬 주소)이 루프백이고 `Host`가 `localhost`·`127.0.0.1`·`[::1]`일 때만 받으며, `X-Forwarded-For` 같은 헤더는 신뢰하지 않는다. 조건에 맞지 않으면 `403 LOCAL_ONLY`다. 예: `curl -X POST http://127.0.0.1:8080/api/sbe/admin/create -H 'Content-Type: application/json' -d '{"loginId":"root","password":"12자-이상-비밀번호","name":"관리자"}'`
+  - `accountType`은 `STUDENT`·`TEACHER`·`OTHER`·`OFFICIAL`이며 생략하면 `OTHER`다. 로그인 아이디와 이름은 각각 최대 100자, 비밀번호는 최소 12자다. 본문은 16 KiB까지이며 응답에 비밀번호는 담기지 않는다.
+  - 성공한 생성은 DB(`bootstrap_account_quota`)에 누적 기록되어 재시작해도 **전체 2회**까지만 허용한다. 동시 요청도 2회를 넘지 못한다. 한도를 모두 쓰면 `403 BOOTSTRAP_LIMIT_REACHED`, 로그인 아이디 중복은 `409 ACCOUNT_CONFLICT`, 입력 오류는 `400`이다. 실패한 요청은 횟수를 소모하지 않는다.
+  - 만든 계정은 즉시 ACTIVE이며 활성 시스템 권한 전체(`core.access.manage` 포함)를 만료 없이 직접 허용으로 받는다. 생성은 감사 로그(`account.bootstrap_created`)와 사용자 이력에 남는다.
 - 시스템·서비스 권한 보유자의 티켓 발급·사용, 계정 변경, 전체 세션 폐기에는 기간 제한 없는 접근 관리자 권한도 필요하다. 관리자는 검증된 학교 연락 채널로 소유자를 확인한 뒤 15분짜리 티켓을 전달한다.
 - 활성 세션은 계정마다 10개까지 유지한다. 새 로그인이 한도를 넘으면 가장 오래된 세션이 폐기된다. 만료·폐기 세션은 주기적으로 정리한다. 배포 후 클라이언트는 세션·이력 목록을 새로 읽고 반환받은 ID와 커서를 사용한다.
 
@@ -620,6 +625,7 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | `IssueTicket` | [`IssueTicketRequest`](#pb-sbe-directory-v1-issueticketrequest) | [`IssuedTicket`](#pb-sbe-directory-v1-issuedticket) | 초대·재설정 티켓 발급 |
 | `RedeemTicket` | [`RedeemTicketRequest`](#pb-sbe-directory-v1-redeemticketrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 티켓 사용 및 비밀번호 설정 |
 | `RequestPasswordReset` | [`ResetRequest`](#pb-sbe-directory-v1-resetrequest) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 비밀번호 재설정 요청 접수 |
+| `DismissResetRequest` | [`UserTarget`](#pb-sbe-directory-v1-usertarget) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 검토한 비밀번호 재설정 요청 반려 |
 | `ListResetRequests` | [`PageRequest`](#pb-sbe-directory-v1-pagerequest) | [`UserPage`](#pb-sbe-directory-v1-userpage) | 재설정 요청 목록 조회 |
 | `ChangePassword` | [`PasswordChange`](#pb-sbe-directory-v1-passwordchange) | [`google.protobuf.Empty`](#pb-google-protobuf-empty) | 본인 비밀번호 변경 |
 | `GetUser` | [`UserTarget`](#pb-sbe-directory-v1-usertarget) | [`UserSummary`](#pb-sbe-directory-v1-usersummary) | 사용자 요약 조회 |
@@ -639,6 +645,7 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | `ListRolePermissions` | [`RolePageRequest`](#pb-sbe-directory-v1-rolepagerequest) | [`CatalogPage`](#pb-sbe-directory-v1-catalogpage) | 역할에 연결된 권한 목록 |
 | `EffectivePermissions` | [`UserPageRequest`](#pb-sbe-directory-v1-userpagerequest) | [`EffectivePage`](#pb-sbe-directory-v1-effectivepage) | 사용자의 권한별 판정과 출처 조회 |
 | `UserHistory` | [`UserPageRequest`](#pb-sbe-directory-v1-userpagerequest) | [`HistoryPage`](#pb-sbe-directory-v1-historypage) | 사용자 변경 이력 조회 |
+| `CreateBootstrapAccount` | [`BootstrapAccountRequest`](#pb-sbe-directory-v1-bootstrapaccountrequest) | [`BootstrapAccountResult`](#pb-sbe-directory-v1-bootstrapaccountresult) | 최초 관리자 생성(누적 2회 한도). 로컬 확인은 게이트웨이가 담당 |
 
 **sbe.directory.v1 메시지 필드** · [계약 파일](../contract/proto/account_directory.proto)
 
@@ -675,6 +682,8 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | <a id="pb-sbe-directory-v1-effectivepage"></a>`EffectivePage` | `items: EffectivePermission[]`, `next_after_id?: int64` |
 | <a id="pb-sbe-directory-v1-historyentry"></a>`HistoryEntry` | `id: int64`, `event_type: string`, `actor_user_id?: int64`, `recorded_at: int64` |
 | <a id="pb-sbe-directory-v1-historypage"></a>`HistoryPage` | `items: HistoryEntry[]`, `next_after_id?: int64` |
+| <a id="pb-sbe-directory-v1-bootstrapaccountrequest"></a>`BootstrapAccountRequest` | `login_id: string`, `password: string`, `name: string`, `account_type: string` |
+| <a id="pb-sbe-directory-v1-bootstrapaccountresult"></a>`BootstrapAccountResult` | `user_id: int64`, `remaining_uses: int32` |
 | <a id="pb-sbe-directory-v1-ticketpurpose"></a>`TicketPurpose` | `TICKET_PURPOSE_UNSPECIFIED=0`, `TICKET_PURPOSE_INVITE=1`, `TICKET_PURPOSE_RESET=2` |
 | <a id="pb-sbe-directory-v1-catalogkind"></a>`CatalogKind` | `CATALOG_KIND_UNSPECIFIED=0`, `CATALOG_KIND_ROLE=1`, `CATALOG_KIND_PERMISSION=2` |
 

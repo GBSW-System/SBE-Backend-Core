@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+mod bootstrap;
 mod catalog;
 mod credentials;
 #[cfg(test)]
@@ -362,6 +363,13 @@ impl account_directory_server::AccountDirectory for AccountDirectory {
         req: Request<UserPageRequest>,
     ) -> Result<Response<HistoryPage>, Status> {
         users::user_history(self, req).await
+    }
+    /// 로컬 게이트웨이가 전달한 최초 관리자 생성 요청을 누적 2회 한도 안에서 처리한다.
+    async fn create_bootstrap_account(
+        &self,
+        req: Request<BootstrapAccountRequest>,
+    ) -> Result<Response<BootstrapAccountResult>, Status> {
+        bootstrap::create_bootstrap_account(self, req).await
     }
 }
 

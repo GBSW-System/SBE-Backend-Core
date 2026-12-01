@@ -28,6 +28,7 @@ service AccountDirectory {
   rpc ListRolePermissions(RolePageRequest) returns (CatalogPage);
   rpc EffectivePermissions(UserPageRequest) returns (EffectivePage);
   rpc UserHistory(UserPageRequest) returns (HistoryPage);
+  rpc CreateBootstrapAccount(BootstrapAccountRequest) returns (BootstrapAccountResult);
 }
 enum TicketPurpose { TICKET_PURPOSE_UNSPECIFIED=0; TICKET_PURPOSE_INVITE=1; TICKET_PURPOSE_RESET=2; }
 enum CatalogKind { CATALOG_KIND_UNSPECIFIED=0; CATALOG_KIND_ROLE=1; CATALOG_KIND_PERMISSION=2; }
@@ -62,3 +63,5 @@ message EffectivePermission { int64 id=1; string code=2; optional int64 service_
 message EffectivePage { repeated EffectivePermission items=1; optional int64 next_after_id=2; }
 message HistoryEntry { int64 id=1; string event_type=2; optional int64 actor_user_id=3; int64 recorded_at=4; optional string previous_status=5; optional string new_status=6; optional int64 revision=7; }
 message HistoryPage { repeated HistoryEntry items=1; optional int64 next_after_id=2; }
+message BootstrapAccountRequest { string login_id=1; string password=2; string name=3; string account_type=4; }
+message BootstrapAccountResult { int64 user_id=1; int32 remaining_uses=2; }

@@ -40,3 +40,7 @@ out/
 /.env
 
 /.sbe-local-tls*/
+.claude-flow
+.swarm
+
+docs/forAdmin.md

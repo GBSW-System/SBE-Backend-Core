@@ -29,6 +29,7 @@ repositories {
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-security")
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.1")
     implementation("com.google.guava:guava:33.7.2-jre")
     implementation("io.grpc:grpc-stub")
     implementation("io.grpc:grpc-protobuf")
