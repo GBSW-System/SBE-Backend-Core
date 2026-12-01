@@ -68,6 +68,7 @@ message AccessAuditEntry {
   int64 resource_id = 6;
   string request_id = 7;
   int64 occurred_at_unix_seconds = 8;
+  optional int64 expires_at_unix_seconds = 9;
 }
 
 message ListAccessAuditResponse {

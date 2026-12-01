@@ -104,7 +104,7 @@ class SecurityController {
             return ApiError.response(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT");
         }
 
-        var result = client.login(loginId, secret);
+        var result = client.login(loginId, secret, request.getRemoteAddr());
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(new SessionToken(result.getAccessToken(), result.getExpiresAtUnixSeconds()));
     }
@@ -214,7 +214,7 @@ class SecurityController {
         var body = json.createObjectNode();
         var entries = body.putArray("entries");
         for (var entry : result.getEntriesList()) {
-            entries.addObject()
+            var item = entries.addObject()
                     .put("id", entry.getId())
                     .put("actorUserId", entry.getActorUserId())
                     .put("userId", entry.getUserId())
@@ -223,6 +223,7 @@ class SecurityController {
                     .put("resourceId", entry.getResourceId())
                     .put("requestId", entry.getRequestId())
                     .put("occurredAtUnixSeconds", entry.getOccurredAtUnixSeconds());
+            if (entry.hasExpiresAtUnixSeconds()) item.put("expiresAtUnixSeconds", entry.getExpiresAtUnixSeconds());
         }
         if (result.hasNextBeforeId()) {
             body.put("nextBeforeId", result.getNextBeforeId());

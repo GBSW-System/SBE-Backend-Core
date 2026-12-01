@@ -44,9 +44,8 @@ pub(super) async fn membership(
                  FROM school_club_members m JOIN users u ON u.id=m.user_id WHERE m.club_id=$1 AND m.academic_year=$2 AND m.user_id>$3 AND m.left_at IS NULL ORDER BY m.user_id LIMIT 51"
             } else {
                 "SELECT jsonb_build_object('userId',a.user_id,'name',u.name,'appliedAt',a.recorded_at)
-                 FROM (SELECT DISTINCT ON (user_id) user_id,action,recorded_at FROM club_application_history
-                 WHERE club_id=$1 AND academic_year=$2 AND user_id>$3 ORDER BY user_id,id DESC) a JOIN users u ON u.id=a.user_id
-                 WHERE a.action='APPLY' ORDER BY a.user_id LIMIT 51"
+                 FROM club_application_state a JOIN users u ON u.id=a.user_id
+                 WHERE a.club_id=$1 AND a.academic_year=$2 AND a.user_id>$3 AND a.action='APPLY' ORDER BY a.user_id LIMIT 51"
             };
             let rows = sqlx::query_scalar(sql)
                 .bind(club)
@@ -61,8 +60,9 @@ pub(super) async fn membership(
             if !staff && target != actor {
                 return Err(denied());
             }
-            let rows=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'action',action,'recordedAt',recorded_at) FROM club_application_history
-                 WHERE club_id=$1 AND academic_year=$2 AND user_id=$3 AND id>$4 ORDER BY id LIMIT 51")
+            let rows=sqlx::query_scalar("SELECT jsonb_build_object('id',local_revision,'action',action,'recordedAt',recorded_at,
+                    'actorKind',CASE WHEN actor_id IS NULL THEN 'UNKNOWN' WHEN actor_id=user_id THEN 'SELF' ELSE 'STAFF' END) FROM club_application_history
+                 WHERE club_id=$1 AND academic_year=$2 AND user_id=$3 AND local_revision>$4 ORDER BY local_revision LIMIT 51")
                 .bind(club).bind(r.year).bind(target).bind(r.after_id).fetch_all(db).await.map_err(error)?;
             return Ok(page(rows, "id"));
         }
@@ -81,10 +81,19 @@ pub(super) async fn membership(
         sqlx::query("SELECT s.user_id FROM student_profiles s JOIN users u ON u.id=s.user_id WHERE s.user_id=$1 AND u.status='ACTIVE' AND u.account_type='STUDENT' FOR SHARE OF s,u")
             .bind(target).fetch_optional(&mut *db).await.map_err(error)?.ok_or_else(missing)?;
     }
-    let last:Option<String>=sqlx::query_scalar("SELECT action FROM club_application_history WHERE club_id=$1 AND academic_year=$2 AND user_id=$3 ORDER BY id DESC LIMIT 1")
+    let last:Option<String>=sqlx::query_scalar("SELECT action FROM club_application_state WHERE club_id=$1 AND academic_year=$2 AND user_id=$3")
         .bind(club).bind(r.year).bind(target).fetch_optional(&mut *db).await.map_err(error)?;
     let member:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM school_club_members WHERE club_id=$1 AND academic_year=$2 AND user_id=$3 AND left_at IS NULL)")
         .bind(club).bind(r.year).bind(target).fetch_one(&mut *db).await.map_err(error)?;
+    if action == Apply {
+        let (recent,yearly):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER (WHERE recorded_at > statement_timestamp()-interval '1 hour'),count(*) FROM club_application_history WHERE club_id=$1 AND academic_year=$2 AND user_id=$3 AND action='APPLY'")
+            .bind(club).bind(r.year).bind(target).fetch_one(&mut *db).await.map_err(error)?;
+        if recent >= 6 || yearly >= 48 {
+            return Err(Status::resource_exhausted(
+                "동아리 재신청 한도에 도달했습니다.",
+            ));
+        }
+    }
     let pending = last.as_deref() == Some("APPLY");
     match action {
         Apply if !member && !pending => {}
@@ -104,7 +113,7 @@ pub(super) async fn membership(
             ));
         }
     }
-    let revision:i64=sqlx::query_scalar("INSERT INTO club_application_history(club_id,academic_year,user_id,action,actor_id) VALUES($1,$2,$3,$4,$5) RETURNING id")
+    let revision:i64=sqlx::query_scalar("INSERT INTO club_application_history(club_id,academic_year,user_id,action,actor_id) VALUES($1,$2,$3,$4,$5) RETURNING local_revision")
         .bind(club).bind(r.year).bind(target).bind(action.as_str_name()).bind(actor).fetch_one(db).await.map_err(error)?;
     Ok(json!({"userId":target,"action":action.as_str_name(),"revision":revision}))
 }

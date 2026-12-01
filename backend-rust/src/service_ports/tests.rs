@@ -153,7 +153,7 @@ async fn replace_withdraw_and_enforce_owner_under_race(pool: PgPool) -> anyhow::
             .into_inner()
             .expires_at;
         assert!(
-            (chrono::Utc::now().timestamp() + 87..=chrono::Utc::now().timestamp() + 91)
+            (time::OffsetDateTime::now_utc().unix_timestamp() + 87..=time::OffsetDateTime::now_utc().unix_timestamp() + 91)
                 .contains(&expires)
         );
     }
@@ -299,5 +299,18 @@ async fn pagination_preserves_order_on_renewal(pool: PgPool) -> anyhow::Result<(
             .code(),
         Code::InvalidArgument
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn instance_budget_allows_renewal_and_reclaims_revoked_owner(pool: PgPool) -> anyhow::Result<()> {
+    let api=setup(&pool).await?;
+    for n in 0..64 {
+        api.report_ports(report(&format!("slot-{n}"),vec![port("http",8091)],"ops-base")).await?;
+    }
+    api.report_ports(report("slot-0",vec![port("http",8091)],"ops-base")).await?;
+    assert_eq!(api.report_ports(report("extra",vec![port("http",8091)],"ops-base")).await.unwrap_err().code(), Code::ResourceExhausted);
+    sqlx::query("UPDATE service_accounts SET status='REVOKED' WHERE id=91").execute(&pool).await?;
+    api.report_ports(report("slot-0",vec![port("https",8443)],"report-two")).await?;
     Ok(())
 }

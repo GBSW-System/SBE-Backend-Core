@@ -86,6 +86,25 @@ async fn submit(State(app): State<App>, h: HeaderMap, Json(r): Json<Submission>)
         Some((id, true)) => id,
         Some((_, false)) => return Err(conflict()),
         None => {
+            // 신규 접수만 예산을 사용한다. 같은 키의 재전송은 한도에 도달해도 성공한다.
+            sqlx::query("SELECT pg_advisory_xact_lock(736219,1)")
+                .execute(&mut *tx)
+                .await?;
+            let (mine, all): (i64,i64) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE s.user_id=$1), count(*) FROM oj_submissions s
+                 WHERE NOT EXISTS (SELECT FROM oj_results r WHERE r.submission_id=s.id AND r.revision>1)")
+                .bind(user).fetch_one(&mut *tx).await?;
+            let (n, bytes): (i64,i64) = sqlx::query_as(
+                "SELECT count(*),coalesce(sum(octet_length(source_code)) FILTER
+                 (WHERE created_at>=now()-interval '7 days'),0)::bigint FROM oj_submissions WHERE user_id=$1")
+                .bind(user).fetch_one(&mut *tx).await?;
+            if mine >= 32
+                || all >= 512
+                || n >= 4096
+                || bytes + r.source_code.len() as i64 > 4 * 1024 * 1024
+            {
+                return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "SUBMISSION_LIMIT"));
+            }
             let id:i64=sqlx::query_scalar("INSERT INTO oj_submissions(user_id,request_id,problem_code,problem_revision,language,source_code)
                 SELECT $1,$2,p.code,p.revision,$4,$5 FROM (SELECT * FROM oj_problems WHERE code=$3 ORDER BY revision DESC LIMIT 1) p WHERE active RETURNING id")
                 .bind(user).bind(key).bind(r.problem_code).bind(r.language).bind(r.source_code).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
@@ -96,36 +115,81 @@ async fn submit(State(app): State<App>, h: HeaderMap, Json(r): Json<Submission>)
     tx.commit().await?;
     Ok(Json(json!({"id":id,"revision":1})))
 }
-/// 일반 조회에는 본인 제출만, 채점 큐에는 대기 중인 제출만 선택한다. 채점 큐 응답에는 채점에 필요한 소스 코드도 포함된다.
+/// 본인 제출과 최신 결과를 ID 순서로 읽는다. 목록과 상세 조회에는 소스가 필요하지 않다.
 async fn records(
     app: &App,
     h: &HeaderMap,
     after: i64,
     id: Option<i64>,
-    judge: bool,
 ) -> Result<Vec<Value>, ApiError> {
-    let actor = app
-        .actor(h, if judge { "oj.manage" } else { "oj.self" })
-        .await?;
-    let rows=sqlx::query_scalar("SELECT jsonb_build_object('id',s.id,'problemCode',s.problem_code,'problemRevision',s.problem_revision,'language',s.language,
-        'verdict',r.verdict,'score',r.score,'revision',r.revision) || CASE WHEN $1 THEN jsonb_build_object('sourceCode',s.source_code) ELSE '{}'::jsonb END
+    let actor = app.actor(h, "oj.self").await?;
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',s.id,'problemCode',s.problem_code,'problemRevision',s.problem_revision,'language',s.language,
+        'verdict',r.verdict,'score',r.score,'revision',r.revision)
         FROM oj_submissions s CROSS JOIN LATERAL (SELECT * FROM oj_results WHERE submission_id=s.id ORDER BY revision DESC LIMIT 1) r
-        WHERE (($1 AND r.verdict='QUEUED') OR (NOT $1 AND s.user_id=$2)) AND ($3::bigint IS NULL OR s.id=$3) AND s.id>$4 ORDER BY s.id LIMIT 51")
-        .bind(judge).bind(actor.user_id).bind(id).bind(after).fetch_all(&app.db).await?;
-    Ok(rows)
+        WHERE s.user_id=$1 AND ($2::bigint IS NULL OR s.id=$2) AND s.id>$3 ORDER BY s.id LIMIT 51")
+        .bind(actor.user_id).bind(id).bind(after).fetch_all(&app.db).await?)
 }
 /// 본인의 제출과 최신 판정 요약을 커서 이후부터 조회한다.
 async fn mine(State(a): State<App>, h: HeaderMap, Query(p): Query<Page>) -> Reply {
-    Ok(listing(records(&a, &h, cursor(&p)?, None, false).await?))
+    Ok(listing(records(&a, &h, cursor(&p)?, None).await?))
 }
-/// 채점 관리 위임으로 아직 판정되지 않은 제출을 소스 코드와 함께 페이지로 반환한다.
+/// 채점 대기는 학생마다 한 차례에 한 건씩 배치한다. 같은 차례에서는 먼저 들어온 답안을 먼저 제공한다.
 async fn queue(State(a): State<App>, h: HeaderMap, Query(p): Query<Page>) -> Reply {
-    Ok(listing(records(&a, &h, cursor(&p)?, None, true).await?))
+    let actor = a.actor(&h, "oj.manage").await?;
+    let after = cursor(&p)?;
+    let mut tx = a.db.begin().await?;
+    // 읽기와 턴 배정을 직렬화해 새 답안이 이미 반환한 페이지 앞으로 들어가는 일을 막는다.
+    let legacy_max: i64 = sqlx::query_scalar(
+        "SELECT legacy_max_id FROM oj_queue_progress WHERE singleton FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let (turn, anchor, legacy_after): (i64, i64, i64) = if after <= legacy_max {
+        // 전환 전의 커서는 해당 ID까지 이미 본 것으로 취급한다. 이후 페이지에도 이 조건을 보존한다.
+        (0, 0, after)
+    } else {
+        sqlx::query_as("SELECT s.judge_round,s.id,c.legacy_after_id FROM oj_judge_cursors c JOIN oj_submissions s ON s.id=c.submission_id WHERE c.token=$1")
+            .bind(after).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?
+    };
+    let mut rows:Vec<(i64,i64,Value)>=sqlx::query_as("SELECT s.judge_round,s.id,
+        jsonb_build_object('id',s.id,'problemCode',s.problem_code,'problemRevision',s.problem_revision,'language',s.language,
+        'verdict',r.verdict,'score',r.score,'revision',r.revision,'sourceCode',s.source_code)
+        FROM oj_submissions s JOIN oj_results r ON r.submission_id=s.id AND r.revision=1
+        WHERE s.id>$1 AND (s.judge_round,s.id)>($2,$3) AND r.verdict='QUEUED'
+          AND NOT EXISTS(SELECT FROM oj_results done WHERE done.submission_id=s.id AND done.revision>1)
+        ORDER BY s.judge_round,s.id LIMIT 51").bind(legacy_after).bind(turn).bind(anchor).fetch_all(&mut *tx).await?;
+    let more = rows.len() > 50;
+    rows.truncate(50);
+    let next: Option<i64> = if let Some((round, id, _)) = rows.last() {
+        sqlx::query("UPDATE oj_queue_progress SET last_shown_round=greatest(last_shown_round,$1) WHERE singleton")
+            .bind(round).execute(&mut *tx).await?;
+        // 동일한 페이지 재시도에 같은 숫자를 반환한다.
+        let existing = sqlx::query_scalar(
+            "SELECT token FROM oj_judge_cursors WHERE submission_id=$1 AND legacy_after_id=$2",
+        )
+        .bind(id)
+        .bind(legacy_after)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Some(match existing {
+            Some(token)=>token,
+            None=>sqlx::query_scalar("INSERT INTO oj_judge_cursors(submission_id,legacy_after_id) VALUES($1,$2) RETURNING token")
+                .bind(id).bind(legacy_after).fetch_one(&mut *tx).await?
+        })
+    } else {
+        None
+    };
+    let items: Vec<Value> = rows.into_iter().map(|(_, _, body)| body).collect();
+    audit_page(&mut tx, actor.user_id, &h, &items).await?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"nextCursor":next,"hasMore":more,"items":items}),
+    ))
 }
 /// 본인 소유 제출을 ID로 조회하며 대상이 없으면 404를 반환한다.
 async fn detail(State(a): State<App>, h: HeaderMap, Path(id): Path<i64>) -> Reply {
     Ok(Json(
-        records(&a, &h, 0, Some(id), false)
+        records(&a, &h, 0, Some(id))
             .await?
             .pop()
             .ok_or_else(missing)?,

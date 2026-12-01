@@ -13,6 +13,14 @@ impl Database {
             .connect(url)
             .await?;
 
+        // 실제 연결된 서버에서 확인한다. 로컬 클라이언트와 원격 서버의 버전은 다를 수 있다.
+        let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+            .fetch_one(&pool).await?;
+        if version < 180007 {
+            tracing::error!(event="database.unsupported_version", server_version_num=version,
+                "코어 DB를 PostgreSQL 18.7 이상으로 업데이트하세요.");
+            return Err(sqlx::Error::Configuration("PostgreSQL 18.7 이상이 필요합니다.".into()));
+        }
         // 빌드에 포함된 migrations를 읽고, 아직 적용하지 않은 버전을 적용한다.
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool } )

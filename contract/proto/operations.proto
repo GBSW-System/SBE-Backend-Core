@@ -66,7 +66,11 @@ message Attempt { int64 id=1; int64 number=2; string status=3; int64 started_at=
 message AttemptPage { repeated Attempt attempts=1; optional int64 next_before_id=2; }
 message RedriveRequest { int64 service_id=1; int64 job_id=2; optional int64 expected_attempts=3; }
 message AuditQuery { optional int64 before_id=1; optional int64 actor_user_id=2; optional int64 target_user_id=3; optional int64 service_id=4; optional string request_id=5; optional int64 from_time=6; optional int64 until_time=7; bool privacy=8; }
-message AuditRecord { int64 id=1; string actor_type=2; optional int64 actor_user_id=3; optional int64 service_id=4; string action=5; string result=6; optional string resource_type=7; optional string resource_id=8; optional string request_id=9; int64 occurred_at=10; }
+message AuditRecord { int64 id=1; string actor_type=2; optional int64 actor_user_id=3; optional int64 service_id=4; string action=5; string result=6; optional string resource_type=7; optional string resource_id=8; optional string request_id=9; int64 occurred_at=10;
+  optional int64 actor_service_account_id=11; optional int64 target_service_account_id=12;
+  optional int64 permission_id=13; optional string previous_status=14; optional string new_status=15;
+  optional int64 revision=16;
+}
 message AuditPage { repeated AuditRecord entries=1; optional int64 next_before_id=2; }
 message Metrics { int64 waiting_jobs=1; int64 running_jobs=2; int64 dead_letter_jobs=3; int64 waiting_events=4; int64 dead_letter_events=5; int64 oldest_ready_job_age_seconds=6; int64 pool_size=7; int64 idle_connections=8; }
 message CoreHealth { bool database_ready=1; }

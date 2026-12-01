@@ -1,5 +1,13 @@
 BEGIN;
 
+-- 일반 서버 기동과 동일하게 지원 버전을 스키마 변경 전에 확인한다.
+DO $sbe_version$
+BEGIN
+    IF pg_catalog.current_setting('server_version_num')::integer < 180007 THEN
+        RAISE EXCEPTION 'PostgreSQL 18.7 이상이 필요합니다.';
+    END IF;
+END $sbe_version$;
+
 -- Rust의 SQLx PostgreSQL migrator와 같은 DB 단위 잠금을 잡는다. COMMIT/ROLLBACK 시 해제된다.
 SELECT pg_catalog.pg_advisory_xact_lock(
     1026731422::bigint * pg_catalog.crc32(pg_catalog.convert_to(pg_catalog.current_database()::text, 'UTF8'))
@@ -1211,6 +1219,216 @@ CREATE TABLE service_instance_ports (
     port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
     PRIMARY KEY (lease_id,protocol,port)
 );
+$sbe_migration$);
+
+-- 0011_account_security.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (11, 'account security', decode('1135d3ac94a51e6b2277e45a17d652dbe8f5009ea6b8dd979bc8d6882af9eab43fb8409c19a838b8e328fec97ddf6bfe', 'hex'),
+$sbe_migration$ALTER TABLE password_reset_requests ADD COLUMN dismissed_at timestamptz;
+ALTER TABLE account_tickets ADD COLUMN ticket_id uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE user_private_profiles ADD COLUMN pending_school_email varchar(254) COLLATE school_text;
+
+-- 과거에는 이메일 소유 확인을 기록하지 않았다. 주소를 보존하고 재확인을 대기한다.
+UPDATE user_private_profiles SET pending_school_email=school_email,school_email=NULL,revision=revision+1 WHERE school_email IS NOT NULL;
+
+-- 세션에는 JSON 정수로 정확히 표현 가능한 무작위 공개 ID를 발급한다.
+ALTER TABLE user_sessions ADD COLUMN public_id bigint NOT NULL DEFAULT
+    (4503599627370496 + (('x'||substr(replace(gen_random_uuid()::text,'-',''),1,13))::bit(52)::bigint)),
+    ADD UNIQUE(user_id,public_id);
+-- 이력 커서는 사용자마다 따로 증가한다. 기존 행의 상대 순서는 보존한다.
+CREATE TABLE user_history_counters (
+    user_id bigint PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    last_sequence bigint NOT NULL
+);
+ALTER TABLE user_history ADD COLUMN user_sequence bigint;
+WITH ranked AS (SELECT id,row_number() OVER (PARTITION BY user_id ORDER BY id) AS n FROM user_history)
+UPDATE user_history h SET user_sequence=r.n FROM ranked r WHERE h.id=r.id;
+INSERT INTO user_history_counters(user_id,last_sequence)
+SELECT user_id,max(user_sequence) FROM user_history GROUP BY user_id;
+ALTER TABLE user_history ALTER COLUMN user_sequence SET NOT NULL, ADD UNIQUE(user_id,user_sequence);
+CREATE FUNCTION assign_user_history_sequence() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO user_history_counters(user_id,last_sequence) VALUES(NEW.user_id,1)
+    ON CONFLICT(user_id) DO UPDATE SET last_sequence=user_history_counters.last_sequence+1
+    RETURNING last_sequence INTO NEW.user_sequence;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER assign_history_sequence BEFORE INSERT ON user_history FOR EACH ROW EXECUTE FUNCTION assign_user_history_sequence();
+
+CREATE TABLE account_login_failures (
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source_hash bytea NOT NULL CHECK(octet_length(source_hash)=32),
+    attempts integer NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY(user_id,source_hash)
+);
+CREATE INDEX idx_account_login_failures_expiry ON account_login_failures(expires_at);
+CREATE TABLE password_change_attempts (
+    user_id bigint PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    attempts integer NOT NULL,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX idx_password_change_attempts_expiry ON password_change_attempts(expires_at);
+CREATE INDEX idx_account_ticket_expiry ON account_tickets(expires_at);
+CREATE INDEX idx_password_reset_age ON password_reset_requests(requested_at);
+CREATE INDEX idx_user_session_revocation ON user_sessions(revoked_at) WHERE revoked_at IS NOT NULL;
+$sbe_migration$);
+
+-- 0012_academic_security.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (12, 'academic security', decode('14b5375355b25b8c91b02784c873ed31ce8b85da96aee7186202dba1674827399904b22ab6b5fd3e471613ff458aa95c', 'hex'),
+$sbe_migration$-- 구형 전역 커서를 폐기한다. 각 소비자는 새 범위와 새 커서로 동기화한다.
+DELETE FROM roster_snapshots;
+ALTER TABLE roster_snapshots ALTER COLUMN expires_at SET DEFAULT LEAST(
+    statement_timestamp()+interval '5 minutes',
+    (((statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date + 1)::timestamp AT TIME ZONE 'Asia/Seoul'));
+CREATE INDEX delegation_session_expiry ON user_delegations(session_id,expires_at);
+UPDATE jobs SET available_at=created_at WHERE schedule_key IS NOT NULL AND status='PENDING' AND available_at<created_at;
+CREATE INDEX scheduled_job_quota ON jobs(service_id,created_at) WHERE schedule_key IS NOT NULL;
+
+-- 재승인은 이전 승인 기간의 미수령 이벤트를 다시 열지 않는다.
+ALTER TABLE service_roster_scopes ADD COLUMN granted_at timestamptz NOT NULL DEFAULT '-infinity';
+ALTER TABLE service_roster_scopes ALTER COLUMN granted_at SET DEFAULT clock_timestamp();
+
+-- 수신자가 승인받은 양 끝점만 전달한다. 양쪽 모두 범위를 벗어나면 배달 대상에서 제외한다.
+CREATE FUNCTION scoped_class_event(owner_id bigint, body jsonb, as_of timestamptz) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+ WITH endpoints AS (
+   SELECT (SELECT class_id FROM service_roster_scopes WHERE service_id=owner_id AND granted_at<=as_of AND class_id=(body->>'previous_class_id')::bigint) AS previous,
+          (SELECT class_id FROM service_roster_scopes WHERE service_id=owner_id AND granted_at<=as_of AND class_id=(body->>'class_id')::bigint) AS current_class
+ )
+ SELECT jsonb_build_object('student_id',body->'student_id','academic_year',body->'academic_year',
+  'revision',body->'revision','previous_class_id',previous,'class_id',current_class)
+ FROM endpoints WHERE previous IS NOT NULL OR current_class IS NOT NULL;
+$$;
+CREATE OR REPLACE FUNCTION capture_roster_change() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE next_cursor BIGINT; previous BIGINT;
+BEGIN
+ IF TG_OP = 'UPDATE' THEN
+   IF OLD.status='ENROLLED' THEN previous := OLD.class_id; END IF;
+   IF (OLD.class_id,OLD.student_number,OLD.status,OLD.placement_revision) IS NOT DISTINCT FROM
+      (NEW.class_id,NEW.student_number,NEW.status,NEW.placement_revision) THEN RETURN NEW; END IF;
+ END IF;
+ UPDATE roster_stream_clock SET cursor_value=cursor_value+1 WHERE singleton RETURNING cursor_value INTO next_cursor;
+ INSERT INTO roster_changes VALUES(next_cursor,NEW.id,NEW.placement_revision,NEW.student_id,NEW.academic_year,
+    previous,NEW.class_id,NEW.student_number,NEW.status,clock_timestamp());
+ RETURN NEW;
+END $$;
+
+-- 한 서비스의 실행 가능한 작업 두 종류에 번갈아 수령 기회를 준다.
+CREATE TABLE service_dispatch_state (
+ service_id bigint PRIMARY KEY REFERENCES services ON DELETE CASCADE,
+ last_was_event boolean NOT NULL DEFAULT false
+);
+ALTER TABLE job_attempts ADD COLUMN service_account_id bigint REFERENCES service_accounts ON DELETE SET NULL;
+
+-- 공개 커서의 소유 스냅샷과 원래 내부 위치를 함께 검사한다.
+CREATE TABLE roster_change_cursors(
+ snapshot_id uuid NOT NULL REFERENCES roster_snapshots(id) ON DELETE CASCADE,
+ position bigint NOT NULL CHECK(position>1),
+ watermark bigint NOT NULL,
+ PRIMARY KEY(snapshot_id,position)
+);
+-- 현재 가입 요청 상태와 외부에 표시할 리비전은 동아리·학년도·학생 단위로 관리한다.
+CREATE TABLE club_application_state(
+ club_id bigint NOT NULL REFERENCES school_clubs, academic_year integer NOT NULL REFERENCES academic_years,
+ user_id bigint NOT NULL REFERENCES users, revision bigint NOT NULL, action text NOT NULL, recorded_at timestamptz NOT NULL,
+ PRIMARY KEY(club_id,academic_year,user_id)
+);
+ALTER TABLE club_application_history ADD COLUMN local_revision bigint;
+WITH ranked AS (SELECT id,row_number() OVER (PARTITION BY club_id,academic_year,user_id ORDER BY id) AS revision FROM club_application_history)
+UPDATE club_application_history h SET local_revision=r.revision FROM ranked r WHERE h.id=r.id;
+ALTER TABLE club_application_history ALTER COLUMN local_revision SET NOT NULL;
+CREATE UNIQUE INDEX club_scoped_revision ON club_application_history(club_id,academic_year,user_id,local_revision);
+INSERT INTO club_application_state SELECT DISTINCT ON(club_id,academic_year,user_id)
+ club_id,academic_year,user_id,local_revision,action,recorded_at FROM club_application_history ORDER BY club_id,academic_year,user_id,local_revision DESC;
+CREATE FUNCTION record_club_application_state() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ INSERT INTO club_application_state AS s(club_id,academic_year,user_id,revision,action,recorded_at)
+ VALUES(NEW.club_id,NEW.academic_year,NEW.user_id,1,NEW.action,NEW.recorded_at)
+ ON CONFLICT(club_id,academic_year,user_id) DO UPDATE SET revision=s.revision+1,action=EXCLUDED.action,recorded_at=EXCLUDED.recorded_at
+ RETURNING revision INTO NEW.local_revision;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER update_club_application_state BEFORE INSERT ON club_application_history FOR EACH ROW EXECUTE FUNCTION record_club_application_state();
+
+-- 학년도 날짜를 정정하면 같은 날에도 예전 기준으로 만든 명단을 다시 발급한다.
+CREATE FUNCTION invalidate_year_rosters() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM cursor_value FROM roster_stream_clock WHERE singleton FOR UPDATE;
+ DELETE FROM roster_snapshots h WHERE EXISTS(
+   SELECT FROM service_roster_scopes s JOIN school_classes c ON c.id=s.class_id
+   WHERE s.service_id=h.service_id AND c.academic_year=NEW.year);
+ RETURN NEW;
+END $$;
+CREATE TRIGGER invalidate_changed_academic_year AFTER UPDATE OF start_date,end_date ON academic_years
+ FOR EACH ROW WHEN ((OLD.start_date,OLD.end_date) IS DISTINCT FROM (NEW.start_date,NEW.end_date))
+ EXECUTE FUNCTION invalidate_year_rosters();
+$sbe_migration$);
+
+-- 0013_configuration_budget.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (13, 'configuration budget', decode('2baa49e911c02a8b8123142c563816d667e2a34140c677856134f5b38aa4dea169ef03cf6c356f1122d8296eb87bfc2c', 'hex'),
+$sbe_migration$-- 리비전 경계와 원문을 분리해 같은 서비스의 동일 JSON 본문을 한 번만 보관한다.
+CREATE TABLE service_configuration_documents (
+    service_id bigint NOT NULL REFERENCES services(id) ON DELETE RESTRICT,
+    digest bytea NOT NULL, document jsonb NOT NULL, PRIMARY KEY(service_id,digest)
+);
+ALTER TABLE service_configuration_versions RENAME TO service_configuration_entries;
+ALTER TABLE service_configuration_entries ADD COLUMN document_digest bytea,
+    ADD FOREIGN KEY(service_id,document_digest) REFERENCES service_configuration_documents(service_id,digest);
+INSERT INTO service_configuration_documents
+    SELECT DISTINCT service_id,sha256(convert_to(configuration::text,'UTF8')),configuration
+    FROM service_configuration_entries WHERE configuration IS NOT NULL;
+UPDATE service_configuration_entries SET document_digest=sha256(convert_to(configuration::text,'UTF8'))
+    WHERE configuration IS NOT NULL;
+ALTER TABLE service_configuration_entries DROP COLUMN configuration;
+
+CREATE TABLE service_configuration_budgets (
+    service_id bigint PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
+    used_bytes bigint NOT NULL CHECK(used_bytes>=0)
+);
+INSERT INTO service_configuration_budgets
+SELECT e.service_id,128*count(*) + coalesce((SELECT sum(octet_length(d.document::text))
+    FROM service_configuration_documents d WHERE d.service_id=e.service_id),0)
+FROM service_configuration_entries e GROUP BY e.service_id;
+
+CREATE VIEW service_configuration_versions AS
+SELECT e.service_id,e.revision,d.document AS configuration,e.changed_by,e.changed_at,e.restored_from_revision
+FROM service_configuration_entries e LEFT JOIN service_configuration_documents d
+    ON (e.service_id,e.document_digest)=(d.service_id,d.digest);
+CREATE FUNCTION append_configuration_version() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    body_bytes bigint := coalesce(octet_length(NEW.configuration::text),0);
+    additional bigint := 128;
+    body_digest bytea := sha256(convert_to(NEW.configuration::text,'UTF8'));
+BEGIN
+    IF body_digest IS NOT NULL THEN
+        INSERT INTO service_configuration_documents VALUES(NEW.service_id,body_digest,NEW.configuration)
+            ON CONFLICT DO NOTHING;
+        IF FOUND THEN
+            additional := additional + body_bytes;
+            IF body_bytes>65536 THEN
+                RAISE EXCEPTION 'configuration too large' USING ERRCODE='23514', CONSTRAINT='configuration_history_quota';
+            END IF;
+        ELSIF NOT EXISTS (SELECT FROM service_configuration_documents
+                 WHERE service_id=NEW.service_id AND digest=body_digest AND document=NEW.configuration) THEN
+            RAISE EXCEPTION 'document identity conflict';
+        END IF;
+    END IF;
+    INSERT INTO service_configuration_budgets AS b(service_id,used_bytes) VALUES(NEW.service_id,additional)
+        ON CONFLICT(service_id) DO UPDATE SET used_bytes=b.used_bytes+excluded.used_bytes
+        WHERE b.used_bytes+excluded.used_bytes<=16777216;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'configuration history budget exhausted' USING ERRCODE='23514', CONSTRAINT='configuration_history_quota';
+    END IF;
+    NEW.changed_at := coalesce(NEW.changed_at,statement_timestamp());
+    INSERT INTO service_configuration_entries(service_id,revision,document_digest,changed_by,changed_at,restored_from_revision)
+        VALUES(NEW.service_id,NEW.revision,body_digest,NEW.changed_by,NEW.changed_at,NEW.restored_from_revision);
+    RETURN NEW;
+END $$;
+CREATE TRIGGER configuration_history_budget INSTEAD OF INSERT ON service_configuration_versions
+    FOR EACH ROW EXECUTE FUNCTION append_configuration_version();
 $sbe_migration$);
 
 -- 먼저 전체 이력을 확인한다. 다른 버전의 설치나 중간이 비어 있는 이력에 덧쓰지 않는다.

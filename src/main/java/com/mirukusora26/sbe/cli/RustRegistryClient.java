@@ -3,7 +3,8 @@ package com.mirukusora26.sbe.cli;
 import com.mirukusora26.sbe.grpc.registry.v1.GetServiceConfigurationRequest;
 import com.mirukusora26.sbe.grpc.registry.v1.ServiceRegistryGrpc;
 import com.mirukusora26.sbe.grpc.registry.v1.UpdateServiceConfigurationRequest;
-import io.grpc.ManagedChannelBuilder;
+import com.mirukusora26.sbe.rpc.RegistryGrpcConfig;
+import java.io.IOException;
 import io.grpc.Metadata;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
@@ -18,7 +19,12 @@ public class RustRegistryClient {
      * @param args 첫 번째는 서비스 ID, 선택적인 두 번째 값 --update는 조회 후 수정도 실행
      * @throws InterruptedException 채널이 종료되기를 기다리는 동안 현재 스레드가 중단된 경우
      */
-    public static void main(String[] args) throws InterruptedException {
+    public static void main(String[] args) throws InterruptedException, IOException {
+        int status = run(args);
+        if (status != 0) System.exit(status);
+    }
+
+    private static int run(String[] args) throws InterruptedException, IOException {
         // 인자 없이 실행하면 0을 보내므로, Rust의 ID 검증 경로를 확인할 수 있다.
         long serviceId = args.length == 0 ? 0L : Long.parseLong(args[0]);
 
@@ -30,9 +36,7 @@ public class RustRegistryClient {
         }
 
         // 조회와 수정 모두 같은 채널을 사용한다.
-        var channel = ManagedChannelBuilder.forAddress("127.0.0.1", 50051)
-                .usePlaintext()
-                .build();
+        var channel = RegistryGrpcConfig.cliChannel();
 
         try {
             var headers = new Metadata();
@@ -90,9 +94,11 @@ public class RustRegistryClient {
             // 예: UNAUTHENTICATED, PERMISSION_DENIED, ABORTED.
             var status = e.getStatus();
             System.err.println(status.getCode() + " / " + status.getDescription());
+            return 1;
         } finally {
             // 성공과 실패 어느 쪽이든 채널을 닫고 종료를 최대 3초 기다린다.
             channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
         }
+        return 0;
     }
 }

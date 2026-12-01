@@ -38,3 +38,5 @@ out/
 
 # Local Java configuration
 /.env
+
+/.sbe-local-tls*/

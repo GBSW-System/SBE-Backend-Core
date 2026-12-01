@@ -2,14 +2,14 @@
 
 use crate::rpc::bridge::school_bridge_server as bridge_rpc_impl;
 use crate::{
-    rpc::bridge::*,
     database::Database,
+    rpc::bridge::*,
     school_services::require_service,
     security_support::{bearer_hash, require_global},
     telemetry,
 };
 use bridge_rpc_impl::SchoolBridge as BridgeApi;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use sqlx::{PgConnection, Postgres, Transaction};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -64,7 +64,7 @@ async fn audit_service_read(
     id: &str,
 ) -> Result<(), Status> {
     sqlx::query("INSERT INTO audit_logs(request_id,service_id,actor_type,actor_service_account_id,event_type,action,resource_type,resource_id,result)
-        SELECT $1,service_id,'SERVICE',id,'ACCESS',$3,'roster_snapshot',$4,'SUCCESS' FROM service_accounts WHERE token_hash=$2")
+        SELECT $1,service_id,'SERVICE',id,'ACCESS',$3,CASE WHEN $3='roster.delegated_read' THEN 'school_class' ELSE 'roster_snapshot' END,$4,'SUCCESS' FROM service_accounts WHERE token_hash=$2")
         .bind(rid.to_string()).bind(hash.as_slice()).bind(action).bind(id).execute(db).await.map_err(db_error)?;
     Ok(())
 }
@@ -106,20 +106,22 @@ impl BridgeApi for SchoolBridge {
         let mut tx = self.begin().await?;
         let actor = require_global(&mut tx, &hash, "core.academics.manage").await?;
         let revision = roster::edit_scope(&mut tx, &r).await?;
-        audit(
-            &mut tx,
-            rid,
-            actor,
-            r.service_id,
-            if r.granted {
-                "roster.scope_granted"
-            } else {
-                "roster.scope_removed"
-            },
-            "school_class",
-            Some(r.class_id),
-        )
-        .await?;
+        if Some(revision) != r.expected_revision {
+            audit(
+                &mut tx,
+                rid,
+                actor,
+                r.service_id,
+                if r.granted {
+                    "roster.scope_granted"
+                } else {
+                    "roster.scope_removed"
+                },
+                "school_class",
+                Some(r.class_id),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(ScopeVersion { revision }))
     }
@@ -129,12 +131,16 @@ impl BridgeApi for SchoolBridge {
         let hash = bearer_hash(request.metadata())?;
         let rid = telemetry::request_id(request.metadata());
         let service = require_service(&mut tx, &hash, "academic.roster.read").await?;
-        let snapshot = roster::start(&mut tx, service).await?;
+        let (snapshot, created) = roster::start(&mut tx, service).await?;
         audit_service_read(
             &mut tx,
             rid,
             &hash,
-            "roster.snapshot_created",
+            if created {
+                "roster.snapshot_created"
+            } else {
+                "roster.snapshot_reused"
+            },
             &snapshot.snapshot_id,
         )
         .await?;
@@ -189,7 +195,16 @@ impl BridgeApi for SchoolBridge {
         }
         let mut tx = self.begin().await?;
         let subject = delegation::resolve(&mut tx, &hash, rid, &r).await?;
-        let page = roster::class_page(&mut tx, subject.class_id.unwrap(), r.after, r.limit).await?;
+        let class = subject.class_id.unwrap();
+        let page = roster::class_page(&mut tx, class, r.after, r.limit).await?;
+        audit_service_read(
+            &mut tx,
+            rid,
+            &hash,
+            "roster.delegated_read",
+            &class.to_string(),
+        )
+        .await?;
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(page))
     }

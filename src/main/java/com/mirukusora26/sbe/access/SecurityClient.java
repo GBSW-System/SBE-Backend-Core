@@ -34,9 +34,13 @@ class SecurityClient {
      * @param password 인증 서비스가 검증할 비밀번호
      * @return 발급된 세션과 만료 시각을 담은 로그인 응답
      */
-    LoginResponse login(String loginId, String password) {
+    LoginResponse login(String loginId, String password, String remoteAddress) {
         var request = LoginRequest.newBuilder().setLoginId(loginId).setPassword(password).build();
-        return gateway.forGateway(auth).login(request);
+        var metadata = new io.grpc.Metadata();
+        if (remoteAddress != null) {
+            metadata.put(io.grpc.Metadata.Key.of("x-login-source", io.grpc.Metadata.ASCII_STRING_MARSHALLER), remoteAddress);
+        }
+        return gateway.forGateway(auth).withInterceptors(io.grpc.stub.MetadataUtils.newAttachHeadersInterceptor(metadata)).login(request);
     }
 
     /**

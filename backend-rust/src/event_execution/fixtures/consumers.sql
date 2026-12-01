@@ -8,3 +8,7 @@ INSERT INTO service_accounts(id,service_id,client_id,name,status,token_hash)
 SELECT id,id,code,name,'ACTIVE',sha256(convert_to(code::text,'UTF8')) FROM services WHERE id BETWEEN 71 AND 73;
 INSERT INTO service_account_permissions (service_account_id,permission_id)
 SELECT a.id,p.id FROM service_accounts a CROSS JOIN permissions p WHERE a.id IN (71,72) AND p.code IN ('service-account.jobs.schedule','service-account.events.consume');
+
+INSERT INTO academic_years(year,start_date,end_date) VALUES(2026,'2026-01-01','2026-12-31');
+INSERT INTO school_classes(id,academic_year,grade,class_number) VALUES(5,2026,1,1),(6,2026,1,2);
+INSERT INTO service_roster_scopes(service_id,class_id) VALUES(71,5),(72,5);

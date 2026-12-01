@@ -191,6 +191,22 @@ impl ServicePorts for PortRegistry {
         let actor = require_service_account(&mut tx, &hash, "ports.report").await?;
         let input = request.into_inner();
         validate(&input)?;
+        // 서비스별 임대 수와 교체를 원자적으로 계산한다.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('port-lease:' || $1::bigint::text, 0))")
+            .bind(actor.service_id).execute(&mut *tx).await.map_err(db_error)?;
+        sqlx::query("DELETE FROM service_port_leases l WHERE l.service_id=$1 AND
+            (l.expires_at <= clock_timestamp() OR l.lifecycle_revision <> $2 OR NOT EXISTS (
+             SELECT 1 FROM service_accounts a JOIN service_account_permissions g ON g.service_account_id=a.id
+             JOIN permissions p ON p.id=g.permission_id AND p.code='service-account.ports.report'
+                 AND p.is_system AND p.is_active AND p.service_id IS NULL
+             WHERE a.id=l.account_id AND a.status='ACTIVE'
+                AND a.credential_revision=l.credential_revision))")
+            .bind(actor.service_id).bind(actor.lifecycle_revision).execute(&mut *tx).await.map_err(db_error)?;
+        if !input.ports.is_empty() {
+            let others: i64 = sqlx::query_scalar("SELECT count(*) FROM service_port_leases WHERE service_id=$1 AND instance_id<>$2")
+                .bind(actor.service_id).bind(&input.instance_id).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if others >= 64 { return Err(Status::resource_exhausted("서비스당 최대 64개 인스턴스를 등록할 수 있습니다.")); }
+        }
         let lease = if input.ports.is_empty() {
             withdraw(&mut tx, &actor, &input.instance_id).await?
         } else {
@@ -216,6 +232,8 @@ impl ServicePorts for PortRegistry {
         request: Request<ListPortsRequest>,
     ) -> Result<Response<PortInventory>, Status> {
         let hash = bearer_hash(request.metadata())?;
+        use tonic::transport::server::{TlsConnectInfo,TcpConnectInfo};
+        let secure = request.extensions().get::<TlsConnectInfo<TcpConnectInfo>>().is_some();
         let grpc = request.local_addr().map(|addr| addr.port());
         let input = request.into_inner();
         let mut tx = self.db.pool().begin().await.map_err(db_error)?;
@@ -243,7 +261,7 @@ impl ServicePorts for PortRegistry {
         // SQLx의 접속 대상은 Docker 매핑 포트 또는 PostgreSQL 소켓 이름의 포트 번호이다.
         let core_ports = vec![
             ServicePort {
-                protocol: "grpc".into(),
+                protocol: if secure { "grpcs" } else { "grpc" }.into(),
                 port: i32::from(grpc_port),
             },
             ServicePort {

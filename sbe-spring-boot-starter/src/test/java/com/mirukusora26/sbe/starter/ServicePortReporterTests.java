@@ -134,7 +134,7 @@ class ServicePortReporterTests {
                     var properties = context.getEnvironment().getPropertySources();
                     // 개발 PC의 환경변수가 독립 실행 테스트에 서비스 계정을 주입하지 않게 한다.
                     properties.remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
-                    properties.addFirst(new MapPropertySource("core", Map.of(
+                    properties.addFirst(new MapPropertySource("core", Map.of("sbe.core.allow-loopback-http", true,
                             "SBE_API_URL", "http://127.0.0.1:" + core.getAddress().getPort() + "/gateway")));
                     properties.addFirst(new MapPropertySource("test", settings));
                 });
@@ -251,9 +251,11 @@ class ServicePortReporterTests {
     @Test
     void refusesRemotePlaintextAndCredentialsInTheCoreUrl() {
         var builder = RestClient.builder();
-        assertThatThrownBy(() -> new CoreApiClient(builder, "http://example.com", TOKEN, Duration.ofSeconds(1), Duration.ofSeconds(1)))
+        assertThatThrownBy(() -> new CoreApiClient(builder, "http://127.0.0.1", TOKEN, Duration.ofSeconds(1), Duration.ofSeconds(1), false))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new CoreApiClient(builder, "https://secret@example.com", TOKEN, Duration.ofSeconds(1), Duration.ofSeconds(1)))
+        assertThatThrownBy(() -> new CoreApiClient(builder, "http://example.com", TOKEN, Duration.ofSeconds(1), Duration.ofSeconds(1), false))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CoreApiClient(builder, "https://secret@example.com", TOKEN, Duration.ofSeconds(1), Duration.ofSeconds(1), false))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageNotContaining("secret");
     }
 }

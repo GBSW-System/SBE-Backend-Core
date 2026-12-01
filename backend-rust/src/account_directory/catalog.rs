@@ -127,6 +127,7 @@ pub(super) async fn save_catalog(
     req: Request<CatalogChange>,
 ) -> Result<Response<CatalogEntry>, Status> {
     let mut s = d.session(&req, Some(ACCESS), true).await?;
+    crate::security_support::require_permanent_manager(&mut s.tx, s.actor).await?;
     let q = req.into_inner();
     let k = kind(q.kind)?;
     if q.name.as_ref().is_some_and(|n| !valid_text(n, 100)) {
@@ -201,6 +202,7 @@ pub(super) async fn bind_role_permission(
     req: Request<RoleBinding>,
 ) -> Result<Response<CatalogEntry>, Status> {
     let mut s = d.session(&req, Some(ACCESS), true).await?;
+    crate::security_support::require_permanent_manager(&mut s.tx, s.actor).await?;
     let q = req.into_inner();
     let role = get(&mut s.tx, CatalogKind::Role, q.role_id).await?;
     let permission = get(&mut s.tx, CatalogKind::Permission, q.permission_id).await?;

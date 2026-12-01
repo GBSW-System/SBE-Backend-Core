@@ -1,0 +1,71 @@
+package com.mirukusora26.sbe.web;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import java.nio.charset.StandardCharsets;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class RequestBoundaryFilterTest {
+    private final RequestBoundaryFilter filter = new RequestBoundaryFilter();
+
+    private MockHttpServletRequest request(String path, int size, boolean unknown) {
+        var req = new MockHttpServletRequest("POST", path) {
+            @Override public long getContentLengthLong() { return unknown ? -1 : super.getContentLengthLong(); }
+        };
+        req.setRemoteAddr("127.0.0.1");
+        req.setLocalAddr("127.0.0.1");
+        req.addHeader("Authorization", "Bearer fixture");
+        req.setContentType("application/json");
+        req.setContent(new byte[size]);
+        return req;
+    }
+
+    @Test void limitsDeclaredAndStreamedBodiesBeforeDispatch() throws Exception {
+        for (boolean unknown : new boolean[]{true, false}) {
+            var res = new MockHttpServletResponse();
+            filter.doFilter(request("/me/preferences", RequestBoundaryFilter.MAX_BODY+1, unknown), res,
+                    (req, response) -> { throw new AssertionError("본문 제한 초과 요청이 전달됨"); });
+            assertThat(res.getStatus()).isEqualTo(413);
+        }
+    }
+
+    @Test void forwardsValidBytesAndRejectsMissingCredentialsFirst() throws Exception {
+        var req = request("/me/preferences", 0, true);
+        byte[] bytes = "{\"name\":\"학교\"}".getBytes(StandardCharsets.UTF_8);
+        req.setContent(bytes);
+        filter.doFilter(req, new MockHttpServletResponse(), (r, response) ->
+                assertThat(r.getInputStream().readAllBytes()).containsExactly(bytes));
+        req.removeHeader("Authorization");
+        var res = new MockHttpServletResponse();
+        filter.doFilter(req, res, (r, response) -> { throw new AssertionError(); });
+        assertThat(res.getStatus()).isEqualTo(401);
+    }
+
+    @Test void listenersOnNonLoopbackAddressesRequireTls() {
+        var factory = org.mockito.Mockito.mock(org.springframework.boot.web.server.AbstractConfigurableWebServerFactory.class);
+        var policy = new WebSecurityConfig.GatewayListenerPolicy();
+        org.mockito.Mockito.when(factory.getAddress()).thenReturn(java.net.InetAddress.ofLiteral("0.0.0.0"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> policy.customize(factory)).isInstanceOf(IllegalStateException.class);
+        org.mockito.Mockito.when(factory.getAddress()).thenReturn(java.net.InetAddress.ofLiteral("127.0.0.1"));
+        policy.customize(factory);
+        var tls = new org.springframework.boot.web.server.Ssl();
+        tls.setEnabled(true);
+        org.mockito.Mockito.when(factory.getAddress()).thenReturn(java.net.InetAddress.ofLiteral("0.0.0.0"));
+        org.mockito.Mockito.when(factory.getSsl()).thenReturn(tls);
+        policy.customize(factory);
+    }
+
+    @Test void remoteRequestsRequireTlsEvenWithForwardedHeaders() throws Exception {
+        var req = request("/auth/login", 0, false);
+        req.setRemoteAddr("192.0.2.1");
+        req.addHeader("X-Forwarded-Proto","https");
+        var res = new MockHttpServletResponse();
+        filter.doFilter(req, res, (r,response) -> { throw new AssertionError(); });
+        assertThat(res.getStatus()).isEqualTo(403);
+        req.setSecure(true);
+        filter.doFilter(req, new MockHttpServletResponse(), (r,response) ->
+                assertThat(((HttpServletRequest) r).isSecure()).isTrue());
+    }
+}

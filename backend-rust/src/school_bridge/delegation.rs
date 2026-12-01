@@ -58,8 +58,8 @@ pub(super) async fn issue(
     r: DelegationRequest,
 ) -> Result<Delegation, Status> {
     check_scope(&r.scope, r.class_id)?;
-    let (session,user,session_expiry):(i64,i64,DateTime<Utc>)=sqlx::query_as("SELECT s.id,s.user_id,s.expires_at FROM user_sessions s JOIN users u ON u.id=s.user_id
-        WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR SHARE OF s,u")
+    let (session,user,session_expiry):(i64,i64,OffsetDateTime)=sqlx::query_as("SELECT s.id,s.user_id,s.expires_at FROM user_sessions s JOIN users u ON u.id=s.user_id
+        WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR UPDATE OF s FOR SHARE OF u")
         .bind(hash.as_slice()).fetch_optional(&mut *db).await.map_err(db_error)?.ok_or_else(||Status::unauthenticated("유효한 세션이 필요합니다."))?;
     let scope_revision:i64=sqlx::query_scalar("SELECT s.roster_scope_revision FROM services s WHERE s.id=$1 AND s.status='ACTIVE' AND EXISTS(
         SELECT FROM service_accounts a JOIN service_account_permissions g ON g.service_account_id=a.id JOIN permissions p ON p.id=g.permission_id
@@ -70,17 +70,26 @@ pub(super) async fn issue(
     if let Some(class) = r.class_id {
         class_access(db, user, r.service_id, class).await?
     }
-    sqlx::query("DELETE FROM user_delegations WHERE expires_at<=statement_timestamp()")
-        .execute(&mut *db)
-        .await
-        .map_err(db_error)?;
+    sqlx::query(
+        "DELETE FROM user_delegations WHERE session_id=$1 AND expires_at<=statement_timestamp()",
+    )
+    .bind(session)
+    .execute(&mut *db)
+    .await
+    .map_err(db_error)?;
+    let live:i64=sqlx::query_scalar("SELECT count(*) FROM user_delegations WHERE session_id=$1 AND expires_at>statement_timestamp()").bind(session).fetch_one(&mut *db).await.map_err(db_error)?;
+    if live >= 32 {
+        return Err(Status::resource_exhausted(
+            "세션의 활성 위임 한도에 도달했습니다.",
+        ));
+    }
     let mut bytes = Zeroizing::new([0u8; 32]);
     SysRng
         .try_fill_bytes(&mut *bytes)
         .map_err(|_| Status::internal("위임 토큰 발급 실패"))?;
     let token = format!("sbe_dlg_{}", URL_SAFE_NO_PAD.encode(&*bytes));
     let digest = Sha256::digest(token.as_bytes());
-    let expires:DateTime<Utc>=sqlx::query_scalar("INSERT INTO user_delegations(token_hash,session_id,service_id,scope,class_id,scope_revision,expires_at)
+    let expires:OffsetDateTime=sqlx::query_scalar("INSERT INTO user_delegations(token_hash,session_id,service_id,scope,class_id,scope_revision,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,LEAST($7,statement_timestamp()+interval '5 minutes')) RETURNING expires_at")
         .bind(&digest[..]).bind(session).bind(r.service_id).bind(&r.scope).bind(r.class_id).bind(scope_revision).bind(session_expiry)
         .fetch_one(&mut *db).await.map_err(db_error)?;
@@ -96,7 +105,7 @@ pub(super) async fn issue(
     .await?;
     Ok(Delegation {
         token,
-        expires_at: expires.to_rfc3339(),
+        expires_at: expires.format(&time::format_description::well_known::Rfc3339).map_err(|_| Status::internal("만료 시간 형식 오류"))?,
     })
 }
 
@@ -112,7 +121,8 @@ pub(super) async fn resolve(
     if r.week_of.is_some() && r.scope != "timetable.self" {
         return Err(Status::invalid_argument("시간표 전용 날짜입니다."));
     }
-    let service = require_service(db, hash, &r.scope).await?;
+    let account = crate::school_services::require_service_account(db, hash, &r.scope).await?;
+    let service = account.service_id;
     if r.token.len() != 51 || !r.token.starts_with("sbe_dlg_") {
         return Err(Status::unauthenticated("유효한 위임 토큰이 필요합니다."));
     }
@@ -144,20 +154,13 @@ pub(super) async fn resolve(
               AND p.status='ENROLLED' AND p.class_id IS NOT NULL ORDER BY y.start_date DESC,e.id LIMIT 1")
             .bind(user).fetch_optional(&mut *db).await.map_err(db_error)?;
     }
-    audit(
-        db,
-        rid,
-        user,
-        service,
-        "delegation.used",
-        &r.scope,
-        class_id,
-    )
-    .await?;
+    sqlx::query("INSERT INTO audit_logs(request_id,actor_type,actor_user_id,actor_service_account_id,service_id,event_type,action,resource_type,resource_id,result)
+        VALUES($1,'SERVICE',$2,$3,$4,'ACCESS','delegation.used',$5,$6,'SUCCESS')")
+        .bind(rid.to_string()).bind(user).bind(account.account_id).bind(service).bind(&r.scope).bind(class_id.map(|v|v.to_string())).execute(&mut *db).await.map_err(db_error)?;
     let days = if let Some(raw) = &r.week_of {
-        let date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        let date = time::Date::parse(raw, time::macros::format_description!("[year]-[month]-[day]"))
             .map_err(|_| Status::invalid_argument("날짜 형식은 YYYY-MM-DD입니다."))?;
-        let items: Vec<(chrono::NaiveDate, Option<i64>)> = sqlx::query_as(include_str!("week.sql"))
+        let items: Vec<(time::Date, Option<i64>)> = sqlx::query_as(include_str!("week.sql"))
             .bind(user)
             .bind(date)
             .fetch_all(db)

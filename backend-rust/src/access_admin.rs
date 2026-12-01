@@ -7,7 +7,7 @@ use crate::rpc::security::{
     access_administration_server::AccessAdministration,
 };
 use crate::{security_support::bearer_hash, telemetry};
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -70,6 +70,7 @@ impl AccessAdminHandler {
     ) -> Result<(Transaction<'_, Postgres>, i64), Status> {
         let db_error = |e| db_status(e, request_id);
         let mut tx = self.db.pool().begin().await.map_err(db_error)?;
+        crate::security_support::preauthorize(&mut tx, hash, Some(capability)).await?;
         let lock = if capability == MANAGE {
             "SELECT id FROM permissions WHERE code = 'core.access.manage' AND service_id IS NULL AND is_system FOR NO KEY UPDATE"
         } else {
@@ -79,13 +80,16 @@ impl AccessAdminHandler {
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?;
-        let (actor, allowed): (i64, bool) = sqlx::query_as(include_str!("access_admin/actor.sql"))
-            .bind(hash.as_slice())
-            .bind(capability)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
+        let (actor, allowed): (i64, bool) = sqlx::query_as(concat!(
+            include_str!("access_admin/actor.sql"),
+            " FOR SHARE OF s,u"
+        ))
+        .bind(hash.as_slice())
+        .bind(capability)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
         if !allowed {
             return Err(Status::permission_denied(
                 "권한 관리 또는 감사 조회 권한이 없습니다.",
@@ -140,8 +144,8 @@ impl AccessAdminHandler {
 
         let expires_at = expires_at_unix_seconds
             .map(|value| {
-                DateTime::from_timestamp(value, 0)
-                    .filter(|date| granting && *date > Utc::now() && value <= 253402300799)
+                OffsetDateTime::from_unix_timestamp(value).ok()
+                    .filter(|date| granting && *date > OffsetDateTime::now_utc() && value <= 253402300799)
                     .ok_or_else(|| {
                         Status::invalid_argument(
                             "만료 시각은 미래여야 하며 권한 부여 시에만 설정할 수 있습니다.",
@@ -149,6 +153,36 @@ impl AccessAdminHandler {
                     })
             })
             .transpose()?;
+        // 영구 권한, 관리 권한 자체, 회수·거부에는 영구 관리자가 필요하다.
+        let adds = matches!(
+            change,
+            Change::Role { assigned: true, .. }
+                | Change::Permission {
+                    effect: PermissionOverride::Allow,
+                    ..
+                }
+        );
+        let sensitive:bool=sqlx::query_scalar(if resource_type=="role" {
+            "SELECT EXISTS(SELECT FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=$1 AND p.code='core.access.manage' AND p.service_id IS NULL)"
+        } else { "SELECT code='core.access.manage' AND service_id IS NULL FROM permissions WHERE id=$1" })
+            .bind(resource_id).fetch_one(&mut *tx).await.map_err(db_error)?;
+        if !adds || sensitive || expires_at.is_none() {
+            crate::security_support::require_permanent_manager(&mut tx, actor).await?;
+        } else {
+            // 임시 관리자는 자신의 위임 기간 안에서만 일반 역할·권한을 부여한다.
+            let valid:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM permissions p
+                LEFT JOIN user_permissions up ON up.permission_id=p.id AND up.user_id=$1 AND up.assigned_at<=statement_timestamp() AND (up.expires_at IS NULL OR up.expires_at>statement_timestamp())
+                WHERE p.code='core.access.manage' AND p.service_id IS NULL AND p.is_active AND p.is_system
+                  AND CASE WHEN up.user_id IS NOT NULL THEN up.effect='ALLOW' AND (up.expires_at IS NULL OR up.expires_at >= $2)
+                  ELSE EXISTS (SELECT FROM user_roles ur JOIN roles r ON r.id=ur.role_id AND r.is_active
+                    JOIN role_permissions rp ON rp.role_id=r.id AND rp.permission_id=p.id WHERE ur.user_id=$1 AND ur.assigned_at<=statement_timestamp() AND (ur.expires_at IS NULL OR ur.expires_at >= $2)) END)")
+                .bind(actor).bind(expires_at).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if !valid {
+                return Err(Status::permission_denied(
+                    "관리 권한의 위임 기간을 초과합니다.",
+                ));
+            }
+        }
         let changed = match change {
             Change::Role { id, assigned } => {
                 set_role(&mut tx, user_id, id, actor, assigned, expires_at).await
@@ -205,7 +239,7 @@ async fn set_role(
     role: i64,
     actor: i64,
     assigned: bool,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
 ) -> Result<bool, sqlx::Error> {
     let result = if assigned {
         // 이미 유효한 역할은 기존 부여 시각과 만료일을 보존한다.
@@ -231,7 +265,7 @@ async fn set_permission(
     permission: i64,
     actor: i64,
     effect: PermissionOverride,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
 ) -> Result<bool, sqlx::Error> {
     let result = if effect == PermissionOverride::Clear {
         // CLEAR는 직접 지정을 제거하므로 역할로 받은 권한이 다시 적용될 수 있다.
@@ -336,6 +370,7 @@ impl AccessAdministration for AccessAdminHandler {
                     resource_type: r.try_get("resource_type")?,
                     resource_id: r.try_get("resource_id")?,
                     request_id: r.try_get("request_id")?,
+                    expires_at_unix_seconds: r.try_get("expires_at")?,
                     occurred_at_unix_seconds: r.try_get("occurred_at")?,
                 })
             })

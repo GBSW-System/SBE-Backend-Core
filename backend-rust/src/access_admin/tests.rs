@@ -299,7 +299,7 @@ async fn role_and_override_can_set_and_extend_expiry_without_replay_drift(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let api = AccessAdminHandler::new(Database::from_pool(pool.clone()));
-    let end = Utc::now().timestamp() + 3600;
+    let end = OffsetDateTime::now_utc().unix_timestamp() + 3600;
     let timed = |until| {
         let mut req = role(21, true);
         req.get_mut().expires_at_unix_seconds = Some(until);
@@ -318,6 +318,13 @@ async fn role_and_override_can_set_and_extend_expiry_without_replay_drift(
             .len(),
         1
     );
+    let audit_entry = api
+        .list_access_audit(audit(23, None, None))
+        .await?
+        .into_inner()
+        .entries
+        .remove(0);
+    assert_eq!(audit_entry.expires_at_unix_seconds, Some(end));
     api.set_user_role(timed(end + 100)).await?;
     let mut req = permission(21, PermissionOverride::Deny);
     req.get_mut().expires_at_unix_seconds = Some(end);
@@ -327,6 +334,34 @@ async fn role_and_override_can_set_and_extend_expiry_without_replay_drift(
     assert_eq!(
         api.set_user_role(timed(1)).await.unwrap_err().code(),
         Code::InvalidArgument
+    );
+    Ok(())
+}
+
+/// 한시적 관리자는 관리 권한의 직접·역할 경로를 갱신할 수 없고 일반 권한만 자기 기한까지 위임한다.
+#[sqlx::test(migrations = "./migrations", fixtures("access"))]
+async fn temporary_manager_delegation_is_bounded(pool: PgPool) -> anyhow::Result<()> {
+    let manager_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM permissions WHERE code='core.access.manage' AND service_id IS NULL",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let end:i64=sqlx::query_scalar("UPDATE user_permissions SET expires_at=statement_timestamp()+interval '1 hour' WHERE user_id=21 AND permission_id=$1 RETURNING floor(extract(epoch FROM expires_at))::bigint").bind(manager_id).fetch_one(&pool).await?;
+    let api = AccessAdminHandler::new(Database::from_pool(pool.clone()));
+    let mut delegated = permission(21, PermissionOverride::Allow);
+    delegated.get_mut().expires_at_unix_seconds = Some(end - 60);
+    api.set_user_permission(delegated).await?;
+    let mut extension = permission(21, PermissionOverride::Allow);
+    extension.get_mut().user_id = 21;
+    extension.get_mut().permission_id = manager_id;
+    extension.get_mut().expires_at_unix_seconds = Some(end + 60);
+    assert_eq!(
+        api.set_user_permission(extension).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        api.set_user_role(role(21, true)).await.unwrap_err().code(),
+        Code::PermissionDenied
     );
     Ok(())
 }

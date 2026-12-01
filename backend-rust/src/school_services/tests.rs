@@ -280,3 +280,58 @@ async fn missing_management_grant_and_failed_audit_leave_no_service(
     );
     Ok(())
 }
+
+/// 범위 축소와 동시에 들어온 계정 요청은 잠금 대기 후 새 범위로 다시 판정한다.
+#[sqlx::test(migrations = "./migrations", fixtures("registry"))]
+async fn service_scope_change_applies_to_waiting_request(pool: PgPool) -> anyhow::Result<()> {
+    use std::time::Duration;
+    let api = SchoolServices::new(Database::from_pool(pool.clone()));
+    let service_id = api
+        .register_service(register("scope-check", vec![]))
+        .await?
+        .into_inner()
+        .id;
+    api.set_service_status(status(service_id, true, 1)).await?;
+    let account = api
+        .issue_service_account(issue(service_id, &["configuration.read", "jobs.schedule"]))
+        .await?
+        .into_inner();
+    let mut admin = pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM service_accounts WHERE id=$1 FOR UPDATE")
+            .bind(account.account_id)
+            .fetch_one(&mut *admin)
+            .await?;
+    let read = api.get_own_configuration(request((), &account.access_token));
+    let commit = async {
+        tokio::time::timeout(Duration::from_secs(8),async {
+            loop {
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid)))").bind(pid).fetch_one(&mut *admin).await?;
+                if waiting {break;}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_,sqlx::Error>(())
+        }).await??;
+        sqlx::query("DELETE FROM service_account_permissions g USING permissions p WHERE g.service_account_id=$1 AND g.permission_id=p.id AND p.code='service-account.configuration.read'").bind(account.account_id).execute(&mut *admin).await?;
+        sqlx::query(
+            "UPDATE service_accounts SET credential_revision=credential_revision+1 WHERE id=$1",
+        )
+        .bind(account.account_id)
+        .execute(&mut *admin)
+        .await?;
+        admin.commit().await?;
+        anyhow::Ok(())
+    };
+    let (committed, result) = tokio::join!(commit, read);
+    committed?;
+    assert_eq!(result.unwrap_err().code(), Code::PermissionDenied);
+    let hash: [u8; 32] = Sha256::digest(account.access_token.as_bytes()).into();
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        require_service_account(&mut tx, &hash, "jobs.schedule")
+            .await?
+            .account_id,
+        account.account_id
+    );
+    Ok(())
+}

@@ -17,7 +17,7 @@ async fn setup(pool: &PgPool) -> anyhow::Result<SchoolBridge> {
     INSERT INTO user_permissions(user_id,permission_id) SELECT 901,id FROM permissions WHERE code IN ('core.academics.manage','school.meals.manage');
     INSERT INTO student_profiles(user_id,student_id) VALUES(902,'test-user');
     INSERT INTO teacher_profiles(user_id,employee_number) VALUES(903,'test-teacher');
-    INSERT INTO academic_years(year,start_date,end_date) VALUES(2026,'2026-01-01','2026-12-31');
+    INSERT INTO academic_years(year,start_date,end_date) VALUES(2026,CURRENT_DATE-120,CURRENT_DATE+120);
     INSERT INTO school_classes(id,academic_year,grade,class_number,homeroom_teacher_id) VALUES(41,2026,1,1,903),(42,2026,1,2,NULL);
     INSERT INTO services(id,code,name,status) VALUES(80,'timetable','시간표','ACTIVE'),(81,'other','타서비스','ACTIVE');
     INSERT INTO service_accounts(id,service_id,client_id,name,status,token_hash) VALUES(61,80,'A','A','ACTIVE',sha256('svc'::bytea)),(62,81,'B','B','ACTIVE',sha256('other'::bytea));
@@ -212,6 +212,9 @@ async fn removed_students_leave_no_profile_in_the_change_feed(pool: PgPool) -> a
     let snapshot = api.start_snapshot(call((), "svc")).await?.into_inner();
     sqlx::query("UPDATE enrollments SET status='LEAVE_OF_ABSENCE',placement_revision=2 WHERE student_id=902")
         .execute(&pool).await?;
+    sqlx::query("UPDATE enrollments SET placement_revision=3 WHERE student_id=902")
+        .execute(&pool)
+        .await?;
     let page = api
         .read_changes(call(
             PageRequest {
@@ -276,6 +279,99 @@ async fn current_delegated_roster_ends_with_the_academic_year(pool: PgPool) -> a
     assert!(
         page.entries.is_empty(),
         "닫힌 학년도의 학생이 오늘 명단에 포함됨"
+    );
+    let subject:(i64,i64)=sqlx::query_as("SELECT actor_user_id,actor_service_account_id FROM audit_logs WHERE action='delegation.used' AND resource_type='roster.delegated'").fetch_one(&pool).await?;
+    assert_eq!(subject, (903, 61));
+    Ok(())
+}
+
+/// 승인 밖 변경은 빈 페이지의 커서와 기존 스냅샷의 식별자를 바꾸지 않는다.
+#[sqlx::test(migrations = "./migrations")]
+async fn scope_local_cursor_and_audit_ignore_unrelated_changes(pool: PgPool) -> anyhow::Result<()> {
+    let api = setup(&pool).await?;
+    let first = api.start_snapshot(call((), "svc")).await?.into_inner();
+    sqlx::query("INSERT INTO enrollments(student_id,academic_year,class_id,placement_revision) VALUES(902,2026,42,1)").execute(&pool).await?;
+    let next = api.start_snapshot(call((), "svc")).await?.into_inner();
+    assert_eq!(first, next);
+    let r = PageRequest {
+        snapshot_id: first.snapshot_id.clone(),
+        after: first.change_cursor,
+        limit: 10,
+    };
+    let page = api.read_changes(call(r, "svc")).await?.into_inner();
+    assert_eq!(
+        (page.entries.len(), page.next_cursor),
+        (0, first.change_cursor)
+    );
+    api.set_roster_scope(call(
+        RosterScope {
+            service_id: 80,
+            class_id: 41,
+            granted: true,
+            expected_revision: Some(0),
+        },
+        "admin",
+    ))
+    .await?;
+    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_logs ORDER BY id")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(
+        actions,
+        ["roster.snapshot_created", "roster.snapshot_reused"]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn old_year_snapshot_and_live_delegation_limit(pool: PgPool) -> anyhow::Result<()> {
+    let api = setup(&pool).await?;
+    let previous = api.start_snapshot(call((), "svc")).await?.into_inner();
+    sqlx::raw_sql("UPDATE academic_years SET start_date=CURRENT_DATE-400,end_date=CURRENT_DATE-10;
+        INSERT INTO enrollments(student_id,academic_year,class_id,placement_revision) VALUES(902,2026,41,1);").execute(&pool).await?;
+    assert_eq!(
+        api.read_snapshot(call(
+            PageRequest {
+                snapshot_id: previous.snapshot_id,
+                after: 0,
+                limit: 5
+            },
+            "svc"
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::NotFound
+    );
+    let snap = api.start_snapshot(call((), "svc")).await?.into_inner();
+    let page = api
+        .read_snapshot(call(
+            PageRequest {
+                snapshot_id: snap.snapshot_id,
+                after: 0,
+                limit: 5,
+            },
+            "svc",
+        ))
+        .await?
+        .into_inner();
+    assert!(page.entries.is_empty());
+    let req = || {
+        call(
+            DelegationRequest {
+                service_id: 80,
+                scope: "roster.delegated".into(),
+                class_id: Some(41),
+            },
+            "teacher",
+        )
+    };
+    for _ in 0..32 {
+        api.delegate(req()).await?;
+    }
+    assert_eq!(
+        api.delegate(req()).await.unwrap_err().code(),
+        Code::ResourceExhausted
     );
     Ok(())
 }

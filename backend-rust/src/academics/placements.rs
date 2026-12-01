@@ -5,7 +5,7 @@ use crate::rpc::academics::{
     ListPlacementsRequest, PlacementPage, PlacementRecord, PlacementResult,
     SetEnrollmentStatusRequest, SetPlacementRequest,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use time::{Date, OffsetDateTime};
 use serde_json::json;
 use sqlx::PgConnection;
 use tonic::Status;
@@ -19,7 +19,7 @@ struct Current {
     student_number: Option<i32>,
     revision: i64,
     status: String,
-    effective_date: Option<NaiveDate>,
+    effective_date: Option<Date>,
 }
 
 // 배정·휴학·복학이 같은 리비전을 공유하므로 같은 행과 순서로 잠근다.
@@ -29,7 +29,8 @@ async fn current_placement(
     student: i64,
     year: i32,
     revision: Option<i64>,
-    effective: NaiveDate,
+    effective: Date,
+    closing: bool,
 ) -> Result<Option<Current>, Status> {
     let expected = revision
         .filter(|v| *v >= 0)
@@ -37,10 +38,11 @@ async fn current_placement(
     // 최초 배정에서는 아직 잠글 enrollment가 없다. 학생 행부터 잠가 중복 생성을 막는다.
     sqlx::query(
         "SELECT s.user_id FROM student_profiles s JOIN users u ON u.id=s.user_id
-                 WHERE s.user_id=$1 AND u.account_type='STUDENT' AND u.status='ACTIVE'
+                 WHERE s.user_id=$1 AND u.account_type='STUDENT' AND (u.status='ACTIVE' OR $2)
                  FOR UPDATE OF s FOR SHARE OF u",
     )
     .bind(student)
+    .bind(closing)
     .fetch_optional(&mut *db)
     .await
     .map_err(db_error)?
@@ -60,7 +62,7 @@ async fn current_placement(
     if current.as_ref().map_or(0, |c| c.revision) != expected {
         return Err(Status::aborted("다른 요청이 먼저 반 배정을 변경했습니다."));
     }
-    let bounds: Option<(NaiveDate, NaiveDate, NaiveDate)> = sqlx::query_as(
+    let bounds: Option<(Date, Date, Date)> = sqlx::query_as(
         "SELECT start_date,end_date,(statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date
          FROM academic_years WHERE year=$1 FOR SHARE",
     )
@@ -92,7 +94,7 @@ async fn snapshot(
     db: &mut PgConnection,
     id: i64,
     actor: i64,
-    effective: NaiveDate,
+    effective: Date,
 ) -> Result<(), Status> {
     sqlx::query("INSERT INTO enrollment_placement_history
             (enrollment_id,revision,class_id,student_number,status,effective_date,actor_user_id)
@@ -116,8 +118,15 @@ pub(crate) async fn place(
         ));
     }
     let effective = date(&r.effective_date)?;
-    let current =
-        current_placement(db, r.student_id, r.year, r.expected_revision, effective).await?;
+    let current = current_placement(
+        db,
+        r.student_id,
+        r.year,
+        r.expected_revision,
+        effective,
+        false,
+    )
+    .await?;
     sqlx::query("SELECT id FROM school_classes WHERE id=$1 AND academic_year=$2 FOR SHARE")
         .bind(r.class_id)
         .bind(r.year)
@@ -155,7 +164,7 @@ pub(crate) async fn place(
         r.student_id,
         r.year,
         previous_class,
-        r.class_id,
+        Some(r.class_id),
         revision,
     )
     .await?;
@@ -173,15 +182,15 @@ pub(crate) async fn emit_class_change(
     student: i64,
     year: i32,
     previous: Option<i64>,
-    class: i64,
+    class: Option<i64>,
     revision: i64,
 ) -> Result<(), Status> {
-    if previous != Some(class) {
+    if previous != class {
         let payload = json!({"student_id":student,"academic_year":year,"previous_class_id":previous,
             "class_id":class,"revision":revision});
         sqlx::query("INSERT INTO event_outbox (event_id,event_type,event_version,aggregate_type,aggregate_id,payload)
-                     VALUES ($1,'academic.student.class_changed',1,'enrollment',$2,$3)")
-            .bind(Uuid::new_v4().to_string()).bind(id.to_string()).bind(payload).execute(db).await.map_err(db_error)?;
+                     VALUES ($1,'academic.student.class_changed',$4,'enrollment',$2,$3)")
+            .bind(Uuid::new_v4().to_string()).bind(id.to_string()).bind(payload).bind(if class.is_some() {1_i32} else {2}).execute(db).await.map_err(db_error)?;
     }
     Ok(())
 }
@@ -198,9 +207,16 @@ pub(super) async fn change_status(
         _ => return Err(Status::invalid_argument("지원하지 않는 학적 상태입니다.")),
     };
     let effective = date(&r.effective_date)?;
-    let c = current_placement(db, r.student_id, r.year, r.expected_revision, effective)
-        .await?
-        .ok_or_else(|| Status::not_found("해당 학년도의 학적을 찾을 수 없습니다."))?;
+    let c = current_placement(
+        db,
+        r.student_id,
+        r.year,
+        r.expected_revision,
+        effective,
+        terminal,
+    )
+    .await?
+    .ok_or_else(|| Status::not_found("해당 학년도의 학적을 찾을 수 없습니다."))?;
     if c.status == r.status {
         return Ok(PlacementResult {
             enrollment_id: c.id,
@@ -219,6 +235,9 @@ pub(super) async fn change_status(
         WHERE id=$1 RETURNING placement_revision")
         .bind(c.id).bind(&r.status).bind(terminal).bind(effective).fetch_one(&mut *db).await.map_err(db_error)?;
     snapshot(db, c.id, actor, effective).await?;
+    let before = c.class_id.filter(|_| c.status == "ENROLLED");
+    let after = c.class_id.filter(|_| r.status == "ENROLLED");
+    emit_class_change(db, c.id, r.student_id, r.year, before, after, revision).await?;
     Ok(PlacementResult {
         enrollment_id: c.id,
         revision,
@@ -232,8 +251,8 @@ struct History {
     revision: i64,
     class_id: Option<i64>,
     student_number: Option<i32>,
-    effective_date: Option<NaiveDate>,
-    recorded_at: DateTime<Utc>,
+    effective_date: Option<Date>,
+    recorded_at: OffsetDateTime,
     status: String,
 }
 
@@ -263,16 +282,16 @@ pub(super) async fn page(
     let placements = history
         .into_iter()
         .take(20)
-        .map(|row| PlacementRecord {
+        .map(|row| Ok(PlacementRecord {
             corrects_revision: row.corrects_revision,
             revision: row.revision,
             class_id: row.class_id,
             student_number: row.student_number,
             effective_date: row.effective_date.map(|d| d.to_string()),
-            recorded_at: row.recorded_at.to_rfc3339(),
+            recorded_at: row.recorded_at.format(&time::format_description::well_known::Rfc3339).map_err(|_| Status::internal("학적 기록 시간 형식 오류"))?,
             status: row.status,
-        })
-        .collect();
+        }))
+        .collect::<Result<Vec<_>,Status>>()?;
     Ok(PlacementPage {
         placements,
         next_before_revision,

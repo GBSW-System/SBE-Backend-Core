@@ -483,3 +483,104 @@ async fn restore_rpc_checks_access_and_input(pool: PgPool) {
         assert_eq!(error.code(), code, "service={id}, expected={expected:?}, source={source}");
     }
 }
+
+/// 같은 본문을 여러 번 복원해도 한 번만 저장하고, 한 서비스가 예산에 도달해도 다른 서비스의 기록은 계속된다.
+#[sqlx::test(migrations = "./migrations", fixtures("configuration_history"))]
+async fn independent_history_budgets_and_shared_bodies(pool: PgPool) -> anyhow::Result<()> {
+    let db = Database { pool: pool.clone() };
+    db.restore_service_configuration(101, 2, 1, 1).await?;
+    db.restore_service_configuration(101, 3, 1, 1).await?;
+    let bodies: i64 = sqlx::query_scalar("SELECT count(*) FROM service_configuration_documents WHERE service_id=101")
+        .fetch_one(&pool).await?;
+    assert_eq!(bodies, 1);
+    sqlx::query("UPDATE service_configuration_budgets SET used_bytes=16777216 WHERE service_id=101")
+        .execute(&pool).await?;
+    assert!(db.update_service_configuration(101,4,None,1).await.is_err());
+    let current: i64 = sqlx::query_scalar("SELECT configuration_revision FROM services WHERE id=101")
+        .fetch_one(&pool).await?;
+    assert_eq!(current,4);
+    assert_eq!(db.update_service_configuration(102,1,None,1).await?, 2);
+    Ok(())
+}
+
+/// 권한 회수와 겹친 조회·수정·복원은 같은 직렬화 순서를 따른다.
+#[sqlx::test(
+    migrations = "./migrations",
+    fixtures("configuration_history", "restore_writer")
+)]
+async fn configuration_operations_recheck_after_grant_change(pool: PgPool) -> anyhow::Result<()> {
+    use crate::rpc::registry::{
+        GetServiceConfigurationRequest, UpdateServiceConfigurationRequest,
+        update_service_configuration_request::Change,
+    };
+    use std::time::Duration;
+
+    let api = RegistryHandler::new(Database { pool: pool.clone() });
+    // 각 진입점이 실제로 공용 행 잠금을 기다린 뒤 최신 권한을 확인하도록 별도 트랜잭션으로 검사한다.
+    for operation in ["read", "write", "restore"] {
+        let mut admin = pool.begin().await?;
+        let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM permissions WHERE code='core.access.manage' AND service_id IS NULL FOR NO KEY UPDATE")
+            .fetch_one(&mut *admin).await?;
+        let request = async {
+            match operation {
+                "read" => {
+                    let mut req = Request::new(GetServiceConfigurationRequest { service_id: 101 });
+                    req.metadata_mut().insert(
+                        "authorization",
+                        "Bearer history-test-session".parse().unwrap(),
+                    );
+                    api.get_service_configuration(req).await.map(|_| ())
+                }
+                "write" => {
+                    let mut req = Request::new(UpdateServiceConfigurationRequest {
+                        service_id: 101,
+                        expected_revision: Some(2),
+                        change: Some(Change::ConfigurationJson("true".into())),
+                    });
+                    req.metadata_mut().insert(
+                        "authorization",
+                        "Bearer restore-test-session".parse().unwrap(),
+                    );
+                    api.update_service_configuration(req).await.map(|_| ())
+                }
+                _ => api
+                    .restore_service_configuration(restore_request(
+                        101,
+                        Some(2),
+                        1,
+                        Some("Bearer restore-test-session"),
+                    ))
+                    .await
+                    .map(|_| ()),
+            }
+        };
+        let commit = async {
+            tokio::time::timeout(Duration::from_secs(8),async {
+                loop {
+                    let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid)))")
+                        .bind(pid).fetch_one(&mut *admin).await?;
+                    if waiting {break;}
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_,sqlx::Error>(())
+            }).await??;
+            sqlx::query("UPDATE user_permissions up SET effect='DENY' FROM permissions p WHERE up.permission_id=p.id AND p.service_id=101").execute(&mut *admin).await?;
+            admin.commit().await?;
+            anyhow::Ok(())
+        };
+        let (committed, result) = tokio::join!(commit, request);
+        committed?;
+        assert_eq!(
+            result.unwrap_err().code(),
+            Code::PermissionDenied,
+            "{operation}"
+        );
+        sqlx::query("UPDATE user_permissions up SET effect='ALLOW' FROM permissions p WHERE up.permission_id=p.id AND p.service_id=101").execute(&pool).await?;
+    }
+    let revision: i64 =
+        sqlx::query_scalar("SELECT configuration_revision FROM services WHERE id=101")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(revision, 2);
+    Ok(())
+}
