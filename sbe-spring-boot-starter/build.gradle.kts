@@ -18,8 +18,13 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-restclient")
     implementation("org.springframework.boot:spring-boot-web-server")
 
-    testImplementation("org.springframework.boot:spring-boot-starter-test")
-    testImplementation("org.springframework.boot:spring-boot-starter-webmvc")
+    testImplementation("org.springframework.boot:spring-boot-tomcat")
+    testImplementation("org.springframework:spring-test")
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testImplementation("org.assertj:assertj-core")
+    testImplementation("org.hamcrest:hamcrest")
+    testImplementation("org.mockito:mockito-core")
+    testRuntimeOnly("org.skyscreamer:jsonassert")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
