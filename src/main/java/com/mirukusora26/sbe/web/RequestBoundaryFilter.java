@@ -19,12 +19,18 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /** Jackson이 요청 본문을 읽기 전에 전송 경로, 인증 헤더, 본문의 실제 바이트 수를 확인한다. */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 1)
 public class RequestBoundaryFilter extends OncePerRequestFilter {
     static final int MAX_BODY = 128 * 1024;
+    // Allow for JSON escapes in the larger inputs accepted by the delegated AI API.
+    private static final int MAX_SERVICE_TURN_BODY = 640 * 1024;
+    private static final Pattern SERVICE_TURN = Pattern.compile("/service-account/ai/sessions/[1-9][0-9]{0,18}/ai-turns");
+    private static final int MAX_COMPLETION_BODY = 2560 * 1024;
+    private static final String COMPLETION = "/service-account/ai/completions";
     private static final Set<String> PUBLIC = Set.of("/auth/login", "/auth/activate",
             "/auth/password-reset/complete", "/auth/password-reset/requests",
             "/admin/create");
@@ -108,7 +114,7 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
                 return;
             }
         }
-        int limit = "/academic/batches/preview".equals(path) ? 512 * 1024 : MAX_BODY;
+        int limit = bodyLimit(req.getMethod(), path);
         if (req.getContentLengthLong() > limit) {
             reject(res, 413, "REQUEST_TOO_LARGE");
             return;
@@ -130,6 +136,14 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
                 return new BufferedReader(new InputStreamReader(getInputStream(), StandardCharsets.UTF_8));
             }
         }, res);
+    }
+
+    private static int bodyLimit(String method, String path) {
+        if ("POST".equals(method)) {
+            if (SERVICE_TURN.matcher(path).matches()) return MAX_SERVICE_TURN_BODY;
+            if (COMPLETION.equals(path)) return MAX_COMPLETION_BODY;
+        }
+        return "/academic/batches/preview".equals(path) ? 512 * 1024 : MAX_BODY;
     }
 
     private static void reject(HttpServletResponse response, int status, String code) throws IOException {

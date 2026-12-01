@@ -158,4 +158,10 @@ public final class SubBackendAutoConfiguration {
     CoreDelegationClient subBackendDelegations(Optional<CoreApiClient> core, CoreSettings settings) {
         return new CoreDelegationClient(core, settings.serviceId());
     }
+
+    /** 사용자 위임 범위 안에서 공용 AI API를 호출할 클라이언트를 만든다. */
+    @Bean
+    CoreAiClient subBackendAi(Optional<CoreApiClient> core) {
+        return new CoreAiClient(core);
+    }
 }

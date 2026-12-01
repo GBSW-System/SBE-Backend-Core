@@ -2,17 +2,22 @@ package com.mirukusora26.sbe.chat;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Flow;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -112,6 +117,67 @@ class AiChatProviderTest {
         var refusal = JSON.readTree("{\"stop_reason\":\"refusal\"}");
         assertEquals(AiChatProvider.Reason.BLOCKED, assertThrows(AiChatProvider.Failure.class,
                 () -> AiChatProvider.parseReply(AiChatSettings.Provider.CLAUDE, refusal)).reason());
+    }
+
+    @Test
+    void extendedContextIsModeratedAndReachesTheModelInFull() throws Exception {
+        var settings = AiChatSettings.load(temp.resolve(".env"), Map.of("OPENAI_API_KEY", "sample-openai-value"));
+        var client = mock(HttpClient.class);
+        var twoSegments = response("{\"results\":[{\"flagged\":false},{\"flagged\":false}]}");
+        var outputModeration = response(MODERATION_PASS);
+        when(client.<byte[]>sendAsync(argThat(r -> validRequest(r, "/v1/moderations")), any()))
+                .thenReturn(twoSegments)
+                .thenReturn(outputModeration);
+        stub(client, "/v1/responses", OPENAI_REPLY);
+        String code = "# notes\n".repeat(500) + "print(3)\n";
+        String context = "\n\n[Reference]\n" + code;
+        String full = TURNS.getFirst().content() + context;
+
+        assertEquals("함수를 설명할게요.", new AiChatProvider(JSON, settings, client).reply(TURNS, context, "Explain the reference."));
+
+        var sends = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(client, times(3)).<byte[]>sendAsync(sends.capture(), any());
+        var moderation = requestBody(sends.getAllValues().getFirst()).path("input");
+        assertEquals(2, moderation.size());
+        assertTrue(full.startsWith(moderation.path(0).stringValue()));
+        assertTrue(full.endsWith(moderation.path(1).stringValue()));
+        var generation = requestBody(sends.getAllValues().get(1));
+        assertEquals(full, generation.path("input").path(0).path("content").stringValue());
+        assertEquals("disabled", generation.path("truncation").stringValue());
+    }
+
+    @Test
+    void standaloneCompletionReturnsProviderTextAndRetainsSafetyInstructions() throws Exception {
+        var settings = AiChatSettings.load(temp.resolve(".env"), Map.of("OPENAI_API_KEY", "sample-openai-value"));
+        var client = mock(HttpClient.class);
+        stub(client, "/v1/moderations", MODERATION_PASS);
+        stub(client, "/v1/responses", OPENAI_REPLY);
+        var provider = new AiChatProvider(JSON, settings, client);
+        assertEquals("함수를 설명할게요.", provider.complete("Reference material", "Explain one term."));
+
+        var sends = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(client, times(3)).<byte[]>sendAsync(sends.capture(), any());
+        var completion = requestBody(sends.getAllValues().get(1));
+        assertEquals("Reference material", completion.path("input").path(0).path("content").stringValue());
+        assertTrue(completion.path("instructions").stringValue().contains("school safety and privacy"));
+        assertTrue(completion.path("instructions").stringValue().endsWith("Explain one term."));
+    }
+
+    private static JsonNode requestBody(HttpRequest request) {
+        var result = new CompletableFuture<byte[]>();
+        request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<ByteBuffer>() {
+            private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+
+            @Override public void onSubscribe(Flow.Subscription subscription) { subscription.request(Long.MAX_VALUE); }
+            @Override public void onNext(ByteBuffer value) {
+                byte[] chunk = new byte[value.remaining()];
+                value.get(chunk);
+                bytes.writeBytes(chunk);
+            }
+            @Override public void onError(Throwable failure) { result.completeExceptionally(failure); }
+            @Override public void onComplete() { result.complete(bytes.toByteArray()); }
+        });
+        return JSON.readTree(result.join());
     }
 
     private static boolean validRequest(HttpRequest request, String path) {

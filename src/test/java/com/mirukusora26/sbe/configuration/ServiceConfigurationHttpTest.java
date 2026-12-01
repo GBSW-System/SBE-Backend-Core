@@ -18,7 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 // 실제 서버를 빈 포트에 띄워 서블릿의 오류 처리와 보안 필터까지 거친다.
 /** 실제 서블릿 서버로 설정 API를 호출해 경로 접두사, 요청 식별자, 입력 오류 처리를 검증한다. */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "SBE_GATEWAY_TOKEN=test-gateway")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"SBE_GATEWAY_TOKEN=test-gateway", "SBE_DOCS_LAN_IP="})
 class ServiceConfigurationHttpTest {
 
     /** 실제 HTTP 요청을 보내기 위해 테스트 서버가 배정받은 포트를 보관한다. */

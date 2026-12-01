@@ -22,6 +22,8 @@ public class GatewayRpc {
             Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> SERVICE_TOKEN =
             Metadata.Key.of("x-sbe-service-token", Metadata.ASCII_STRING_MARSHALLER);
+    private static final Metadata.Key<String> DELEGATION_SCOPE =
+            Metadata.Key.of("x-sbe-delegation-scope", Metadata.ASCII_STRING_MARSHALLER);
     /** REST와 Rust 요청을 같은 ID로 추적하는 gRPC 메타데이터 키다. */
     private static final Metadata.Key<String> REQUEST_ID =
             Metadata.Key.of("x-request-id", Metadata.ASCII_STRING_MARSHALLER);
@@ -50,7 +52,7 @@ public class GatewayRpc {
      * @return 이번 호출에 사용할 인증된 스텁
      */
     public <S extends AbstractStub<S>> S forGateway(S stub) {
-        return withMetadata(stub, null, null);
+        return withMetadata(stub, null, null, null);
     }
 
     /**
@@ -63,13 +65,20 @@ public class GatewayRpc {
      */
     public <S extends AbstractStub<S>> S forSession(S stub, String authorization) {
         requireBearer(authorization);
-        return withMetadata(stub, authorization, null);
+        return withMetadata(stub, authorization, null, null);
     }
 
     /** 사용자 세션과 서브 백엔드 서비스 토큰을 서로 다른 메타데이터로 코어에 전달한다. */
     public <S extends AbstractStub<S>> S forServiceUser(S stub, String authorization, String serviceToken) {
         requireBearer(authorization);
-        return withMetadata(stub, authorization, serviceToken);
+        return withMetadata(stub, authorization, serviceToken, null);
+    }
+
+    /** 위임 토큰과 위임 범위를 서비스 자격 증명과 함께 전달한다. */
+    public <S extends AbstractStub<S>> S forDelegatedService(
+            S stub, String authorization, String serviceToken, String scope) {
+        requireBearer(authorization);
+        return withMetadata(stub, authorization, serviceToken, scope);
     }
 
     private static void requireBearer(String authorization) {
@@ -87,9 +96,10 @@ public class GatewayRpc {
      * @param stub 호출할 도메인의 기본 gRPC 스텁
      * @param authorization 호출자가 보낸 Authorization 헤더 값
      * @param serviceToken 사용자 대신 쓰기를 요청한 서비스의 토큰
+     * @param scope 서비스가 요청한 사용자 위임 범위
      * @return 헤더 인터셉터와 3초 제한 시간이 적용된 스텁
      */
-    private <S extends AbstractStub<S>> S withMetadata(S stub, String authorization, String serviceToken) {
+    private <S extends AbstractStub<S>> S withMetadata(S stub, String authorization, String serviceToken, String scope) {
         var headers = new Metadata();
         headers.put(GATEWAY_TOKEN, gatewayToken);
         if (authorization != null) {
@@ -97,6 +107,9 @@ public class GatewayRpc {
         }
         if (serviceToken != null) {
             headers.put(SERVICE_TOKEN, serviceToken);
+        }
+        if (scope != null) {
+            headers.put(DELEGATION_SCOPE, scope);
         }
         String requestId = RequestIdFilter.currentId();
         headers.put(REQUEST_ID, requestId != null ? requestId : UUID.randomUUID().toString());

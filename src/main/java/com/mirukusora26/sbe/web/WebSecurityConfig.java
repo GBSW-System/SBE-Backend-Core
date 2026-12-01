@@ -2,6 +2,7 @@ package com.mirukusora26.sbe.web;
 
 import com.mirukusora26.sbe.academic.AcademicController;
 import com.mirukusora26.sbe.academic.AcademicDirectoryController;
+import com.mirukusora26.sbe.apidocs.AdminApiDocsController;
 import com.mirukusora26.sbe.access.AccountDirectoryController;
 import com.mirukusora26.sbe.access.BootstrapAccountController;
 import com.mirukusora26.sbe.bridge.SchoolBridgeController;
@@ -84,6 +85,7 @@ public class WebSecurityConfig {
                         OperationsController.readMatchers(),
                         SchoolBridgeController.readMatchers(),
                         ChatController.readMatchers(),
+                        AdminApiDocsController.readMatchers(),
                         ServicePortsController.readMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         return http

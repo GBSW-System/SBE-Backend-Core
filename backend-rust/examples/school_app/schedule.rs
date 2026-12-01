@@ -3,21 +3,15 @@
 use super::*;
 /// 본인 주간 시간표 조회와 학급별 수업 저장을 시간표 서비스 경로로 연결한다.
 pub(super) fn timetable() -> Router<App> {
-    Router::new().nest(
-        "/api/stbe",
-        Router::new()
-            .route("/me/week", get(week))
-            .route("/classes/{class}/lessons/{date}/{period}", put(save_lesson)),
-    )
+    Router::new()
+        .route("/me/week", get(week))
+        .route("/classes/{class}/lessons/{date}/{period}", put(save_lesson))
 }
 /// 날짜별 급식 메뉴 조회와 저장을 급식 서비스 경로로 연결한다.
 pub(super) fn meals() -> Router<App> {
-    Router::new().nest(
-        "/api/slbe",
-        Router::new()
-            .route("/meals", get(menu))
-            .route("/meals/{day}", put(save_menu)),
-    )
+    Router::new()
+        .route("/meals", get(menu))
+        .route("/meals/{day}", put(save_menu))
 }
 /// 조회할 주를 정하는 날짜를 받는다. 생략하면 한국 시각의 현재 날짜를 사용한다.
 #[derive(Deserialize)]

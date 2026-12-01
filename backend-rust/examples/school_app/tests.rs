@@ -107,7 +107,8 @@ async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<(
             (20,'2024-03-05',1,1,'Other A',9),(10,'2024-03-06',1,1,'Other B',9),(20,'2024-03-06',1,1,'Korean',9),
             (20,'2024-03-07',1,1,'Cancelled',9),(20,'2024-03-07',1,2,NULL,9),
             (20,'2024-03-09',1,1,'Unassigned',9)").execute(&pool).await?;
-    let app = schedule::timetable().with_state(service_state(&pool, &core, "timetable")?);
+    let app = mount_routes("/api/stbe", schedule::timetable())?
+        .with_state(service_state(&pool, &core, "timetable")?);
     let week = call(
         &app,
         Method::GET,
@@ -154,7 +155,8 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
         .await;
     }
     deny(&core, "oj", STUDENT, "oj.manage").await;
-    let app = submissions::routes().with_state(service_state(&pool, &core, "oj")?);
+    let app = mount_routes("/api/oj", submissions::routes())?
+        .with_state(service_state(&pool, &core, "oj")?);
     let problem = json!({"expectedRevision":0,"title":"Addition","active":true});
     call(
         &app,
@@ -309,7 +311,8 @@ async fn oj_judge_queue_preserves_turns_and_legacy_cursors(pool: PgPool) -> Resu
         json!({"userId":9}),
     )
     .await;
-    let app = submissions::routes().with_state(service_state(&pool, &core, "oj")?);
+    let app = mount_routes("/api/oj", submissions::routes())?
+        .with_state(service_state(&pool, &core, "oj")?);
     let url = "/api/oj/admin/submissions";
     let page = call(&app, Method::GET, url, ADMIN, None, None, StatusCode::OK).await?;
     let first: Vec<i64> = page["items"]
@@ -387,7 +390,8 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
     }
     deny(&core, "dormitory", STUDENT, "dormitory.manage").await;
     authorize(&core,"dormitory",json!({"scope":"dormitory.manage","token":ADMIN}),json!({"userId":9})).await;
-    let app = applications::routes().with_state(service_state(&pool, &core, "dormitory")?);
+    let app = mount_routes("/api/dorm", applications::routes())?
+        .with_state(service_state(&pool, &core, "dormitory")?);
     let path = "/api/dorm/applications";
     let key = Uuid::new_v4();
     let term = || Some(json!({"term":"2024 spring"}));
@@ -485,7 +489,8 @@ async fn meals_instance_isolated_and_stale_menu_cannot_overwrite(pool: PgPool) -
     )
     .await;
     deny(&core, "meals", STUDENT, "meals.manage").await;
-    let app = schedule::meals().with_state(service_state(&pool, &core, "meals")?);
+    let app = mount_routes("/api/example-meals", schedule::meals())?
+        .with_state(service_state(&pool, &core, "meals")?);
     // 급식 인스턴스는 급식 마이그레이션·경로만 사용한다.
     let isolated:bool=sqlx::query_scalar("SELECT to_regclass('public.meal_versions') IS NOT NULL
        AND to_regclass('public.user_sessions') IS NULL AND to_regclass('public.oj_submissions') IS NULL
@@ -501,7 +506,7 @@ async fn meals_instance_isolated_and_stale_menu_cannot_overwrite(pool: PgPool) -
         StatusCode::NOT_FOUND,
     )
     .await?;
-    let path = "/api/slbe/meals/2024-03-04";
+    let path = "/api/example-meals/meals/2024-03-04";
     let menu =
         |rev, dish| Some(json!({"expectedRevision":rev,"items":[{"name":dish,"allergens":[]}]}));
     call(
@@ -547,7 +552,7 @@ async fn meals_instance_isolated_and_stale_menu_cannot_overwrite(pool: PgPool) -
     let current = call(
         &app,
         Method::GET,
-        "/api/slbe/meals?date=2024-03-04",
+        "/api/example-meals/meals?date=2024-03-04",
         STUDENT,
         None,
         None,

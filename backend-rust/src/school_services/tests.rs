@@ -149,6 +149,20 @@ async fn issued_tokens_see_only_owner_and_lose_access_on_revocation(
             .code(),
         Code::InvalidArgument
     );
+    assert_eq!(
+        service
+            .issue_service_account(issue(id, &["reports.generate"]))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    sqlx::query(
+        "INSERT INTO permissions(code,name,is_system)
+         VALUES ('service-account.reports.generate','Generate reports',TRUE)",
+    )
+    .execute(&pool)
+    .await?;
     let events = service
         .issue_service_account(issue(id, &["events.consume"]))
         .await?
@@ -162,9 +176,18 @@ async fn issued_tokens_see_only_owner_and_lose_access_on_revocation(
         Code::PermissionDenied
     );
     let credential = service
-        .issue_service_account(issue(id, &["configuration.read", "jobs.schedule"]))
+        .issue_service_account(issue(id, &["configuration.read", "jobs.schedule", "reports.generate"]))
         .await?
         .into_inner();
+    let mut connection = pool.acquire().await?;
+    let authorized_service = require_service(
+        &mut connection,
+        &Sha256::digest(credential.access_token.as_bytes()).into(),
+        "reports.generate",
+    )
+    .await?;
+    assert_eq!(authorized_service, id);
+    drop(connection);
     let digest: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM service_accounts WHERE id=$1")
         .bind(credential.account_id)
         .fetch_one(&pool)

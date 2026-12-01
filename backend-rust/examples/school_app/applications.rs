@@ -3,15 +3,12 @@
 use super::*;
 /// 본인 지원 조회·등록·철회와 관리자 검토 목록·결정 라우트를 기숙사 API에 연결한다.
 pub(super) fn routes() -> Router<App> {
-    Router::new().nest(
-        "/api/dorm",
-        Router::new()
-            .route("/terms", get(terms))
-            .route("/applications", get(mine).post(apply))
-            .route("/applications/{id}/withdraw", post(withdraw))
-            .route("/admin/applications", get(inbox))
-            .route("/admin/applications/{id}/decision", put(decide)),
-    )
+    Router::new()
+        .route("/terms", get(terms))
+        .route("/applications", get(mine).post(apply))
+        .route("/applications/{id}/withdraw", post(withdraw))
+        .route("/admin/applications", get(inbox))
+        .route("/admin/applications/{id}/decision", put(decide))
 }
 /// 학생에게 현재 신청 가능한 학기를 제공한다. 학기 개설은 운영자가 서비스 DB에서 관리한다.
 async fn terms(State(app): State<App>, h: HeaderMap) -> Reply {

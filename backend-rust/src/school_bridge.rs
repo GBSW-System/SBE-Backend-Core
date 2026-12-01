@@ -14,7 +14,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-mod delegation;
+pub(crate) mod delegation;
 mod roster;
 
 /// 학급 열람 승인, 명단 동기화, 사용자 위임 요청을 PostgreSQL 트랜잭션으로 처리한다.

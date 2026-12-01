@@ -1580,6 +1580,117 @@ ALTER TABLE chat_rooms
 CREATE INDEX chat_rooms_ai_folder_cursor ON chat_rooms (ai_folder_id, id) WHERE kind = 'AI';
 $sbe_migration$);
 
+-- 0018_soj_ai_sessions.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (18, 'soj ai sessions', decode('96db5097a7a68032278e37cd8ef4ea61f3d026e1ffe43c5300a24042cfc3ab7efbcfae7cc0ac1ba9625ea9f134f1a6d2', 'hex'),
+$sbe_migration$ALTER TABLE chat_ai_folders
+    ADD COLUMN is_soj boolean NOT NULL DEFAULT false,
+    ADD CONSTRAINT chat_ai_folders_soj_not_default CHECK (NOT (is_default AND is_soj));
+
+CREATE UNIQUE INDEX chat_ai_folders_soj_owner ON chat_ai_folders (owner_id) WHERE is_soj;
+
+ALTER TABLE chat_rooms
+    ADD COLUMN soj_problem_id bigint,
+    ADD CONSTRAINT chat_rooms_soj_problem_kind CHECK (
+        soj_problem_id IS NULL OR (kind = 'AI' AND soj_problem_id > 0)
+    );
+
+CREATE UNIQUE INDEX chat_rooms_soj_problem_owner
+    ON chat_rooms (owner_id, soj_problem_id) WHERE soj_problem_id IS NOT NULL;
+$sbe_migration$);
+
+-- 0019_service_ai_collections.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (19, 'service ai collections', decode('7d65b6c9c47e559c0e1ca6bedaa442b2e78108978427fe17a25b5191267afa2ec9f90d01088f6c5eaaba6dcd3628b3fc', 'hex'),
+$sbe_migration$CREATE TABLE chat_ai_collection_views (
+    service_code varchar(64) PRIMARY KEY,
+    folder_id bigint NOT NULL UNIQUE CHECK (folder_id <= 0),
+    title text NOT NULL,
+    external_id_alias text NOT NULL CHECK (
+        external_id_alias ~ '^[a-z][A-Za-z0-9]{0,60}Id$'
+        AND external_id_alias NOT IN ('ownerId', 'aiFolderId')
+    )
+);
+
+-- Preserve the public folder and JSON field used by deployments of migration 18.
+INSERT INTO chat_ai_collection_views (service_code, folder_id, title, external_id_alias)
+SELECT code, 0, 'SOJ 문제', 'sojProblemId' FROM services WHERE code = 'soj';
+
+ALTER TABLE chat_ai_folders
+    ADD COLUMN service_id bigint REFERENCES services(id),
+    ADD CONSTRAINT chat_ai_folders_service_not_default CHECK (NOT (is_default AND service_id IS NOT NULL));
+
+UPDATE chat_ai_folders SET service_id = (SELECT id FROM services WHERE code = 'soj')
+WHERE is_soj;
+
+-- Stop the upgrade if a legacy folder has lost its service association.
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM chat_ai_folders WHERE is_soj AND service_id IS NULL) THEN
+        RAISE EXCEPTION 'A legacy AI collection is missing its registered service';
+    END IF;
+END
+$$;
+
+ALTER TABLE chat_ai_folders DROP COLUMN is_soj;
+
+CREATE UNIQUE INDEX chat_ai_folders_service_owner ON chat_ai_folders(owner_id, service_id)
+    WHERE service_id IS NOT NULL;
+
+ALTER TABLE chat_rooms RENAME COLUMN soj_problem_id TO external_id;
+ALTER TABLE chat_rooms RENAME CONSTRAINT chat_rooms_soj_problem_kind TO chat_rooms_external_id_kind;
+DROP INDEX chat_rooms_soj_problem_owner;
+
+CREATE UNIQUE INDEX chat_rooms_folder_external_id ON chat_rooms(ai_folder_id, external_id)
+    WHERE external_id IS NOT NULL;
+
+CREATE VIEW chat_room_details AS
+SELECT r.id, r.kind, r.title, r.owner_id, r.created_at,
+       COALESCE(v.folder_id, r.ai_folder_id) AS ai_folder_id,
+       r.external_id, v.external_id_alias
+FROM chat_rooms r
+LEFT JOIN chat_ai_folders f ON f.id = r.ai_folder_id
+LEFT JOIN services s ON s.id = f.service_id
+LEFT JOIN chat_ai_collection_views v ON v.service_code = s.code;
+$sbe_migration$);
+
+-- 0020_service_delegation_policies.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (20, 'service delegation policies', decode('dea3e58895703d563a4e81084855ced02e7705fc1db327974c51323e374c2e299154de0758f451cec718567d8bc4c539', 'hex'),
+$sbe_migration$ALTER TABLE permissions
+    ADD COLUMN delegation_enabled boolean NOT NULL DEFAULT false,
+    ADD COLUMN delegation_user_permission_id bigint REFERENCES permissions(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT permission_delegation_scope CHECK (
+        NOT delegation_enabled
+        OR (service_id IS NULL AND is_system AND starts_with(code COLLATE "C", 'service-account.'))
+    ),
+    ADD CONSTRAINT permission_delegation_user_grant CHECK (
+        delegation_enabled OR delegation_user_permission_id IS NULL
+    );
+
+-- 기존 위임의 범위와 사용자 권한 연결을 카탈로그 정책으로 보존한다.
+UPDATE permissions AS scope
+SET delegation_enabled = true
+WHERE scope.code IN (
+    'service-account.roster.delegated',
+    'service-account.timetable.self',
+    'service-account.meals.read',
+    'service-account.dormitory.self',
+    'service-account.oj.self'
+);
+
+UPDATE permissions AS scope
+SET delegation_enabled = true, delegation_user_permission_id = required.id
+FROM permissions AS required
+WHERE scope.code IN (
+    'service-account.timetable.manage',
+    'service-account.meals.manage',
+    'service-account.dormitory.manage',
+    'service-account.oj.manage'
+)
+AND required.code = 'school.' || substr(scope.code COLLATE "C", length('service-account.') + 1);
+$sbe_migration$);
+
 -- 먼저 전체 이력을 확인한다. 다른 버전의 설치나 중간이 비어 있는 이력에 덧쓰지 않는다.
 DO $sbe_init$
 DECLARE

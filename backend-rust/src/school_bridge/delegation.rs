@@ -6,32 +6,32 @@ use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-/// 지원하는 작업인지 확인한다. 학급 명단 위임에는 양수 학급 ID가 필요하고 나머지 작업에는 학급 값을 받지 않는다.
-fn check_scope(scope: &str, class: Option<i64>) -> Result<(), Status> {
-    match (scope, class) {
-        ("roster.delegated", Some(id)) if id > 0 => Ok(()),
-        (
-            "timetable.self" | "meals.read" | "dormitory.self" | "oj.self" | "timetable.manage"
-            | "meals.manage" | "dormitory.manage" | "oj.manage",
-            None,
-        ) => Ok(()),
-        _ => Err(Status::invalid_argument(
-            "지원하지 않는 작업 또는 대상 학급입니다.",
-        )),
-    }
-}
-
-/// 관리 작업이면 사용자 세션에 해당 업무의 `school.*.manage` 전역 권한이 있는지 확인한다.
-async fn check_business_admin(
+/// 학급 제약과 위임 정책을 확인하고, 원래 사용자에게 필요한 전역 권한을 읽는다.
+async fn delegation_policy(
     db: &mut PgConnection,
-    session_hash: &[u8; 32],
     scope: &str,
-) -> Result<(), Status> {
-    if scope.ends_with(".manage") {
-        crate::security_support::require_global(db, session_hash, &format!("school.{scope}"))
-            .await?;
+    class: Option<i64>,
+) -> Result<Option<String>, Status> {
+    let invalid = || Status::invalid_argument("지원하지 않는 작업 또는 대상 학급입니다.");
+    let valid_class = if scope == "roster.delegated" {
+        class.is_some_and(|id| id > 0)
+    } else {
+        class.is_none()
+    };
+    if !valid_class || !crate::school_services::valid_service_scope(scope) {
+        return Err(invalid());
     }
-    Ok(())
+    sqlx::query_scalar(
+        "SELECT required.code::text FROM permissions AS scope
+         LEFT JOIN permissions AS required ON required.id=scope.delegation_user_permission_id
+         WHERE scope.code COLLATE \"C\"=$1 AND scope.service_id IS NULL AND scope.is_system AND scope.delegation_enabled
+         FOR SHARE OF scope",
+    )
+    .bind(format!("service-account.{scope}"))
+    .fetch_optional(db)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(invalid)
 }
 
 /// 사용자가 해당 학급의 담임이며 서비스에도 그 학급의 명단 열람이 승인됐는지 검사한다.
@@ -57,7 +57,7 @@ pub(super) async fn issue(
     rid: Uuid,
     r: DelegationRequest,
 ) -> Result<Delegation, Status> {
-    check_scope(&r.scope, r.class_id)?;
+    let required = delegation_policy(db, &r.scope, r.class_id).await?;
     let (session,user,session_expiry):(i64,i64,OffsetDateTime)=sqlx::query_as("SELECT s.id,s.user_id,s.expires_at FROM user_sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR UPDATE OF s FOR SHARE OF u")
         .bind(hash.as_slice()).fetch_optional(&mut *db).await.map_err(db_error)?.ok_or_else(||Status::unauthenticated("유효한 세션이 필요합니다."))?;
@@ -66,7 +66,9 @@ pub(super) async fn issue(
         WHERE a.service_id=s.id AND a.status='ACTIVE' AND p.code=$2 AND p.is_system AND p.is_active AND p.service_id IS NULL) FOR SHARE OF s")
         .bind(r.service_id).bind(format!("service-account.{}",r.scope)).fetch_optional(&mut *db).await.map_err(db_error)?
         .ok_or_else(||Status::permission_denied("서비스에 승인된 작업이 아닙니다."))?;
-    check_business_admin(db, hash, &r.scope).await?;
+    if let Some(permission) = required {
+        require_global(db, hash, &permission).await?;
+    }
     if let Some(class) = r.class_id {
         class_access(db, user, r.service_id, class).await?
     }
@@ -117,7 +119,18 @@ pub(super) async fn resolve(
     rid: Uuid,
     r: &ResolveRequest,
 ) -> Result<Subject, Status> {
-    check_scope(&r.scope, r.class_id)?;
+    resolve_with_permission(db, hash, rid, r, None).await
+}
+
+/// 위임을 확인하고 필요한 경우 원래 사용자 세션의 전역 권한을 함께 검사한다.
+pub(crate) async fn resolve_with_permission(
+    db: &mut PgConnection,
+    hash: &[u8; 32],
+    rid: Uuid,
+    r: &ResolveRequest,
+    user_permission: Option<&str>,
+) -> Result<Subject, Status> {
+    let required = delegation_policy(db, &r.scope, r.class_id).await?;
     if r.week_of.is_some() && r.scope != "timetable.self" {
         return Err(Status::invalid_argument("시간표 전용 날짜입니다."));
     }
@@ -134,14 +147,15 @@ pub(super) async fn resolve(
         AND d.expires_at>statement_timestamp() AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR SHARE OF s,u")
         .bind(&digest[..]).bind(service).bind(&r.scope).bind(r.class_id).fetch_optional(&mut *db).await.map_err(db_error)?
         .ok_or_else(||Status::unauthenticated("현재 작업에 유효한 위임 토큰이 필요합니다."))?;
-    check_business_admin(
-        db,
-        &session_hash
-            .try_into()
-            .map_err(|_| Status::internal("세션 검증 실패"))?,
-        &r.scope,
-    )
-    .await?;
+    let session_hash = session_hash
+        .try_into()
+        .map_err(|_| Status::internal("세션 검증 실패"))?;
+    if let Some(permission) = required {
+        require_global(db, &session_hash, &permission).await?;
+    }
+    if let Some(permission) = user_permission {
+        require_global(db, &session_hash, permission).await?;
+    }
     let mut class_id = r.class_id;
     if let Some(class) = class_id {
         class_access(db, user, service, class).await?

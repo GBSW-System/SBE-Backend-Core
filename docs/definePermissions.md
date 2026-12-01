@@ -22,7 +22,7 @@ curl -fsS -X POST "${CORE_URL%/}/admin/permissions" \
     --arg name "$PERMISSION_NAME" '{serviceId: $serviceId, code: $code, name: $name}')" | jq -e '{id, code, name}'
 ```
 
-`201 Created` 응답의 `id`를 사용자에게 부여합니다. 서비스 계정의 `scopes`는 `ports.report`, `meals.manage`처럼 코어가 제공하는 값을 사용합니다.
+`201 Created` 응답의 `id`를 사용자에게 부여합니다. 서비스 계정의 `scopes`는 `ports.report`처럼 코어의 활성 서비스 계정 권한 카탈로그에 있는 값을 사용합니다.
 
 ## 2. 사용자에게 부여하고 확인하기
 

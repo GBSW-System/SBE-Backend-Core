@@ -1,6 +1,7 @@
 //! 같은 실행 파일을 서비스마다 별도 프로세스로 실행한다.
 //! SCHOOL_APP=timetable|meals|dormitory|oj, SCHOOL_APP_LISTEN, SBE_API_URL, SBE_SERVICE_TOKEN과
 //! <서비스명 대문자>_DATABASE_URL을 설정하고 cargo run --example school_app 으로 실행한다.
+//! SCHOOL_APP_BASE_PATH를 설정하면 예제의 API 접두사를 선택할 수 있다.
 //! 사용자는 /api/sbe/me/delegations에서 받은 짧은 토큰을 이 서비스의 Authorization 헤더로 보낸다.
 #[path = "support/core_url.rs"]
 mod core_url;
@@ -178,29 +179,45 @@ fn listing(mut items: Vec<Value>) -> Json<Value> {
     items.truncate(50);
     Json(json!({"nextCursor":items.last().map(|o|&o["id"]),"hasMore":more,"items":items}))
 }
+
+fn mount_routes(base_path: &str, routes: Router<App>) -> Result<Router<App>> {
+    ensure!(base_path.strip_prefix('/').is_some_and(|path| {
+        path.split('/').all(|segment| !segment.is_empty() && segment.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+        }))
+    }), "SCHOOL_APP_BASE_PATH에는 슬래시로 나눈 경로만 지정하세요.");
+    Ok(Router::new().nest(base_path, routes))
+}
+
 /// 환경설정에서 서비스 종류를 골라 전용 DB에 마이그레이션을 적용하고 해당 API 라우터를 실행한다.
 #[tokio::main]
 async fn main() -> Result<()> {
     let kind = env::var("SCHOOL_APP").context("SCHOOL_APP 설정이 필요합니다.")?;
-    let (app, migrations) = match kind.as_str() {
+    let (routes, migrations, default_base_path) = match kind.as_str() {
         "timetable" => (
             schedule::timetable(),
             sqlx::migrate!("./examples/timetable_migrations"),
+            "/api/stbe",
         ),
         "meals" => (
             schedule::meals(),
             sqlx::migrate!("./examples/meals_migrations"),
+            "/api/meals",
         ),
         "dormitory" => (
             applications::routes(),
             sqlx::migrate!("./examples/dormitory_migrations"),
+            "/api/dorm",
         ),
         "oj" => (
             submissions::routes(),
             sqlx::migrate!("./examples/oj_migrations"),
+            "/api/oj",
         ),
         _ => anyhow::bail!("지원하지 않는 SCHOOL_APP입니다."),
     };
+    let base_path = env::var("SCHOOL_APP_BASE_PATH").unwrap_or_else(|_| default_base_path.into());
+    let app = mount_routes(&base_path, routes)?;
     let url = core_url::core_api_base(&env::var("SBE_API_URL")?)?;
     let service_token = env::var("SBE_SERVICE_TOKEN")?;
     let db = PgPoolOptions::new()

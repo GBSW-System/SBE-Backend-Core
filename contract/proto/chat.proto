@@ -16,6 +16,15 @@ service Chat {
   rpc CreateAiFolder(CreateAiFolderRequest) returns (AiFolder);
   rpc ListAiFolders(RoomPageRequest) returns (AiFolderPage);
   rpc ListAiFolderSessions(AiFolderPageRequest) returns (RoomPage);
+  // These methods require a service credential and a delegation issued to that service.
+  // For the message and turn methods, room_id refers to the service's external session ID.
+  rpc ListServiceAiSessions(RoomPageRequest) returns (ServiceAiSessionPage);
+  rpc OpenServiceAiSession(ServiceAiSessionRequest) returns (ServiceAiSession);
+  rpc ListServiceAiMessages(MessagePageRequest) returns (MessagePage);
+  rpc BeginServiceAiTurn(SendMessageRequest) returns (AiTurn);
+  rpc FinishServiceAiTurn(FinishAiTurnRequest) returns (AiTurnResult);
+  rpc CancelServiceAiTurn(AiTurnTarget) returns (google.protobuf.Empty);
+  rpc AuthorizeAiCompletion(google.protobuf.Empty) returns (google.protobuf.Empty);
   rpc ListMembers(MemberPageRequest) returns (MemberPage);
   rpc AddMember(MemberRequest) returns (google.protobuf.Empty);
   rpc RemoveMember(MemberRequest) returns (google.protobuf.Empty);
@@ -49,6 +58,27 @@ message Room {
   optional int64 owner_id = 4;
   int64 created_at_unix_seconds = 5;
   optional int64 ai_folder_id = 6;
+  optional int64 external_id = 7;
+  optional string external_id_alias = 8;
+}
+
+message ServiceAiSessionRequest {
+  int64 external_id = 1;
+  string collection_title = 2;
+  string title = 3;
+}
+
+message ServiceAiSession {
+  int64 external_id = 1;
+  int64 ai_folder_id = 2;
+  int64 room_id = 3;
+  string title = 4;
+  int64 created_at_unix_seconds = 5;
+}
+
+message ServiceAiSessionPage {
+  repeated ServiceAiSession sessions = 1;
+  optional int64 next_before_id = 2;
 }
 
 message AiFolder {

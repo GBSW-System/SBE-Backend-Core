@@ -42,7 +42,7 @@ curl -fsS "$ACCOUNTS" -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") 
 ```zsh
 read -r 'ACCOUNT_ID?서비스 계정 ID: '
 read -r 'REV?계정의 최신 revision: '
-read -r 'SCOPES?변경 후 전체 목록 (예: ["ports.report","meals.manage"]): '
+read -r 'SCOPES?변경 후 전체 목록 (예: ["ports.report","sample.read"]): '
 curl -fsS -X PUT "$ACCOUNTS/$ACCOUNT_ID/scopes" -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") \
   --json "$(jq -n --argjson r "$REV" --argjson s "$SCOPES" '{expectedRevision:$r, scopes:$s}')" | jq
 ```
