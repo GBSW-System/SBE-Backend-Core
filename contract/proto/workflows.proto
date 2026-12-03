@@ -1,0 +1,138 @@
+syntax = "proto3";
+
+package sbe.workflows.v1;
+
+option java_multiple_files = true;
+option java_package = "com.mirukusora26.sbe.grpc.workflows.v1";
+
+service Workflows {
+  rpc ListCalendar(CalendarQuery) returns (CalendarPage);
+  rpc ListManagedCalendar(CalendarQuery) returns (CalendarPage);
+  rpc ListServiceCalendar(CalendarQuery) returns (CalendarPage);
+  rpc SaveCalendar(CalendarSave) returns (CalendarEvent);
+  rpc SaveServiceCalendar(CalendarSave) returns (CalendarEvent);
+  rpc ListCalendarHistory(WorkflowHistoryQuery) returns (CalendarPage);
+  rpc ListServiceCalendarHistory(WorkflowHistoryQuery) returns (CalendarPage);
+  rpc ListWorkflows(WorkflowPageQuery) returns (WorkflowPage);
+  rpc ListManagedWorkflows(WorkflowPageQuery) returns (WorkflowPage);
+  rpc ListAssignedWorkflows(WorkflowPageQuery) returns (WorkflowPage);
+  rpc SaveWorkflow(WorkflowSave) returns (ApplicationWorkflow);
+  rpc ListWorkflowHistory(WorkflowHistoryQuery) returns (WorkflowPage);
+  rpc SubmitApplication(ApplicationSubmit) returns (Application);
+  rpc ListOwnApplications(WorkflowPageQuery) returns (ApplicationPage);
+  rpc GetOwnApplication(WorkflowTarget) returns (Application);
+  rpc ListOwnApplicationHistory(WorkflowHistoryQuery) returns (ApplicationHistoryPage);
+  rpc CancelApplication(ApplicationDecision) returns (Application);
+  rpc ListReviewApplications(WorkflowHistoryQuery) returns (ApplicationPage);
+  rpc DecideApplication(ApplicationDecision) returns (Application);
+  rpc ListReviewApplicationHistory(WorkflowHistoryQuery) returns (ApplicationHistoryPage);
+}
+
+message WorkflowTarget { int64 id = 1; }
+message WorkflowPageQuery { optional int64 before_id = 1; }
+message WorkflowHistoryQuery { int64 id = 1; optional int64 before = 2; }
+
+message CalendarQuery {
+  int64 from_unix_seconds = 1;
+  int64 until_unix_seconds = 2;
+  optional int64 before_id = 3;
+}
+
+message CalendarInput {
+  string title = 1;
+  string description = 2;
+  int64 start_at_unix_seconds = 3;
+  int64 end_at_unix_seconds = 4;
+  string audience = 5;
+  optional int64 class_id = 6;
+  optional int64 user_id = 7;
+  bool cancelled = 8;
+}
+
+message CalendarSave {
+  optional int64 id = 1;
+  optional int64 expected_revision = 2;
+  CalendarInput event = 3;
+}
+
+message CalendarEvent {
+  int64 id = 1;
+  int64 revision = 2;
+  CalendarInput event = 3;
+  optional int64 source_service_id = 4;
+  int64 changed_at_unix_seconds = 5;
+}
+
+message CalendarPage {
+  repeated CalendarEvent items = 1;
+  optional int64 next_before_id = 2;
+}
+
+message WorkflowInput {
+  string code = 1;
+  string title = 2;
+  string description = 3;
+  optional int64 class_id = 4;
+  int64 opens_at_unix_seconds = 5;
+  int64 closes_at_unix_seconds = 6;
+  bool active = 7;
+  repeated int64 reviewer_ids = 8;
+}
+
+message WorkflowSave {
+  optional int64 id = 1;
+  optional int64 expected_revision = 2;
+  WorkflowInput workflow = 3;
+}
+
+message ApplicationWorkflow {
+  int64 id = 1;
+  int64 revision = 2;
+  WorkflowInput workflow = 3;
+  int64 changed_at_unix_seconds = 4;
+}
+
+message WorkflowPage {
+  repeated ApplicationWorkflow items = 1;
+  optional int64 next_before_id = 2;
+}
+
+message ApplicationSubmit {
+  int64 workflow_id = 1;
+  string statement = 2;
+}
+
+message ApplicationDecision {
+  int64 id = 1;
+  optional int64 expected_revision = 2;
+  string decision = 3;
+  string reason = 4;
+}
+
+message Application {
+  int64 id = 1;
+  int64 workflow_id = 2;
+  int64 applicant_id = 3;
+  int64 workflow_revision = 4;
+  string statement = 5;
+  string status = 6;
+  int64 revision = 7;
+  int64 changed_at_unix_seconds = 8;
+}
+
+message ApplicationPage {
+  repeated Application items = 1;
+  optional int64 next_before_id = 2;
+}
+
+message ApplicationHistoryEntry {
+  int64 revision = 1;
+  string status = 2;
+  string reason = 3;
+  int64 changed_at_unix_seconds = 4;
+}
+
+message ApplicationHistoryPage {
+  repeated ApplicationHistoryEntry items = 1;
+  optional int64 next_before_revision = 2;
+}

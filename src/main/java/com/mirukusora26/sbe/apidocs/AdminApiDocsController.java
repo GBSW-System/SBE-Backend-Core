@@ -1,7 +1,13 @@
 package com.mirukusora26.sbe.apidocs;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Empty;
+import com.mirukusora26.sbe.grpc.apidoc.v1.ApiDocHistoryGrpc;
+import com.mirukusora26.sbe.grpc.apidoc.v1.FetchResult;
+import com.mirukusora26.sbe.grpc.apidoc.v1.ObserveRequest;
+import com.mirukusora26.sbe.grpc.apidoc.v1.RevisionRequest;
+import com.mirukusora26.sbe.grpc.apidoc.v1.SourceRequest;
 import com.mirukusora26.sbe.grpc.ops.v1.OperationsGrpc;
 import com.mirukusora26.sbe.rpc.GatewayRpc;
 import com.mirukusora26.sbe.web.ApiError;
@@ -9,10 +15,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.swagger.v3.oas.annotations.Hidden;
-import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
-import java.io.IOException;
 import java.net.URI;
 import java.util.List;
 import java.util.stream.Stream;
@@ -29,7 +32,6 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestController;
-import tools.jackson.databind.JsonNode;
 
 import static org.springframework.http.HttpMethod.GET;
 
@@ -41,19 +43,25 @@ public class AdminApiDocsController {
     private static final String CATALOG = HOME + "/catalog";
     private static final String DOCUMENT = CATALOG + "/{code}";
     private static final String CORE = "sbe";
-    private static final String CORE_OPENAPI = "/v3/api-docs";
+    private static final String STATUS = DOCUMENT + "/status";
+    private static final String REVISIONS = DOCUMENT + "/revisions";
+    private static final String REVISION = REVISIONS + "/{revision}";
     private static final String PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; "
             + "style-src-attr 'unsafe-inline'; connect-src 'self'; img-src data:; "
             + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
     private final GatewayRpc gateway;
     private final OperationsGrpc.OperationsBlockingStub ops;
+    private final ApiDocHistoryGrpc.ApiDocHistoryBlockingStub history;
     private final ApiDocsSources sources;
+    private final CoreApiDocSpec coreSpec;
 
-    AdminApiDocsController(ManagedChannel channel, GatewayRpc gateway, ApiDocsSources sources) {
+    AdminApiDocsController(ManagedChannel channel, GatewayRpc gateway, ApiDocsSources sources, CoreApiDocSpec coreSpec) {
         this.gateway = gateway;
         this.ops = OperationsGrpc.newBlockingStub(channel);
+        this.history = ApiDocHistoryGrpc.newBlockingStub(channel);
         this.sources = sources;
+        this.coreSpec = coreSpec;
     }
 
     public static RequestMatcher[] readMatchers() {
@@ -61,7 +69,8 @@ public class AdminApiDocsController {
         return new RequestMatcher[] {
                 paths.matcher(GET, HOME), paths.matcher(GET, HOME + "/"),
                 paths.matcher(GET, HOME + "/catalog.css"), paths.matcher(GET, HOME + "/catalog.js"),
-                paths.matcher(GET, CATALOG), paths.matcher(GET, DOCUMENT)
+                paths.matcher(GET, CATALOG), paths.matcher(GET, DOCUMENT), paths.matcher(GET, STATUS),
+                paths.matcher(GET, REVISIONS), paths.matcher(GET, REVISION)
         };
     }
 
@@ -93,29 +102,96 @@ public class AdminApiDocsController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Catalog(all));
     }
 
-    /** 코어의 기존 Springdoc 명세를 같은 서블릿 컨텍스트에서 제공한다. */
-    @GetMapping(CATALOG + "/" + CORE)
-    void coreDocument(HttpServletRequest request, HttpServletResponse response)
-            throws ServletException, IOException {
-        requireOperator(request);
-        response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
-        request.getRequestDispatcher(CORE_OPENAPI).forward(request, response);
-    }
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record StatusView(String registryStatus, List<Integer> activePorts, Long lastPortReportAt, Long lastFetchAt,
+                      String lastFetchResult, Long latestRevision) {}
+    record RevisionItem(long revision, long recordedAt, String sha256) {}
+    record RevisionPage(List<RevisionItem> items) {}
 
     @GetMapping(DOCUMENT)
-    ResponseEntity<JsonNode> document(@PathVariable String code, HttpServletRequest request) {
-        requireOperator(request);
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .contentType(MediaType.APPLICATION_JSON).body(sources.read(code));
+    ResponseEntity<byte[]> document(@PathVariable String code, HttpServletRequest request) {
+        String bearer = requireOperator(request);
+        requireConfigured(code);
+        byte[] document;
+        try {
+            document = CORE.equals(code) ? coreSpec.read(request) : sources.read(code);
+        } catch (ApiDocsSources.Failure failure) {
+            var fetchState = switch (failure.reason) {
+                case AUTH_FAILED -> FetchResult.FETCH_RESULT_AUTH_FAILED;
+                case TIMEOUT -> FetchResult.FETCH_RESULT_TIMEOUT;
+                case INVALID_DOCUMENT -> FetchResult.FETCH_RESULT_INVALID_DOCUMENT;
+                case BUSY -> FetchResult.FETCH_RESULT_BUSY;
+                case NOT_FOUND, UNAVAILABLE -> FetchResult.FETCH_RESULT_UNREACHABLE;
+            };
+            observe(bearer, code, fetchState, ByteString.EMPTY);
+            throw failure;
+        }
+        observe(bearer, code, FetchResult.FETCH_RESULT_OK, ByteString.copyFrom(document));
+        return jsonDocument(document);
     }
 
-    private void requireOperator(HttpServletRequest request) {
+    @GetMapping(STATUS)
+    ResponseEntity<StatusView> status(@PathVariable String code, HttpServletRequest request) {
+        String bearer = requireOperator(request);
+        requireConfigured(code);
+        var value = gateway.forSession(history, bearer).getStatus(source(code));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new StatusView(value.getRegistryStatus(), value.getActivePortsList(),
+                        value.hasLastPortReportAt() ? value.getLastPortReportAt() : null,
+                        value.hasLastFetchAt() ? value.getLastFetchAt() : null,
+                        value.getLastFetchResult().name().replace("FETCH_RESULT_", ""),
+                        value.hasLatestRevision() ? value.getLatestRevision() : null));
+    }
+
+    @GetMapping(REVISIONS)
+    ResponseEntity<RevisionPage> revisions(@PathVariable String code, HttpServletRequest request) {
+        String bearer = requireOperator(request);
+        requireConfigured(code);
+        var entries = gateway.forSession(history, bearer).listRevisions(source(code)).getItemsList().stream()
+                .map(entry -> new RevisionItem(entry.getRevision(), entry.getRecordedAt(), entry.getSha256()))
+                .toList();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new RevisionPage(entries));
+    }
+
+    @GetMapping(REVISION)
+    ResponseEntity<byte[]> revision(@PathVariable String code, @PathVariable long revision,
+                                    HttpServletRequest request) {
+        String bearer = requireOperator(request);
+        requireConfigured(code);
+        if (revision <= 0) throw Status.INVALID_ARGUMENT.asRuntimeException();
+        var entry = gateway.forSession(history, bearer).getRevision(RevisionRequest.newBuilder()
+                .setSourceCode(code).setRevision(revision).build());
+        return jsonDocument(entry.getDocumentJson().toByteArray());
+    }
+
+    private static SourceRequest source(String code) {
+        return SourceRequest.newBuilder().setSourceCode(code).build();
+    }
+
+    private void requireConfigured(String code) {
+        if (!CORE.equals(code) && !sources.codes().contains(code)) {
+            throw new ApiDocsSources.Failure(ApiDocsSources.Reason.NOT_FOUND);
+        }
+    }
+
+    private void observe(String bearer, String code, FetchResult fetchState, ByteString document) {
+        gateway.forSession(history, bearer).observe(ObserveRequest.newBuilder()
+                .setSourceCode(code).setResult(fetchState).setDocumentJson(document).build());
+    }
+
+    private static ResponseEntity<byte[]> jsonDocument(byte[] document) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON).body(document);
+    }
+
+    private String requireOperator(HttpServletRequest request) {
         var authorization = request.getHeaders(HttpHeaders.AUTHORIZATION);
         if (!authorization.hasMoreElements()) throw Status.UNAUTHENTICATED.asRuntimeException();
         String bearer = authorization.nextElement();
         if (authorization.hasMoreElements()) throw Status.UNAUTHENTICATED.asRuntimeException();
         // CoreReadiness는 Rust에서 활성 사용자 세션과 core.ops.read 권한을 검사한다.
         gateway.forSession(ops, bearer).coreReadiness(Empty.getDefaultInstance());
+        return bearer;
     }
 
     @ExceptionHandler(StatusRuntimeException.class)
@@ -129,6 +205,8 @@ public class AdminApiDocsController {
             case NOT_FOUND -> ApiError.response(HttpStatus.NOT_FOUND, "API_DOCS_SOURCE_NOT_FOUND");
             case BUSY -> ApiError.response(HttpStatus.TOO_MANY_REQUESTS, "API_DOCS_BUSY");
             case TIMEOUT -> ApiError.response(HttpStatus.GATEWAY_TIMEOUT, "API_DOCS_SOURCE_TIMEOUT");
+            case AUTH_FAILED -> ApiError.response(HttpStatus.BAD_GATEWAY, "API_DOCS_SOURCE_AUTH_FAILED");
+            case INVALID_DOCUMENT -> ApiError.response(HttpStatus.BAD_GATEWAY, "API_DOCS_SOURCE_INVALID_DOCUMENT");
             case UNAVAILABLE -> ApiError.response(HttpStatus.BAD_GATEWAY, "API_DOCS_SOURCE_UNAVAILABLE");
         };
         return noStore(result);

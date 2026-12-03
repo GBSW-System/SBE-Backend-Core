@@ -1,0 +1,48 @@
+syntax = "proto3";
+package sbe.apidoc.v1;
+option java_package = "com.mirukusora26.sbe.grpc.apidoc.v1";
+option java_multiple_files = true;
+
+service ApiDocHistory {
+  rpc Observe(ObserveRequest) returns (SourceStatus);
+  rpc GetStatus(SourceRequest) returns (SourceStatus);
+  rpc ListRevisions(SourceRequest) returns (RevisionList);
+  rpc GetRevision(RevisionRequest) returns (SpecRevision);
+}
+
+message SourceRequest { string source_code = 1; }
+
+enum FetchResult {
+  FETCH_RESULT_UNSPECIFIED = 0;
+  FETCH_RESULT_OK = 1;
+  FETCH_RESULT_AUTH_FAILED = 2;
+  FETCH_RESULT_UNREACHABLE = 3;
+  FETCH_RESULT_TIMEOUT = 4;
+  FETCH_RESULT_INVALID_DOCUMENT = 5;
+  FETCH_RESULT_BUSY = 6;
+}
+
+message ObserveRequest {
+  string source_code = 1;
+  FetchResult result = 2;
+  bytes document_json = 3;
+}
+
+message SourceStatus {
+  string registry_status = 1;
+  repeated int32 active_ports = 2;
+  optional int64 last_port_report_at = 3;
+  optional int64 last_fetch_at = 4;
+  FetchResult last_fetch_result = 5;
+  optional int64 latest_revision = 6;
+}
+
+message RevisionSummary {
+  int64 revision = 1;
+  int64 recorded_at = 2;
+  string sha256 = 3;
+}
+
+message RevisionList { repeated RevisionSummary items = 1; }
+message RevisionRequest { string source_code = 1; int64 revision = 2; }
+message SpecRevision { RevisionSummary entry = 1; bytes document_json = 2; }

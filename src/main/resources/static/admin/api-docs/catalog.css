@@ -151,3 +151,26 @@ button.secondary:hover { background: #eaf2ff; }
     .services { display: flex; flex-wrap: wrap; }
     .spec-header { flex-wrap: wrap; }
 }
+
+#source-overview {
+    padding: 1rem;
+    margin-bottom: 1rem;
+    border: 1px solid var(--line);
+    border-radius: .75rem;
+}
+.source-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .55rem; }
+.source-header h2 { font-size: 1.05rem; margin: 0; }
+.source-state { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .65rem; margin: 1rem 0; }
+.source-state dt { font-size: .84rem; font-weight: 660; color: var(--muted); }
+.source-state dd { margin: 0; overflow-wrap: anywhere; }
+.revision-picker { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.revision-picker label { font-weight: 660; }
+.revision-picker select {
+    color: var(--ink);
+    background: white;
+    font: inherit;
+    padding: .38rem .65rem;
+    max-width: 100%;
+    border: 1px solid var(--line);
+    border-radius: .4rem;
+}

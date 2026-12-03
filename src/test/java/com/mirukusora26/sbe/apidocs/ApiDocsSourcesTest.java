@@ -37,7 +37,8 @@ class ApiDocsSourcesTest {
             var sources = new ApiDocsSources(environment, JsonMapper.builder().build());
             try {
                 assertThat(sources.codes()).containsExactly("class-schedule");
-                assertThat(sources.read("class-schedule").path("openapi").stringValue()).isEqualTo("3.1.0");
+                assertThat(new String(sources.read("class-schedule"), StandardCharsets.UTF_8))
+                        .isEqualTo("{\"openapi\":\"3.1.0\",\"paths\":{}}");
                 assertThat(receivedPath.get()).isEqualTo("/api/class-schedule/v3/api-docs");
                 assertThat(receivedToken.get()).isEqualTo(token);
             } finally {

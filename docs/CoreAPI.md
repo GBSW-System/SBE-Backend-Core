@@ -21,7 +21,9 @@ Java → Rust의 기본 전송은 서버 인증 TLS입니다. `./run.sh`는 로�
 7. [서비스 운영·감사·모니터링](#operations) — [계정 유지보수·점검](#maintenance) · [설정 스키마·플래그](#flags) · [감사·지표](#audit)
 8. [이벤트·작업 실행](#events)
 9. [개인·전체·그룹·AI 채팅](#chat)
-10. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
+10. [알림함·공지](#communications)
+11. [일정·신청 및 승인](#workflows)
+12. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
 
 <a id="java"></a>
 
@@ -439,6 +441,8 @@ VALUES ('service-account.sample.read', '샘플 조회 위임', true, true);
 
 ## 서비스 운영과 감사
 
+<a id="api-docs"></a>
+
 ### 관리자용 코어·서브 백엔드 API 문서
 
 `GET /api/sbe/admin/api-docs`에서 코어 계정으로 로그인하면 코어와 운영 설정에 등록된 서비스의 OpenAPI 문서를 볼 수 있습니다. `SBE Core`는 첫 항목에 표시됩니다. 서비스 목록과 문서 본문을 읽을 때마다 로그인 세션과 `core.ops.read` 권한을 검사합니다.
@@ -450,6 +454,13 @@ VALUES ('service-account.sample.read', '샘플 조회 위임', true, true);
 | `GET /admin/api-docs/catalog` | `200 {sources: [{code: String, name?: String}]}` |
 | `GET /admin/api-docs/catalog/sbe` | `200` · 코어의 OpenAPI 3 JSON |
 | `GET /admin/api-docs/catalog/{code}` | `200` · 선택한 서비스의 OpenAPI 3 JSON |
+| `GET /admin/api-docs/catalog/{code}/status` | `200 {registryStatus: String, activePorts: int[], lastPortReportAt?: long, lastFetchAt?: long, lastFetchResult: String, latestRevision?: long}` |
+| `GET /admin/api-docs/catalog/{code}/revisions` | `200 {items: [{revision: long, recordedAt: long, sha256: String}]}` |
+| `GET /admin/api-docs/catalog/{code}/revisions/{revision}` | `200` · 해당 리비전의 OpenAPI 3 JSON |
+
+코어는 관리자가 실제 명세를 가져올 때 결과와 마지막 확인 시각을 저장합니다. 시각 필드는 Unix 초이며 기록이 생기기 전에는 응답에서 생략됩니다. 조회 결과는 `UNSPECIFIED`, `OK`, `UNREACHABLE`, `AUTH_FAILED`, `TIMEOUT`, `INVALID_DOCUMENT`, `BUSY` 중 하나입니다. 현재 포트는 유효한 보고만 표시합니다. 명세를 비교할 때 Springdoc이 자동 생성한 주소를 제외하고, 실제 명세가 이전 내용과 다르면 리비전을 추가합니다. 서비스마다 최근 20개를 보관합니다.
+
+PR 검사는 코어가 생성한 명세와 `contract/openapi/sbe.json`이 일치하는지 확인하고, 코어·서브 백엔드의 기준 명세를 이전 버전과 비교합니다. 새 필수 파라미터나 속성, 응답 삭제·스키마 타입 변경을 감지합니다. 서브 백엔드 API가 바뀌면 새 OpenAPI JSON을 내보낸 뒤 `python3 scripts/export_openapi_snapshot.py downloaded-openapi.json contract/openapi/<code>.json`으로 기준 명세를 갱신합니다.
 
 코어의 `.env`에 서비스 코드별 주소와 토큰을 설정합니다. 아래 `example`을 등록할 서비스 코드로 바꾸고 서비스마다 두 줄을 추가합니다. 기존 개별 서비스 환경 설정도 이 키로 옮기세요.
 
@@ -660,13 +671,68 @@ Java 게이트웨이가 실행되는 SBackEnd 루트의 `.env`에 `SBE_AI_CHAT_E
 
 앞선 AI 대화 최대 12개와 이번 질문만 선택된 제공자에게 보낸다. UI에서는 제공자 전송을 안내하고 확인을 받은 뒤 `allowExternalProcessing: true`를 보낸다. 학생이 쓰도록 열기 전에 학교의 개인정보 처리 기준과 해당 제공자의 미성년자 서비스 기준을 확인한다. [OpenAI 미성년자 API 지침](https://developers.openai.com/api/docs/guides/safety-checks/under-18-api-guidance) · [Anthropic 아동 안전 정책](https://www.anthropic.com/policy)
 
+<a id="communications"></a>
+
+## 알림함과 공지
+
+알림 등록은 서비스 계정 Bearer 토큰으로 호출합니다. 발신 서비스는 코어가 토큰에서 확인합니다. 서버가 등록한 알림 유형과 수신 범위를 검사하며, 사용자의 알림 수신 설정도 따릅니다. 서비스별로 같은 멱등 키와 같은 내용을 재전송하면 기존 알림 ID를 반환합니다. 알림함은 본인 세션으로 읽고 수정합니다.
+
+| 메서드·경로 | 입력 | 응답 |
+| --- | --- | --- |
+| `POST /service-account/notifications` | 서비스 `notifications.send`, `{recipientUserId: long, typeCode: String, resourceId: String, idempotencyKey: String}` | `200 {id: long}` |
+| `GET /me/notifications` | 쿼리 `beforeId?: long, limit?: int, unread?: boolean` | `200 {items: Notification[], nextBeforeId?: long}` |
+| `GET /me/notifications/unread-count` | 없음 | `200 {count: long}` |
+| `PUT /me/notifications/{id}/read` | 없음 | `204` |
+| `GET /admin/services/{serviceId}/notification-types` | `core.services.manage` | `200 {items: NotificationType[]}` |
+| `PUT /admin/services/{serviceId}/notification-types/{typeCode}` | `core.services.manage`, `{expectedRevision: long, label: String, active: boolean, recipients: String}` | `200 NotificationType` |
+
+`Notification`은 `id`, `serviceId`, `typeCode`, `resourceId`, `label`, `createdAtUnixSeconds`, `readAtUnixSeconds?`를 담습니다. `NotificationType`은 `typeCode`, `label`, `recipients`, `active`, `revision`을 담습니다. 최초 유형 생성의 `expectedRevision`은 `0`을 사용합니다. `label`은 관리자가 등록한 문구입니다. `recipients`는 `ACTIVE_USERS`(활성 계정) 또는 `SCOPED_STUDENTS`(서비스에 승인된 학급의 재학생)를 사용합니다. SOJ의 채점 완료 연동을 켜려면 서비스 계정에 `notifications.send`를 부여하고 `submission.graded` 유형을 추가한 뒤 SOJ에 `SOJ_NOTIFICATIONS_ENABLED=true`를 설정합니다.
+
+공지 관리에는 `core.announcements.manage` 권한이 필요합니다. 기존 관리자에게 새 권한을 적용할 때는 [역할과 직접 권한](#permissions)에서 부여합니다. 읽을 수 있는 사용자 범위는 게시 상태와 현재 학급·동아리 소속으로 판단합니다. 읽음 확인은 공지 리비전에 연결합니다.
+
+| 메서드·경로 | 기능 |
+| --- | --- |
+| `GET /me/announcements`, `GET /me/announcements/{id}` | 내가 볼 수 있는 게시 공지 목록·상세 |
+| `PUT /me/announcements/{id}/acknowledgment` | 본문 `{revision: long}` · 현재 공지 읽음 확인 |
+| `POST /admin/announcements`, `PUT /admin/announcements/{id}` | `{title: String, body: String, audience: String, targetId?: long, published: boolean, requiresAcknowledgment: boolean}`로 저장. 수정 시 `expectedRevision: long` 추가 |
+| `GET /admin/announcements`, `GET /admin/announcements/{id}` | 게시 전 공지까지 목록·상세 조회 |
+| `GET /admin/announcements/{id}/revisions`, `GET /admin/announcements/{id}/acknowledgments` | 관리자가 변경 이력과 읽음 확인 조회 |
+
+`audience`는 `SCHOOL`, `CLASS`, `CLUB` 중 하나입니다. `CLASS`와 `CLUB`에는 대상 ID를 넣습니다. [내부 gRPC 계약](../contract/proto/communications.proto)
+
+<a id="workflows"></a>
+
+## 일정과 신청·승인
+
+일정은 Unix 초로 기간을 지정합니다. 학교 공통 일정, 학급 일정, 개인 일정을 현재 사용자의 접근 범위로 조회합니다. 서비스는 `calendar.write` 범위와 학급 승인이 필요하고, 자기 서비스가 만든 일정만 수정할 수 있습니다. 기존 운영자에게는 담당 업무에 따라 `core.calendar.manage`, `core.applications.manage`, `core.applications.review`를 부여합니다.
+
+| 메서드·경로 | 기능 |
+| --- | --- |
+| `GET /me/calendar?fromUnixSeconds=…&untilUnixSeconds=…` | 로그인한 사용자의 일정·마감 조회 |
+| `GET /admin/calendar/events`, `GET /service-account/calendar/events` | 같은 기간 쿼리로 관리자 전체 일정 또는 서비스에서 관리하는 일정 조회 |
+| `POST /admin/calendar/events`, `PUT /admin/calendar/events/{id}` | `core.calendar.manage` 권한으로 일정 생성·수정 |
+| `POST /service-account/calendar/events`, `PUT /service-account/calendar/events/{id}` | 서브 백엔드가 자기 범위의 일정 생성·수정 |
+| `GET /admin/calendar/events/{id}/revisions`, `GET /service-account/calendar/events/{id}/revisions` | 권한과 소유 서비스에 따른 일정 리비전 목록 |
+
+일정 입력은 `{title: String, description?: String, startAtUnixSeconds: long, endAtUnixSeconds: long, audience: String, classId?: long, userId?: long, cancelled?: boolean}`입니다. `audience`에 따라 `SCHOOL`은 대상 ID를 생략하고 `CLASS`는 `classId`, `USER`는 `userId`를 넣습니다. 수정에는 `expectedRevision: long`을 전달합니다. 목록의 조회 기간은 최대 366일이며 다음 페이지는 `beforeId`로 조회합니다.
+
+| 메서드·경로 | 기능 |
+| --- | --- |
+| `GET /application-workflows`, `POST /application-workflows/{id}/applications` | 신청 가능한 유형 조회, 본인 신청 접수 `{statement: String}` |
+| `GET /me/applications`, `GET /me/applications/{id}`, `GET /me/applications/{id}/history` | 내 신청 목록·상세·상태 이력 |
+| `PUT /me/applications/{id}/cancel` | 내 대기 신청 취소 `{expectedRevision: long}` |
+| `POST /admin/application-workflows`, `GET /admin/application-workflows`, `PUT /admin/application-workflows/{id}`, `GET /admin/application-workflows/{id}/revisions` | `core.applications.manage` 권한으로 신청 유형과 담당 검토자 관리 |
+| `GET /admin/application-workflows/assigned`, `GET /admin/application-workflows/{id}/applications`, `PUT /admin/applications/{id}/decision`, `GET /admin/applications/{id}/history` | `core.applications.review` 권한이 있는 담당 검토자가 목록·승인·반려·이력을 처리 |
+
+신청 유형 입력은 `{code: String, title: String, description?: String, classId?: long, opensAtUnixSeconds: long, closesAtUnixSeconds: long, active?: boolean, reviewerIds: long[]}`이며 수정에는 `expectedRevision: long`이 필요합니다. 승인·반려 입력은 `{expectedRevision: long, decision: String, reason?: String}`이며 `decision`은 `APPROVED` 또는 `REJECTED`입니다. 신청은 제출 당시 유형 리비전을 기록합니다. 상태 변경은 현재 리비전으로 충돌을 검사하고 이력을 남깁니다. [내부 gRPC 계약](../contract/proto/workflows.proto)
+
 <a id="grpc"></a>
 
 ## 부록 · 코어 내부 gRPC 계약
 
 일반 서브 백엔드의 호출 경로는 Java → REST 게이트웨이입니다. 아래 표는 게이트웨이와 Rust 사이의 **protobuf 원본 타입**입니다. 게이트웨이의 Java 코드를 개발할 때는 `int64` → `long`, `int32` → `int`, `string` → `String`, `bool` → `boolean`으로 읽습니다. 생성된 메시지는 `get…()`, 명시적 optional 필드는 `has…()`, repeated 필드는 `get…List()`를 제공합니다.
 
-Rust 기본 수신 주소는 `127.0.0.1:50051`입니다. 아래 12개 업무 서비스에는 게이트웨이 메타데이터 `x-sbe-gateway-token: string`이 필요합니다. 사용자·서비스 인증이 필요한 업무는 `authorization: Bearer <token>`도 받습니다. Java는 `x-request-id: string`을 전달합니다. 업무 권한과 JSON 내용은 각 REST 절에 설명된 것과 같습니다.
+Rust 기본 수신 주소는 `127.0.0.1:50051`입니다. 아래 업무 서비스에는 게이트웨이 메타데이터 `x-sbe-gateway-token: string`이 필요합니다. 사용자·서비스 인증이 필요한 업무는 `authorization: Bearer <token>`도 받습니다. Java는 `x-request-id: string`을 전달합니다. 업무 권한과 JSON 내용은 각 REST 절에 설명된 것과 같습니다.
 
 메서드 경로는 `/<패키지>.<서비스>/<메서드>`입니다. 예를 들어 목록 조회는 `/sbe.directory.v1.AccountDirectory/ListServicePermissions`입니다. 요청·응답 타입을 선택하면 같은 패키지의 필드 표로 이동합니다.
 
@@ -686,6 +752,9 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | [sbe.ops.v1.Operations](#grpc-operations) | [대응 기능](#operations) |
 | [sbe.execution.v1.EventExecution](#grpc-eventexecution) | [대응 기능](#events) |
 | [sbe.chat.v1.Chat](../contract/proto/chat.proto) | [대응 기능](#chat) |
+| [sbe.communications.v1.Communications](../contract/proto/communications.proto) | [알림함과 공지](#communications) |
+| [sbe.workflows.v1.Workflows](../contract/proto/workflows.proto) | [일정과 신청·승인](#workflows) |
+| [sbe.apidoc.v1.ApiDocHistory](../contract/proto/apidoc_history.proto) | [Swagger 명세 상태와 이력](#api-docs) |
 | [grpc.health.v1.Health](#grpc-health) | 코어 준비 상태와 상태 변화 구독 |
 
 <a id="pb-google-protobuf-empty"></a>

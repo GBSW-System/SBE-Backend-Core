@@ -69,7 +69,9 @@ class ApiDocsLanConfigurationTest {
         var filter = new ApiDocsLanFilter(new LanSettings(InetAddress.ofLiteral("192.168.2.3"), 8443, null, null));
         for (String path : new String[]{
                 "/admin/api-docs", "/admin/api-docs/", "/admin/api-docs/catalog", "/admin/api-docs/catalog/sbe",
-                "/admin/api-docs/catalog/inventory", "/admin/api-docs/catalog.js", "/admin/api-docs/catalog.css",
+                "/admin/api-docs/catalog/inventory", "/admin/api-docs/catalog/inventory/status",
+                "/admin/api-docs/catalog/inventory/revisions", "/admin/api-docs/catalog/inventory/revisions/1",
+                "/admin/api-docs/catalog.js", "/admin/api-docs/catalog.css",
                 "/swagger-ui/swagger-ui-bundle.js", "/swagger-ui/swagger-ui.css"
         }) {
             assertFilter(filter, "GET", path, 8443, true, "192.168.2.10", true);
@@ -79,7 +81,8 @@ class ApiDocsLanConfigurationTest {
         }
         for (String path : new String[]{
                 "/v3/api-docs", "/swagger-ui/index.html", "/me", "/chat/rooms",
-                "/admin/api-docs/catalog/not/a/source", "/admin/api-docs/catalog;param=1"
+                "/admin/api-docs/catalog/not/a/source", "/admin/api-docs/catalog;param=1",
+                "/admin/api-docs/catalog/inventory/revisions/0", "/admin/api-docs/catalog/inventory/status/extra"
         }) {
             assertFilter(filter, "GET", path, 8443, true, "192.168.2.10", false);
         }
