@@ -1,0 +1,139 @@
+{
+  "components": {
+    "schemas": {
+      "Meal": {
+        "properties": {
+          "caloriesKcal": {
+            "type": "number"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MealItem"
+            },
+            "type": "array"
+          },
+          "mealType": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "MealItem": {
+        "properties": {
+          "allergenCodes": {
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "School": {
+        "properties": {
+          "educationOfficeCode": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "location": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "schoolCode": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "OpenAPI definition",
+    "version": "v0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/schools": {
+      "post": {
+        "operationId": "register",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/School"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "tags": [
+          "school-meal-controller"
+        ]
+      }
+    },
+    "/schools/{schoolId}/meals": {
+      "get": {
+        "operationId": "getMeals",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "schoolId",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Meal"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "tags": [
+          "school-meal-controller"
+        ]
+      }
+    }
+  }
+}

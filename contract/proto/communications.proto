@@ -1,0 +1,132 @@
+syntax = "proto3";
+package sbe.communications.v1;
+
+import "google/protobuf/empty.proto";
+
+option java_package = "com.mirukusora26.sbe.grpc.communications.v1";
+option java_multiple_files = true;
+
+service Communications {
+  rpc SendNotification(SendNotificationRequest) returns (NotificationId);
+  rpc ListNotifications(NotificationPageRequest) returns (NotificationPage);
+  rpc CountUnread(google.protobuf.Empty) returns (UnreadCount);
+  rpc ReadNotification(NotificationId) returns (google.protobuf.Empty);
+  rpc ListNotificationTypes(NotificationTypePageRequest) returns (NotificationTypePage);
+  rpc SaveNotificationType(NotificationTypeWrite) returns (NotificationType);
+  rpc ListAnnouncements(AnnouncementsPageRequest) returns (AnnouncementsPage);
+  rpc GetAnnouncement(AnnouncementQuery) returns (Announcement);
+  rpc CreateAnnouncement(AnnouncementWrite) returns (Announcement);
+  rpc UpdateAnnouncement(AnnouncementWrite) returns (Announcement);
+  rpc ListAnnouncementRevisions(AnnouncementRevisionPageRequest) returns (AnnouncementRevisionPage);
+  rpc AcknowledgeAnnouncement(AcknowledgmentWrite) returns (google.protobuf.Empty);
+  rpc ListAcknowledgments(AcknowledgmentPageRequest) returns (AcknowledgmentPage);
+}
+
+message SendNotificationRequest {
+  int64 recipient_user_id = 1;
+  string type_code = 2;
+  string resource_id = 3;
+  string idempotency_key = 4;
+}
+message NotificationId { int64 id = 1; }
+message Notification {
+  int64 id = 1;
+  int64 service_id = 2;
+  string type_code = 3;
+  string resource_id = 4;
+  string label = 5;
+  int64 created_at_unix_seconds = 6;
+  optional int64 read_at_unix_seconds = 7;
+}
+message NotificationPageRequest {
+  optional int64 before_id = 1;
+  optional int32 limit = 2;
+  bool unread = 3;
+}
+message NotificationPage {
+  repeated Notification items = 1;
+  optional int64 next_before_id = 2;
+}
+message UnreadCount { int64 count = 1; }
+
+message NotificationType {
+  string type_code = 1;
+  string label = 2;
+  bool active = 3;
+  string recipients = 4;
+  int64 revision = 5;
+}
+message NotificationTypePageRequest { int64 service_id = 1; }
+message NotificationTypePage { repeated NotificationType items = 1; }
+message NotificationTypeWrite {
+  int64 service_id = 1;
+  string type_code = 2;
+  string label = 3;
+  optional bool active = 4;
+  string recipients = 5;
+  optional int64 expected_revision = 6;
+}
+
+message AnnouncementsPageRequest {
+  optional int64 before_id = 1;
+  optional int32 limit = 2;
+  bool admin = 3;
+}
+message AnnouncementQuery {
+  int64 id = 1;
+  bool admin = 2;
+}
+message AnnouncementWrite {
+  optional int64 id = 1;
+  optional int64 expected_revision = 2;
+  string title = 3;
+  string body = 4;
+  string audience = 5;
+  optional int64 target_id = 6;
+  optional bool published = 7;
+  optional bool requires_acknowledgment = 8;
+}
+message Announcement {
+  int64 id = 1;
+  int64 revision = 2;
+  string title = 3;
+  string body = 4;
+  string audience = 5;
+  optional int64 target_id = 6;
+  bool published = 7;
+  bool requires_acknowledgment = 8;
+  int64 updated_at_unix_seconds = 9;
+  optional int64 acknowledged_at_unix_seconds = 10;
+}
+message AnnouncementsPage {
+  repeated Announcement items = 1;
+  optional int64 next_before_id = 2;
+}
+message AnnouncementRevisionPageRequest {
+  int64 id = 1;
+  optional int64 before_revision = 2;
+  optional int32 limit = 3;
+}
+message AnnouncementRevisionPage {
+  repeated Announcement items = 1;
+  optional int64 next_before_revision = 2;
+}
+message AcknowledgmentWrite {
+  int64 id = 1;
+  int64 revision = 2;
+}
+message AcknowledgmentPageRequest {
+  int64 id = 1;
+  optional int64 revision = 2;
+  optional int64 after_id = 3;
+  optional int32 limit = 4;
+}
+message Acknowledgment {
+  int64 user_id = 1;
+  int64 acknowledged_at_unix_seconds = 2;
+}
+message AcknowledgmentPage {
+  int64 revision = 1;
+  repeated Acknowledgment items = 2;
+  optional int64 next_after_id = 3;
+}

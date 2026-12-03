@@ -15,6 +15,18 @@ pub(crate) mod chat {
     tonic::include_proto!("sbe.chat.v1");
 }
 
+pub(crate) mod communications {
+    tonic::include_proto!("sbe.communications.v1");
+}
+
+pub(crate) mod workflows {
+    tonic::include_proto!("sbe.workflows.v1");
+}
+
+pub(crate) mod apidoc_history {
+    tonic::include_proto!("sbe.apidoc.v1");
+}
+
 /// 사용자 계정, 개인정보, 환경설정과 접근 권한을 관리하는 계약.
 pub(crate) mod directory {
     tonic::include_proto!("sbe.directory.v1");

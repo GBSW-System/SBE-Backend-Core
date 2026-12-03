@@ -60,6 +60,39 @@ class RequestBoundaryFilterTest {
         assertThat(res.getContentAsString()).contains("LOCAL_ONLY");
     }
 
+    @Test void rejectsAmbiguousAuthorizationBeforeDispatchingReads() throws Exception {
+        var duplicate = request("/me/notifications", 0, false);
+        duplicate.setMethod("GET");
+        duplicate.addHeader("Authorization", "Bearer second");
+        var combined = request("/me/notifications", 0, false);
+        combined.setMethod("GET");
+        combined.removeHeader("Authorization");
+        combined.addHeader("Authorization", "Bearer first,second");
+        for (var invalid : new MockHttpServletRequest[]{duplicate, combined}) {
+            var res = new MockHttpServletResponse();
+            filter.doFilter(invalid, res, (req, response) -> { throw new AssertionError(); });
+            assertThat(res.getStatus()).isEqualTo(401);
+            assertThat(res.getHeader("Cache-Control")).isEqualTo("no-store");
+        }
+    }
+
+    @Test void requiresSingleBearerForDeletionAndAllowsAnAnonymousSwaggerLandingPage() throws Exception {
+        var deletion = request("/me/sessions/10", 0, false);
+        deletion.setMethod("DELETE");
+        filter.doFilter(deletion, new MockHttpServletResponse(),
+                (req, response) -> assertThat(req).isSameAs(deletion));
+        deletion.removeHeader("Authorization");
+        var rejected = new MockHttpServletResponse();
+        filter.doFilter(deletion, rejected, (req, response) -> { throw new AssertionError(); });
+        assertThat(rejected.getStatus()).isEqualTo(401);
+
+        var docs = request("/admin/api-docs/index.html", 0, false);
+        docs.setMethod("GET");
+        docs.removeHeader("Authorization");
+        filter.doFilter(docs, new MockHttpServletResponse(),
+                (req, response) -> assertThat(req).isSameAs(docs));
+    }
+
     @Test void listenersOnNonLoopbackAddressesRequireTls() {
         var factory = org.mockito.Mockito.mock(org.springframework.boot.web.server.AbstractConfigurableWebServerFactory.class);
         var policy = new WebSecurityConfig.GatewayListenerPolicy();

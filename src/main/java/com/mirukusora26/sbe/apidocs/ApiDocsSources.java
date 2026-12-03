@@ -22,7 +22,6 @@ import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.DeserializationFeature;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** 운영 설정에 등록한 서브 백엔드에서 OpenAPI 명세를 읽는다. */
@@ -31,7 +30,7 @@ class ApiDocsSources {
     private static final Pattern SERVICE_CODE = Pattern.compile("[a-z][a-z0-9_-]{0,63}");
     private static final Pattern SOURCE_TOKEN = Pattern.compile("[A-Za-z0-9_-]{32,128}");
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
-    private static final long MAX_DOCUMENT_BYTES = 2L * 1024 * 1024;
+    static final long MAX_DOCUMENT_BYTES = 2L * 1024 * 1024;
 
     record SourceSettings(String origin, String token) {
         @Override public String toString() { return "SourceSettings[redacted]"; }
@@ -96,7 +95,7 @@ class ApiDocsSources {
         return sources.keySet().stream().sorted().toList();
     }
 
-    JsonNode read(String code) {
+    byte[] read(String code) {
         HttpRequest request = sources.get(code);
         if (request == null) throw new Failure(Reason.NOT_FOUND);
         if (!requests.tryAcquire()) throw new Failure(Reason.BUSY);
@@ -107,18 +106,22 @@ class ApiDocsSources {
         }
     }
 
-    private JsonNode download(HttpRequest request) {
+    private byte[] download(HttpRequest request) {
         var future = http.sendAsync(request, HttpResponse.BodyHandlers.limiting(
                 HttpResponse.BodyHandlers.ofByteArray(), MAX_DOCUMENT_BYTES));
         try {
             var response = future.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            if (response.statusCode() == 401 || response.statusCode() == 403) {
+                throw new Failure(Reason.AUTH_FAILED);
+            }
             if (response.statusCode() != 200) throw new Failure(Reason.UNAVAILABLE);
-            var doc = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(response.body());
+            var doc = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(response.body());
             var version = doc.path("openapi").stringValue("");
             if (!doc.isObject() || !version.startsWith("3.") || !doc.path("paths").isObject()) {
-                throw new Failure(Reason.UNAVAILABLE);
+                throw new Failure(Reason.INVALID_DOCUMENT);
             }
-            return doc;
+            return response.body();
         } catch (TimeoutException e) {
             future.cancel(true);
             throw new Failure(Reason.TIMEOUT);
@@ -130,14 +133,14 @@ class ApiDocsSources {
             throw new Failure(e.getCause() instanceof java.net.http.HttpTimeoutException
                     ? Reason.TIMEOUT : Reason.UNAVAILABLE);
         } catch (JacksonException e) {
-            throw new Failure(Reason.UNAVAILABLE);
+            throw new Failure(Reason.INVALID_DOCUMENT);
         }
     }
 
     @PreDestroy
     void close() { http.shutdownNow(); }
 
-    enum Reason { NOT_FOUND, BUSY, TIMEOUT, UNAVAILABLE }
+    enum Reason { NOT_FOUND, BUSY, TIMEOUT, AUTH_FAILED, INVALID_DOCUMENT, UNAVAILABLE }
 
     static final class Failure extends RuntimeException {
         final Reason reason;

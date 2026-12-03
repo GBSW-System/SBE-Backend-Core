@@ -34,6 +34,7 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
     private static final Set<String> PUBLIC = Set.of("/auth/login", "/auth/activate",
             "/auth/password-reset/complete", "/auth/password-reset/requests",
             "/admin/create");
+    private static final Set<String> BODY_METHODS = Set.of("POST", "PUT", "PATCH");
     /** 연결의 양끝이 루프백일 때만 받는 경로. Bearer 토큰 대신 이 조건이 접근을 제한한다. */
     private static final String LOCAL_ONLY = "/admin/create";
     private static final long WINDOW = TimeUnit.MINUTES.toNanos(1);
@@ -82,6 +83,12 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
         catch (IllegalArgumentException e) { return false; }
     }
 
+    /** 단일 Bearer 토큰의 형식을 검사한다. 쉼표는 여러 헤더가 합쳐진 값일 수 있다. */
+    public static boolean isBearer(String value) {
+        return value != null && value.startsWith("Bearer ") && value.length() > 7
+                && value.substring(7).chars().allMatch(c -> c >= '!' && c <= '~' && c != ',');
+    }
+
     @Override
     protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
             throws IOException, ServletException {
@@ -89,32 +96,35 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
             reject(res, 403, "HTTPS_REQUIRED");
             return;
         }
-        if (!Set.of("POST", "PUT", "PATCH").contains(req.getMethod())) {
+        String method = req.getMethod();
+        boolean hasBody = BODY_METHODS.contains(method);
+        String path = req.getRequestURI().substring(req.getContextPath().length());
+        boolean publicRequest = "POST".equals(method) && PUBLIC.contains(path);
+
+        var authorization = req.getHeaders("Authorization");
+        String bearer = authorization.hasMoreElements() ? authorization.nextElement() : null;
+        boolean protectedMutation = (hasBody || "DELETE".equals(method)) && !publicRequest;
+        if (authorization.hasMoreElements() || (bearer != null && !isBearer(bearer))
+                || (protectedMutation && bearer == null)) {
+            res.setHeader("WWW-Authenticate", "Bearer");
+            reject(res, 401, "AUTHENTICATION_REQUIRED");
+            return;
+        }
+        if (!hasBody) {
             chain.doFilter(req, res);
             return;
         }
-        String path = req.getRequestURI().substring(req.getContextPath().length());
         if (LOCAL_ONLY.equals(path) && !(local(req.getRemoteAddr()) && local(req.getLocalAddr())
                 && isLocalHostName(req.getServerName()))) {
             reject(res, 403, "LOCAL_ONLY");
             return;
         }
-        boolean publicRequest = PUBLIC.contains(path) && "POST".equals(req.getMethod());
         if (publicRequest && !admit(req.getRemoteAddr() + "|" + path)) {
             res.setHeader("Retry-After", "60");
             reject(res, 429, "RESOURCE_EXHAUSTED");
             return;
         }
-        if (!publicRequest) {
-            var headers = req.getHeaders("Authorization");
-            String bearer = headers.hasMoreElements() ? headers.nextElement() : "";
-            if (!bearer.startsWith("Bearer ") || bearer.length() <= 7 || headers.hasMoreElements()) {
-                res.setHeader("WWW-Authenticate", "Bearer");
-                reject(res, 401, "AUTHENTICATION_REQUIRED");
-                return;
-            }
-        }
-        int limit = bodyLimit(req.getMethod(), path);
+        int limit = bodyLimit(method, path);
         if (req.getContentLengthLong() > limit) {
             reject(res, 413, "REQUEST_TOO_LARGE");
             return;

@@ -6,6 +6,9 @@ mod access_admin;
 mod account_directory;
 mod authentication;
 mod chat;
+mod communications;
+mod workflows;
+mod apidoc_history;
 mod database;
 mod event_execution;
 mod gateway_auth;
@@ -128,6 +131,20 @@ async fn main() -> Result<()> {
         chat::ChatHandler::new(db.clone()),
         gateway_auth.clone(),
     );
+    let communications_service =
+        rpc::communications::communications_server::CommunicationsServer::with_interceptor(
+            communications::CommunicationsHandler::new(db.clone()),
+            gateway_auth.clone(),
+        );
+    let workflows_service = rpc::workflows::workflows_server::WorkflowsServer::with_interceptor(
+        workflows::Workflows::new(db.clone()),
+        gateway_auth.clone(),
+    );
+    let api_doc_history_service =
+        rpc::apidoc_history::api_doc_history_server::ApiDocHistoryServer::with_interceptor(
+            apidoc_history::ApiDocHistoryHandler::new(db.clone()),
+            gateway_auth.clone(),
+        );
     let worker_db = db.clone();
 
     // 서버가 요청을 받기 전에 운영체제의 종료 신호를 등록한다.
@@ -231,6 +248,9 @@ async fn main() -> Result<()> {
         .add_service(school_bridge_service)
         .add_service(port_service)
         .add_service(chat_service)
+        .add_service(communications_service)
+        .add_service(workflows_service)
+        .add_service(api_doc_history_service)
         .serve_with_shutdown(addr, shutdown_with_health);
 
     // 서버가 종료되거나 바인딩에 실패하면 디스패처도 멈춘다.

@@ -1,5 +1,6 @@
 package com.mirukusora26.sbe.rpc;
 
+import com.mirukusora26.sbe.web.RequestBoundaryFilter;
 import com.mirukusora26.sbe.web.RequestIdFilter;
 import io.grpc.Metadata;
 import io.grpc.Status;
@@ -82,9 +83,7 @@ public class GatewayRpc {
     }
 
     private static void requireBearer(String authorization) {
-        if (authorization == null || !authorization.startsWith("Bearer ")
-                || authorization.length() == 7
-                || !authorization.substring(7).chars().allMatch(c -> c >= '!' && c <= '~')) {
+        if (!RequestBoundaryFilter.isBearer(authorization)) {
             throw Status.UNAUTHENTICATED.asRuntimeException();
         }
     }

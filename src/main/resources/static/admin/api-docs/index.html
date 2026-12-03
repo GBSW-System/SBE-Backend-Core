@@ -45,6 +45,22 @@
             </aside>
             <div class="panel specification">
                 <p id="catalog-status" class="notice" role="status"></p>
+                <section id="source-overview" aria-labelledby="source-title" hidden>
+                    <div class="source-header">
+                        <h2 id="source-title">연결 상태</h2>
+                        <button type="button" class="secondary" id="refresh-source">현재 명세 확인</button>
+                    </div>
+                    <dl class="source-state">
+                        <div><dt>서비스 등록 상태</dt><dd id="registry-state">—</dd></div>
+                        <div><dt>활성 보고 포트</dt><dd id="port-state">—</dd></div>
+                        <div><dt>마지막 포트 보고</dt><dd id="last-port-report">—</dd></div>
+                        <div><dt>마지막 명세 확인</dt><dd id="last-fetch">—</dd></div>
+                    </dl>
+                    <div class="revision-picker">
+                        <label for="revisions">명세 이력</label>
+                        <select id="revisions"><option value="">현재 명세</option></select>
+                    </div>
+                </section>
                 <div id="specification" hidden>
                     <header class="spec-header">
                         <p id="spec-label" class="notice"></p>

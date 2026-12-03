@@ -1691,6 +1691,272 @@ WHERE scope.code IN (
 AND required.code = 'school.' || substr(scope.code COLLATE "C", length('service-account.') + 1);
 $sbe_migration$);
 
+-- 0021_communications.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (21, 'communications', decode('e01a14584e5658404fb25f71892dfcdb8356c959bcdb2d356b5620e55470b31b224da6893794bddd0c89f81f35f9c9fa', 'hex'),
+$sbe_migration$INSERT INTO permissions (code, name, is_system) VALUES
+    ('service-account.notifications.send', '서비스 알림 보내기', true),
+    ('core.announcements.manage', '공지 및 확인 이력 관리', true);
+
+CREATE TABLE notification_types (
+    service_id bigint NOT NULL REFERENCES services(id),
+    type_code text COLLATE "C" NOT NULL CHECK (type_code ~ '^[a-z][a-z0-9._-]{0,63}$'),
+    label text NOT NULL CHECK (char_length(label) BETWEEN 1 AND 120),
+    recipients text NOT NULL CHECK (recipients IN ('ACTIVE_USERS', 'SCOPED_STUDENTS')),
+    is_active boolean NOT NULL,
+    revision bigint NOT NULL CHECK (revision >= 1),
+    PRIMARY KEY (service_id, type_code)
+);
+
+CREATE TABLE notifications (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    service_id bigint NOT NULL,
+    type_code text COLLATE "C" NOT NULL,
+    recipient_user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    resource_id text COLLATE "C" NOT NULL CHECK (resource_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$'),
+    idempotency_key text COLLATE "C" NOT NULL CHECK (idempotency_key ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$'),
+    label text NOT NULL CHECK (char_length(label) BETWEEN 1 AND 120),
+    policy_revision bigint NOT NULL CHECK (policy_revision >= 1),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    read_at timestamptz,
+    FOREIGN KEY (service_id, type_code) REFERENCES notification_types(service_id, type_code),
+    UNIQUE (service_id, idempotency_key)
+);
+CREATE INDEX notifications_recipient_cursor ON notifications (recipient_user_id, id DESC);
+CREATE INDEX notifications_recipient_unread ON notifications (recipient_user_id, id DESC) WHERE read_at IS NULL;
+
+-- 한 서비스의 하루 발송량을 제한한다. 날짜가 바뀌면 같은 행을 재사용한다.
+CREATE TABLE notification_send_usage (
+    service_id bigint PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
+    use_day date NOT NULL,
+    send_count integer NOT NULL CHECK (send_count BETWEEN 1 AND 1000)
+);
+
+CREATE TABLE announcements (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1)
+);
+
+-- 공개 상태나 대상의 변경도 명세 본문과 함께 독립된 리비전으로 보존한다.
+CREATE TABLE announcement_revisions (
+    announcement_id bigint NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+    revision bigint NOT NULL CHECK (revision >= 1),
+    actor_user_id bigint REFERENCES users(id) ON DELETE SET NULL,
+    title text NOT NULL CHECK (char_length(title) BETWEEN 1 AND 120),
+    body text NOT NULL CHECK (char_length(body) BETWEEN 1 AND 8000),
+    audience text NOT NULL CHECK (audience IN ('SCHOOL', 'CLASS', 'CLUB')),
+    class_id bigint REFERENCES school_classes(id),
+    club_id bigint REFERENCES school_clubs(id),
+    published boolean NOT NULL,
+    requires_acknowledgment boolean NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    CHECK ((audience = 'CLASS') = (class_id IS NOT NULL)),
+    CHECK ((audience = 'CLUB') = (club_id IS NOT NULL)),
+    PRIMARY KEY (announcement_id, revision)
+);
+
+CREATE TABLE announcement_acknowledgments (
+    announcement_id bigint NOT NULL,
+    revision bigint NOT NULL,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    acknowledged_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    PRIMARY KEY (announcement_id, revision, user_id),
+    FOREIGN KEY (announcement_id, revision) REFERENCES announcement_revisions(announcement_id, revision) ON DELETE CASCADE
+);
+
+-- 오늘 효력이 있는 학적 이력으로만 학급을 판단한다.
+CREATE FUNCTION sbe_notice_current_class(subject_id bigint) RETURNS bigint
+LANGUAGE sql STABLE AS $notice_class$
+    SELECT placement.class_id
+    FROM enrollments e JOIN academic_years y ON y.year = e.academic_year
+    CROSS JOIN LATERAL (
+        SELECT p.class_id, p.status FROM academic_effective_placements p
+        WHERE p.enrollment_id=e.id AND p.known_since <= (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date
+        ORDER BY p.known_since DESC, p.slot DESC LIMIT 1
+    ) placement
+    WHERE e.student_id=subject_id AND (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date
+      AND placement.status='ENROLLED'
+    ORDER BY y.start_date DESC, e.id DESC LIMIT 1
+$notice_class$;
+
+CREATE FUNCTION sbe_notice_audience_visible(audience text, class_id bigint, club_id bigint, actor bigint)
+RETURNS boolean LANGUAGE sql STABLE AS $notice_visible$
+    SELECT CASE audience
+        WHEN 'SCHOOL' THEN true
+        WHEN 'CLASS' THEN COALESCE(sbe_notice_current_class(actor)=class_id, false) OR EXISTS (
+            SELECT 1 FROM school_classes c JOIN academic_years y ON y.year=c.academic_year
+            WHERE c.id=class_id AND c.homeroom_teacher_id=actor
+              AND (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date)
+        WHEN 'CLUB' THEN EXISTS (
+            SELECT 1 FROM school_clubs c WHERE c.id=club_id AND c.is_active AND (
+                c.advisor_id=actor OR EXISTS (
+                    SELECT 1 FROM school_club_members m JOIN academic_years y ON y.year=m.academic_year
+                    WHERE m.club_id=c.id AND m.user_id=actor AND m.joined_at<=statement_timestamp()
+                      AND (m.left_at IS NULL OR m.left_at>statement_timestamp())
+                      AND (statement_timestamp() AT TIME ZONE 'Asia/Seoul')::date BETWEEN y.start_date AND y.end_date)))
+        ELSE false
+    END
+$notice_visible$;
+$sbe_migration$);
+
+-- 0022_calendar_approvals.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (22, 'calendar approvals', decode('b27e2862092c81945a7f99c894682dbb34f33d9d5991749d3d095fe9639f40fc2d957cd78978ff1356a10ceedad5a41f', 'hex'),
+$sbe_migration$INSERT INTO permissions (code, name, is_system) VALUES
+    ('core.calendar.manage', '코어 일정 관리', true),
+    ('service-account.calendar.write', '승인된 학급의 서비스 일정 관리', true),
+    ('core.applications.manage', '신청 양식 관리', true),
+    ('core.applications.review', '배정된 양식의 신청 검토', true);
+
+-- 현재 일정을 조회하는 행과 변경 전후의 전체 리비전을 따로 저장한다.
+CREATE TABLE calendar_events (
+    id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY CHECK (id > 0),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+    source_service_id bigint REFERENCES services(id),
+    title text NOT NULL CHECK (char_length(title) BETWEEN 1 AND 100),
+    description text NOT NULL CHECK (char_length(description) <= 2000),
+    start_at timestamptz NOT NULL,
+    end_at timestamptz NOT NULL,
+    audience text NOT NULL CHECK (audience IN ('SCHOOL', 'CLASS', 'USER')),
+    class_id bigint REFERENCES school_classes(id),
+    user_id bigint REFERENCES users(id),
+    cancelled boolean NOT NULL DEFAULT false,
+    changed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    CHECK (end_at > start_at AND end_at - start_at <= interval '366 days'),
+    CHECK (
+        (audience = 'SCHOOL' AND class_id IS NULL AND user_id IS NULL)
+        OR (audience = 'CLASS' AND class_id IS NOT NULL AND user_id IS NULL)
+        OR (audience = 'USER' AND class_id IS NULL AND user_id IS NOT NULL)
+    ),
+    CHECK (source_service_id IS NULL OR audience = 'CLASS')
+);
+
+CREATE INDEX calendar_events_dates ON calendar_events (start_at, end_at) WHERE NOT cancelled;
+CREATE INDEX calendar_events_class ON calendar_events (class_id, id DESC) WHERE NOT cancelled AND class_id IS NOT NULL;
+CREATE INDEX calendar_events_user ON calendar_events (user_id, id DESC) WHERE NOT cancelled AND user_id IS NOT NULL;
+
+CREATE TABLE calendar_event_revisions (
+    event_id bigint NOT NULL REFERENCES calendar_events(id) ON DELETE CASCADE,
+    revision bigint NOT NULL,
+    title text NOT NULL,
+    description text NOT NULL,
+    start_at timestamptz NOT NULL,
+    end_at timestamptz NOT NULL,
+    audience text NOT NULL,
+    class_id bigint,
+    user_id bigint,
+    cancelled boolean NOT NULL,
+    changed_at timestamptz NOT NULL,
+    PRIMARY KEY (event_id, revision)
+);
+
+CREATE TABLE application_workflows (
+    id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY CHECK (id > 0),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+    code text COLLATE "C" NOT NULL UNIQUE CHECK (code ~ '^[a-z][a-z0-9._-]{0,63}$'),
+    title text NOT NULL CHECK (char_length(title) BETWEEN 1 AND 100),
+    description text NOT NULL CHECK (char_length(description) <= 2000),
+    class_id bigint REFERENCES school_classes(id),
+    opens_at timestamptz NOT NULL,
+    closes_at timestamptz NOT NULL,
+    active boolean NOT NULL DEFAULT true,
+    changed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    CHECK (closes_at > opens_at AND closes_at - opens_at <= interval '366 days')
+);
+
+CREATE TABLE application_workflow_reviewers (
+    workflow_id bigint NOT NULL REFERENCES application_workflows(id) ON DELETE CASCADE,
+    reviewer_id bigint NOT NULL REFERENCES users(id),
+    PRIMARY KEY (workflow_id, reviewer_id)
+);
+
+CREATE TABLE application_workflow_revisions (
+    workflow_id bigint NOT NULL REFERENCES application_workflows(id) ON DELETE CASCADE,
+    revision bigint NOT NULL,
+    code text COLLATE "C" NOT NULL,
+    title text NOT NULL,
+    description text NOT NULL,
+    class_id bigint,
+    opens_at timestamptz NOT NULL,
+    closes_at timestamptz NOT NULL,
+    active boolean NOT NULL,
+    reviewer_ids bigint[] NOT NULL,
+    changed_at timestamptz NOT NULL,
+    PRIMARY KEY (workflow_id, revision)
+);
+
+CREATE TABLE applications (
+    id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY CHECK (id > 0),
+    workflow_id bigint NOT NULL REFERENCES application_workflows(id),
+    applicant_id bigint NOT NULL REFERENCES users(id),
+    workflow_revision bigint NOT NULL,
+    statement text NOT NULL CHECK (char_length(statement) BETWEEN 1 AND 2000),
+    status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'CANCELLED')),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+    changed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    UNIQUE (workflow_id, applicant_id),
+    FOREIGN KEY (workflow_id, workflow_revision) REFERENCES application_workflow_revisions(workflow_id, revision)
+);
+
+CREATE INDEX applications_owner ON applications (applicant_id, id DESC);
+CREATE INDEX applications_reviewer_list ON applications (workflow_id, id DESC);
+
+CREATE TABLE application_revisions (
+    application_id bigint NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    revision bigint NOT NULL,
+    status text NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'CANCELLED')),
+    reason text NOT NULL CHECK (char_length(reason) <= 1000),
+    changed_at timestamptz NOT NULL,
+    PRIMARY KEY (application_id, revision)
+);
+$sbe_migration$);
+
+-- 0023_api_doc_history.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (23, 'api doc history', decode('a7b2e3098c3a5460da125c67954443cd0925215d3bfd52ec9290ad61d3bcdc89c3f96d64d5623f3524ce952569f38703', 'hex'),
+$sbe_migration$CREATE TABLE api_doc_sources (
+    source_code VARCHAR(64) COLLATE "C" PRIMARY KEY CHECK (source_code ~ '^[a-z][a-z0-9_-]{0,63}$'),
+    last_fetch_at TIMESTAMPTZ,
+    last_fetch_result SMALLINT CHECK (last_fetch_result BETWEEN 1 AND 6),
+    latest_revision BIGINT NOT NULL DEFAULT 0 CHECK (latest_revision >= 0),
+    CHECK ((last_fetch_at IS NULL) = (last_fetch_result IS NULL))
+);
+
+CREATE TABLE api_doc_revisions (
+    source_code VARCHAR(64) COLLATE "C" NOT NULL REFERENCES api_doc_sources(source_code) ON DELETE CASCADE,
+    revision BIGINT NOT NULL CHECK (revision > 0),
+    document_hash BYTEA NOT NULL CHECK (octet_length(document_hash) = 32),
+    document_json BYTEA NOT NULL CHECK (octet_length(document_json) BETWEEN 1 AND 2097152),
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (source_code, revision)
+);
+
+-- 포트 임대가 만료되어 삭제된 뒤에도 마지막 정상 보고 시각을 표시한다.
+CREATE TABLE api_doc_port_reports (
+    service_id BIGINT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
+    reported_at TIMESTAMPTZ NOT NULL
+);
+
+INSERT INTO api_doc_port_reports (service_id, reported_at)
+SELECT service_id, MAX(expires_at) - interval '90 seconds'
+FROM service_port_leases GROUP BY service_id;
+
+CREATE FUNCTION api_doc_record_port_report() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO api_doc_port_reports(service_id, reported_at)
+  VALUES (NEW.service_id, clock_timestamp())
+  ON CONFLICT (service_id) DO UPDATE
+  SET reported_at = GREATEST(api_doc_port_reports.reported_at, EXCLUDED.reported_at);
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER api_doc_port_report
+AFTER INSERT OR UPDATE OF expires_at ON service_port_leases
+FOR EACH ROW EXECUTE FUNCTION api_doc_record_port_report();
+$sbe_migration$);
+
 -- 먼저 전체 이력을 확인한다. 다른 버전의 설치나 중간이 비어 있는 이력에 덧쓰지 않는다.
 DO $sbe_init$
 DECLARE

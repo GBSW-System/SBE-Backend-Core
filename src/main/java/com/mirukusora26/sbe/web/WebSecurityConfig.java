@@ -7,10 +7,12 @@ import com.mirukusora26.sbe.access.AccountDirectoryController;
 import com.mirukusora26.sbe.access.BootstrapAccountController;
 import com.mirukusora26.sbe.bridge.SchoolBridgeController;
 import com.mirukusora26.sbe.chat.ChatController;
+import com.mirukusora26.sbe.communications.CommunicationsController;
 import com.mirukusora26.sbe.execution.EventExecutionController;
 import com.mirukusora26.sbe.operations.OperationsController;
 import com.mirukusora26.sbe.operations.ServicePortsController;
 import com.mirukusora26.sbe.registry.SchoolServiceController;
+import com.mirukusora26.sbe.workflows.WorkflowController;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -76,6 +78,8 @@ public class WebSecurityConfig {
                         OperationsController.writeMatchers(),
                         SchoolBridgeController.writeMatchers(),
                         ChatController.writeMatchers(),
+                        CommunicationsController.writeMatchers(),
+                        WorkflowController.writeMatchers(),
                         ServicePortsController.writeMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);
         var reads = Stream.of(SchoolServiceController.readMatchers(), AcademicController.readMatchers(),
@@ -85,6 +89,8 @@ public class WebSecurityConfig {
                         OperationsController.readMatchers(),
                         SchoolBridgeController.readMatchers(),
                         ChatController.readMatchers(),
+                        CommunicationsController.readMatchers(),
+                        WorkflowController.readMatchers(),
                         AdminApiDocsController.readMatchers(),
                         ServicePortsController.readMatchers())
                 .flatMap(Arrays::stream).toArray(RequestMatcher[]::new);

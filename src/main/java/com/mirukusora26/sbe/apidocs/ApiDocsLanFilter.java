@@ -19,7 +19,8 @@ final class ApiDocsLanFilter extends OncePerRequestFilter {
             HOME, HOME + "/", HOME + "/catalog", HOME + "/catalog.css", HOME + "/catalog.js",
             "/swagger-ui/swagger-ui-bundle.js", "/swagger-ui/swagger-ui.css");
     private static final Set<String> POST_PATHS = Set.of("/auth/login", "/auth/logout");
-    private static final Pattern SERVICE_DOCUMENT = Pattern.compile(HOME + "/catalog/[a-z][a-z0-9_-]{0,63}");
+    private static final Pattern SERVICE_DOCUMENT = Pattern.compile(
+            HOME + "/catalog/[a-z][a-z0-9_-]{0,63}(?:/status|/revisions(?:/[1-9][0-9]{0,18})?)?");
 
     private final LanSettings settings;
 
