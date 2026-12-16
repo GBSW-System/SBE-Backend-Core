@@ -114,4 +114,21 @@ class SchoolBridgeControllerTest {
         }
         verifyNoInteractions(rpc);
     }
+    @Test
+    void onlyExplicitStudentChecksReceiveStudentProof() throws Exception {
+        var request = ResolveRequest.newBuilder().setToken(TOKEN).setScope("example.self").build();
+        var subject = Subject.newBuilder().setUserId(7).setServiceId(4);
+        when(rpc.resolve(request)).thenReturn(subject.build(), subject.setIsStudent(false).build(),
+                subject.setIsStudent(true).build());
+        String body = "{\"scope\":\"example.self\",\"token\":\"" + TOKEN + "\"";
+        for (int code : new int[]{503, 403, 200}) {
+            var result = mvc.perform(post("/service-account/delegations/resolve")
+                    .header(HttpHeaders.AUTHORIZATION, AUTH).contentType(MediaType.APPLICATION_JSON)
+                    .content(body + ",\"requireStudent\":true}")).andExpect(status().is(code));
+            if (code == 200) result.andExpect(jsonPath("$.isStudent").value(true));
+        }
+        mvc.perform(post("/service-account/delegations/resolve").header(HttpHeaders.AUTHORIZATION, AUTH)
+                .contentType(MediaType.APPLICATION_JSON).content(body + "}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.isStudent").doesNotExist());
+    }
 }

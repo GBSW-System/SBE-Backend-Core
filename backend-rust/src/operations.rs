@@ -316,7 +316,7 @@ impl OperationsApi for Operations {
         request: Request<()>,
     ) -> Result<Response<EventTypesResponse>, Status> {
         let mut a = self.access(request.metadata(), MANAGE).await?;
-        let result = monitoring::event_types(&mut a, request.into_inner()).await?;
+        let result = monitoring::event_types(&mut a, ()).await?;
         a.tx.commit().await.map_err(db_error)?;
         Ok(Response::new(result))
     }

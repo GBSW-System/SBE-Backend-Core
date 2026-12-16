@@ -2,18 +2,6 @@ name: OpenAPI compatibility
 
 on:
   pull_request:
-    paths:
-      - "contract/openapi/**"
-      - "contract/proto/**"
-      - "src/main/**"
-      - "sbe-spring-boot-starter/**"
-      - "gradle/**"
-      - "gradlew"
-      - "*.gradle.kts"
-      - "scripts/openapi_compatibility.py"
-      - "scripts/export_openapi_snapshot.py"
-      - "scripts/test_openapi_compatibility.py"
-      - ".github/workflows/openapi-compatibility.yml"
 
 permissions:
   contents: read

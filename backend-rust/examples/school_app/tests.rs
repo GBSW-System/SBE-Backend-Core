@@ -91,7 +91,7 @@ async fn call(
 async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<()> {
     let core = MockServer::start().await;
     let dates: Vec<_> = (0..7)
-        .map(|n| time::macros::date!(2024-03-04) + Days::days(n))
+        .map(|n| time::macros::date!(2024 - 03 - 04) + Days::days(n))
         .collect();
     let days:Vec<_>=dates.iter().enumerate().map(|(i,date)|json!({"date":date,"classId":match i {0|1=>Some(10),2..=4=>Some(20),_=>None}})).collect();
     authorize(
@@ -107,8 +107,11 @@ async fn transfer_week_selects_own_class_for_each_date(pool: PgPool) -> Result<(
             (20,'2024-03-05',1,1,'Other A',9),(10,'2024-03-06',1,1,'Other B',9),(20,'2024-03-06',1,1,'Korean',9),
             (20,'2024-03-07',1,1,'Cancelled',9),(20,'2024-03-07',1,2,NULL,9),
             (20,'2024-03-09',1,1,'Unassigned',9)").execute(&pool).await?;
-    let app = mount_routes("/api/stbe", schedule::timetable())?
-        .with_state(service_state(&pool, &core, "timetable")?);
+    let app = mount_routes("/api/stbe", schedule::timetable())?.with_state(service_state(
+        &pool,
+        &core,
+        "timetable",
+    )?);
     let week = call(
         &app,
         Method::GET,
@@ -219,8 +222,11 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     .await?;
     assert_eq!(queued["items"].as_array().unwrap().len(), 1);
     assert_eq!(queued["items"][0]["sourceCode"], "print(4)");
-    let (reader, viewed): (i64,Vec<i64>)=sqlx::query_as("SELECT actor_id,viewed_ids FROM admin_read_audit ORDER BY id DESC LIMIT 1").fetch_one(&pool).await?;
-    assert_eq!((reader,viewed),(9,vec![id]));
+    let (reader, viewed): (i64, Vec<i64>) =
+        sqlx::query_as("SELECT actor_id,viewed_ids FROM admin_read_audit ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!((reader, viewed), (9, vec![id]));
     let result = format!("/api/oj/admin/submissions/{id}/result");
     let grade = json!({"expectedRevision":1,"verdict":"ACCEPTED","score":100});
     call(
@@ -281,8 +287,16 @@ async fn one_submission_per_key_and_single_final_verdict(pool: PgPool) -> Result
     );
     sqlx::query("INSERT INTO oj_submissions(user_id,request_id,problem_code,problem_revision,language,source_code)
         SELECT 7,gen_random_uuid(),'add',1,'python','pass' FROM generate_series(1,32)").execute(&pool).await?;
-    call(&app,Method::POST,"/api/oj/submissions",STUDENT,Some(json!({"problemCode":"add","language":"python","sourceCode":"pass"})),
-        Some(Uuid::new_v4()),StatusCode::TOO_MANY_REQUESTS).await?;
+    call(
+        &app,
+        Method::POST,
+        "/api/oj/submissions",
+        STUDENT,
+        Some(json!({"problemCode":"add","language":"python","sourceCode":"pass"})),
+        Some(Uuid::new_v4()),
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await?;
     Ok(())
 }
 
@@ -377,7 +391,9 @@ async fn oj_judge_queue_preserves_turns_and_legacy_cursors(pool: PgPool) -> Resu
 /// 기숙사 지원 재요청과 다른 학생의 신청 철회, 오래된 리비전의 상태 변경을 구분해 처리하는지 확인한다.
 #[sqlx::test(migrations = "./examples/dormitory_migrations")]
 async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Result<()> {
-    sqlx::query("INSERT INTO dorm_terms(name,accepting) VALUES ('2024 spring', true)").execute(&pool).await?;
+    sqlx::query("INSERT INTO dorm_terms(name,accepting) VALUES ('2024 spring', true)")
+        .execute(&pool)
+        .await?;
     let core = MockServer::start().await;
     for (token, id) in [(STUDENT, 7), (OTHER, 8)] {
         authorize(
@@ -389,9 +405,18 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
         .await;
     }
     deny(&core, "dormitory", STUDENT, "dormitory.manage").await;
-    authorize(&core,"dormitory",json!({"scope":"dormitory.manage","token":ADMIN}),json!({"userId":9})).await;
-    let app = mount_routes("/api/dorm", applications::routes())?
-        .with_state(service_state(&pool, &core, "dormitory")?);
+    authorize(
+        &core,
+        "dormitory",
+        json!({"scope":"dormitory.manage","token":ADMIN}),
+        json!({"userId":9}),
+    )
+    .await;
+    let app = mount_routes("/api/dorm", applications::routes())?.with_state(service_state(
+        &pool,
+        &core,
+        "dormitory",
+    )?);
     let path = "/api/dorm/applications";
     let key = Uuid::new_v4();
     let term = || Some(json!({"term":"2024 spring"}));
@@ -436,11 +461,41 @@ async fn dormitory_duplicate_and_cross_student_withdrawal(pool: PgPool) -> Resul
         StatusCode::FORBIDDEN,
     )
     .await?;
-    call(&app,Method::GET,"/api/dorm/admin/applications",ADMIN,None,None,StatusCode::OK).await?;
-    let (reader,viewed):(i64, Vec<i64>)=sqlx::query_as("SELECT actor_id,viewed_ids FROM admin_read_audit").fetch_one(&pool).await?;
-    assert_eq!((reader,viewed),(9,vec![first["id"].as_i64().unwrap()]));
-    call(&app,Method::POST,path,STUDENT,Some(json!({"term":" 2024   SPRING "})),Some(Uuid::new_v4()),StatusCode::CONFLICT).await?;
-    call(&app,Method::POST,path,STUDENT,Some(json!({"term":"closed"})),Some(Uuid::new_v4()),StatusCode::BAD_REQUEST).await?;
+    call(
+        &app,
+        Method::GET,
+        "/api/dorm/admin/applications",
+        ADMIN,
+        None,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let (reader, viewed): (i64, Vec<i64>) =
+        sqlx::query_as("SELECT actor_id,viewed_ids FROM admin_read_audit")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!((reader, viewed), (9, vec![first["id"].as_i64().unwrap()]));
+    call(
+        &app,
+        Method::POST,
+        path,
+        STUDENT,
+        Some(json!({"term":" 2024   SPRING "})),
+        Some(Uuid::new_v4()),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    call(
+        &app,
+        Method::POST,
+        path,
+        STUDENT,
+        Some(json!({"term":"closed"})),
+        Some(Uuid::new_v4()),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
     let withdraw = format!("{path}/{}/withdraw", first["id"]);
     let revision = || Some(json!({"expectedRevision":1}));
     call(

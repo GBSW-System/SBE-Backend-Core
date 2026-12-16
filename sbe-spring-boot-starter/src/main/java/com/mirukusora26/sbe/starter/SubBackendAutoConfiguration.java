@@ -164,4 +164,23 @@ public final class SubBackendAutoConfiguration {
     CoreAiClient subBackendAi(Optional<CoreApiClient> core) {
         return new CoreAiClient(core);
     }
+
+    /** 서비스 계정으로 공용 알림을 보낼 클라이언트를 만든다. */
+    @Bean
+    CoreNotificationsClient subBackendNotifications(Optional<CoreApiClient> core) {
+        return new CoreNotificationsClient(core);
+    }
+
+    /** 승인된 학급 일정을 코어에 등록하고 조회할 클라이언트를 만든다. */
+    @Bean
+    CoreCalendarClient subBackendCalendar(Optional<CoreApiClient> core) {
+        return new CoreCalendarClient(core);
+    }
+
+    /** 서비스 계정으로 작업을 예약하고 전달받을 클라이언트를 만든다. */
+    @Bean
+    @Conditional(ConfiguredServiceToken.class)
+    CoreJobsClient subBackendJobs(CoreApiClient core) {
+        return new CoreJobsClient(core);
+    }
 }

@@ -176,7 +176,10 @@ async fn issued_tokens_see_only_owner_and_lose_access_on_revocation(
         Code::PermissionDenied
     );
     let credential = service
-        .issue_service_account(issue(id, &["configuration.read", "jobs.schedule", "reports.generate"]))
+        .issue_service_account(issue(
+            id,
+            &["configuration.read", "jobs.schedule", "reports.generate"],
+        ))
         .await?
         .into_inner();
     let mut connection = pool.acquire().await?;

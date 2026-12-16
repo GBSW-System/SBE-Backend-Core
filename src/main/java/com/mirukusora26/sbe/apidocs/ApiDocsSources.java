@@ -11,6 +11,10 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -22,6 +26,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.json.JsonMapper;
 
 /** 운영 설정에 등록한 서브 백엔드에서 OpenAPI 명세를 읽는다. */
@@ -37,15 +42,19 @@ class ApiDocsSources {
     }
 
     private final Map<String, HttpRequest> sources;
-    private final JsonMapper json;
+    private final List<String> codes;
+    private final ObjectReader documentReader;
     private final HttpClient http;
     private final Semaphore requests = new Semaphore(8);
+    private final ConcurrentMap<String, CompletableFuture<byte[]>> downloads = new ConcurrentHashMap<>();
 
     ApiDocsSources(Environment environment, JsonMapper json) {
-        this.json = json;
+        this.documentReader = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
         this.sources = configuredSources(Binder.get(environment)
                 .bind("sbe.api-docs.sources", Bindable.mapOf(String.class, SourceSettings.class))
                 .orElseGet(Map::of));
+        this.codes = sources.keySet().stream().sorted().toList();
         this.http = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(2))
                 .proxy(ProxySelector.of(null))
@@ -92,46 +101,73 @@ class ApiDocsSources {
     }
 
     List<String> codes() {
-        return sources.keySet().stream().sorted().toList();
+        return codes;
     }
 
     byte[] read(String code) {
         HttpRequest request = sources.get(code);
         if (request == null) throw new Failure(Reason.NOT_FOUND);
-        if (!requests.tryAcquire()) throw new Failure(Reason.BUSY);
+        var started = new CompletableFuture<byte[]>();
+        var downloading = downloads.putIfAbsent(code, started);
+        if (downloading == null) {
+            startDownload(code, request, started);
+            downloading = started;
+        }
         try {
-            return download(request);
-        } finally {
-            requests.release();
+            return downloading.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new Failure(Reason.UNAVAILABLE);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Failure failure) throw new Failure(failure.reason);
+            throw new Failure(Reason.UNAVAILABLE);
         }
     }
 
-    private byte[] download(HttpRequest request) {
-        var future = http.sendAsync(request, HttpResponse.BodyHandlers.limiting(
-                HttpResponse.BodyHandlers.ofByteArray(), MAX_DOCUMENT_BYTES));
+    /** 같은 출처를 동시에 확인하는 요청은 진행 중인 다운로드만 공유한다. */
+    private void startDownload(String code, HttpRequest request, CompletableFuture<byte[]> result) {
+        if (!requests.tryAcquire()) {
+            downloads.remove(code, result);
+            result.completeExceptionally(new Failure(Reason.BUSY));
+            return;
+        }
+        CompletableFuture<HttpResponse<byte[]>> transport;
         try {
-            var response = future.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            if (response.statusCode() == 401 || response.statusCode() == 403) {
-                throw new Failure(Reason.AUTH_FAILED);
-            }
-            if (response.statusCode() != 200) throw new Failure(Reason.UNAVAILABLE);
-            var doc = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                    .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(response.body());
+            transport = http.sendAsync(request, HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofByteArray(), MAX_DOCUMENT_BYTES));
+        } catch (RuntimeException e) {
+            downloads.remove(code, result);
+            requests.release();
+            result.completeExceptionally(e);
+            return;
+        }
+        // 전송 Future와 제한 시간 Future를 분리해야 본문 대기 시간 초과 시 전송을 취소할 수 있다.
+        transport.copy().orTimeout(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).thenApply(this::validate)
+                .whenComplete((body, error) -> {
+                    Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+                    if (cause instanceof TimeoutException) transport.cancel(true);
+                    downloads.remove(code, result);
+                    requests.release();
+                    if (error == null) result.complete(body);
+                    else if (cause instanceof Failure failure) result.completeExceptionally(failure);
+                    else result.completeExceptionally(new Failure(
+                            cause instanceof TimeoutException || cause instanceof java.net.http.HttpTimeoutException
+                                    ? Reason.TIMEOUT : Reason.UNAVAILABLE));
+                });
+    }
+
+    private byte[] validate(HttpResponse<byte[]> response) {
+        if (response.statusCode() == 401 || response.statusCode() == 403) {
+            throw new Failure(Reason.AUTH_FAILED);
+        }
+        if (response.statusCode() != 200) throw new Failure(Reason.UNAVAILABLE);
+        try {
+            var doc = documentReader.readTree(response.body());
             var version = doc.path("openapi").stringValue("");
             if (!doc.isObject() || !version.startsWith("3.") || !doc.path("paths").isObject()) {
                 throw new Failure(Reason.INVALID_DOCUMENT);
             }
             return response.body();
-        } catch (TimeoutException e) {
-            future.cancel(true);
-            throw new Failure(Reason.TIMEOUT);
-        } catch (InterruptedException e) {
-            future.cancel(true);
-            Thread.currentThread().interrupt();
-            throw new Failure(Reason.UNAVAILABLE);
-        } catch (ExecutionException e) {
-            throw new Failure(e.getCause() instanceof java.net.http.HttpTimeoutException
-                    ? Reason.TIMEOUT : Reason.UNAVAILABLE);
         } catch (JacksonException e) {
             throw new Failure(Reason.INVALID_DOCUMENT);
         }

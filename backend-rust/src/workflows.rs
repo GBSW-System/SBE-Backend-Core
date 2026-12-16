@@ -183,7 +183,7 @@ impl WorkflowApi for Workflows {
     async fn save_calendar(&self, req: Request<CalendarSave>) -> Reply<CalendarEvent> {
         let (mut tx, user) = self.user(req.metadata(), Some(CALENDAR_MANAGE)).await?;
         let request = telemetry::request_id(req.metadata());
-        let event = calendar::save(&mut tx, None, req.into_inner()).await?;
+        let event = calendar::save(&mut tx, None, req.into_inner()).await?.event;
         audit(
             &mut tx,
             request,
@@ -200,18 +200,20 @@ impl WorkflowApi for Workflows {
     async fn save_service_calendar(&self, req: Request<CalendarSave>) -> Reply<CalendarEvent> {
         let (mut tx, service) = self.service(req.metadata()).await?;
         let request = telemetry::request_id(req.metadata());
-        let event = calendar::save(&mut tx, Some(service.service_id), req.into_inner()).await?;
-        audit(
-            &mut tx,
-            request,
-            None,
-            Some(&service),
-            "calendar.saved",
-            "calendar_event",
-            event.id,
-        )
-        .await?;
-        commit(tx, event).await
+        let saved = calendar::save(&mut tx, Some(service.service_id), req.into_inner()).await?;
+        if !saved.replayed {
+            audit(
+                &mut tx,
+                request,
+                None,
+                Some(&service),
+                "calendar.saved",
+                "calendar_event",
+                saved.event.id,
+            )
+            .await?;
+        }
+        commit(tx, saved.event).await
     }
 
     async fn list_calendar_history(

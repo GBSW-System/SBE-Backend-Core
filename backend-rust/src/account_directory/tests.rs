@@ -429,7 +429,7 @@ async fn service_permission_pages_only_include_the_requested_service(
     };
     assert_eq!(
         directory
-            .list_service_permissions(request(USER, query.clone()))
+            .list_service_permissions(request(USER, query))
             .await
             .unwrap_err()
             .code(),

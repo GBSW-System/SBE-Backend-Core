@@ -76,11 +76,13 @@ async fn calendar_uses_audience_source_versions_and_expected_revision(
         id: None,
         expected_revision: None,
         event: Some(event),
+        original_event_id: None,
     };
     let update = |id, expected_revision, event| CalendarSave {
         id: Some(id),
         expected_revision: Some(expected_revision),
         event: Some(event),
+        original_event_id: None,
     };
 
     assert_eq!(
@@ -103,6 +105,133 @@ async fn calendar_uses_audience_source_versions_and_expected_revision(
         .save_calendar(auth(71, create(entry("SCHOOL", None, None))))
         .await?;
     assert_service_calendar_boundary(&workflows, &pool, &entry, &create, &update, &window).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn service_calendar_create_replays_original_revision_once_per_service(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let workflows = setup(&pool).await?;
+    let key = "stbe:deadline.5";
+    let input = CalendarInput {
+        title: "Submit homework".into(),
+        description: "  Bring a printout  ".into(),
+        start_at_unix_seconds: 1_800_000_000,
+        end_at_unix_seconds: 1_800_003_600,
+        audience: "CLASS".into(),
+        class_id: Some(71),
+        ..Default::default()
+    };
+    let create = |key: &str| CalendarSave {
+        original_event_id: Some(key.into()),
+        event: Some(input.clone()),
+        ..Default::default()
+    };
+    let request = || bearer("calendar-a", create(key));
+
+    let (first, second) = tokio::join!(
+        workflows.save_service_calendar(request()),
+        workflows.save_service_calendar(request())
+    );
+    let original = first?.into_inner();
+    assert_eq!(original, second?.into_inner());
+    assert_eq!(original.revision, 1);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM calendar_events WHERE source_service_id=71 AND original_event_id=$1),
+                (SELECT count(*) FROM calendar_event_revisions WHERE event_id=$2),
+                (SELECT count(*) FROM audit_logs WHERE action='calendar.saved' AND resource_id=$2::bigint::text)",
+    )
+    .bind(key)
+    .bind(original.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 1, 1));
+
+    let other = workflows
+        .save_service_calendar(bearer("calendar-b", create(key)))
+        .await?
+        .into_inner();
+    assert_ne!(original.id, other.id);
+
+    let changed = CalendarInput {
+        title: "Deadline moved".into(),
+        ..input.clone()
+    };
+    let update = CalendarSave {
+        id: Some(original.id),
+        expected_revision: Some(1),
+        event: Some(changed.clone()),
+        original_event_id: None,
+    };
+    assert_eq!(
+        workflows
+            .save_service_calendar(bearer("calendar-a", update.clone()))
+            .await?
+            .into_inner()
+            .revision,
+        2
+    );
+    assert_eq!(
+        original,
+        workflows
+            .save_service_calendar(request())
+            .await?
+            .into_inner()
+    );
+
+    let conflicting_create = CalendarSave {
+        event: Some(changed),
+        ..create(key)
+    };
+    assert_eq!(
+        workflows
+            .save_service_calendar(bearer("calendar-a", conflicting_create))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
+    for invalid_request in [
+        create("bad id"),
+        CalendarSave {
+            original_event_id: Some(key.into()),
+            ..update
+        },
+    ] {
+        assert_eq!(
+            workflows
+                .save_service_calendar(bearer("calendar-a", invalid_request))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
+    assert_eq!(
+        workflows
+            .save_calendar(auth(71, create(key)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    sqlx::query("DELETE FROM service_roster_scopes WHERE service_id=71 AND class_id=71")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        workflows
+            .save_service_calendar(request())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_logs WHERE action='calendar.saved' AND resource_id=$1::bigint::text",
+    ).bind(original.id).fetch_one(&pool).await?;
+    assert_eq!(audit_count, 2);
     Ok(())
 }
 

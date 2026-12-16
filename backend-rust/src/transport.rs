@@ -8,8 +8,13 @@ use tonic::transport::{Identity, Server, ServerTlsConfig};
 pub(crate) fn server(addr: std::net::SocketAddr) -> Result<Server> {
     let certificate = env::var_os("SBE_GRPC_TLS_CERT_FILE");
     let private_key = env::var_os("SBE_GRPC_TLS_KEY_FILE");
-    if certificate.is_none() && private_key.is_none() && !(addr.ip().is_loopback() && env::var("SBE_GRPC_TLS_ENABLED").as_deref() == Ok("false")) {
-        bail!("gRPC TLS 인증서와 키를 설정하세요. 로컬 개발에서만 명시적으로 평문을 사용할 수 있습니다.");
+    if certificate.is_none()
+        && private_key.is_none()
+        && !(addr.ip().is_loopback() && env::var("SBE_GRPC_TLS_ENABLED").as_deref() == Ok("false"))
+    {
+        bail!(
+            "gRPC TLS 인증서와 키를 설정하세요. 로컬 개발에서만 명시적으로 평문을 사용할 수 있습니다."
+        );
     }
     configure(
         certificate.as_deref().map(Path::new),

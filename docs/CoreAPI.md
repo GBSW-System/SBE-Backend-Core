@@ -23,7 +23,8 @@ Java → Rust의 기본 전송은 서버 인증 TLS입니다. `./run.sh`는 로�
 9. [개인·전체·그룹·AI 채팅](#chat)
 10. [알림함·공지](#communications)
 11. [일정·신청 및 승인](#workflows)
-12. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
+12. [서비스 확장 순서와 검증 기준](#extension-plan)
+13. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
 
 <a id="java"></a>
 
@@ -46,7 +47,7 @@ includeBuild("../SBackEnd/sbe-spring-boot-starter")
 
 ```kotlin
 // build.gradle.kts 의 dependencies 안
-implementation("com.mirukusora26.sbe:sbe-spring-boot-starter:0.1.0")
+implementation("com.mirukusora26.sbe:sbe-spring-boot-starter:0.3.0")
 ```
 
 Spring 설정에 서비스 식별 빈을 한 번 등록합니다. Starter가 이 코드로 서블릿의 전체 경로를 설정하므로 컨트롤러에는 `/schools`처럼 리소스 경로만 적습니다.
@@ -69,10 +70,13 @@ class ServiceConfig {
 | --- | --- |
 | 애플리케이션 시작 | Spring Boot `main`이 스캔하는 설정에 `SubBackend` 빈을 등록합니다. `serviceCode()`는 등록 코드, `apiPrefix()`는 공개 경로를 반환합니다. |
 | 사용자 대신 실행하는 API | 주입받은 `CoreDelegationClient.requireUser(authorization, "sample.manage")`로 요청 헤더를 검증한 뒤 업무를 실행합니다. scope는 각 핸들러에 고정합니다. 반환값은 코어가 확인한 사용자 ID(`long`)입니다. |
-| 학생 본인의 주간 시간표 | `requireTimetableWeek(authorization, monday)`가 돌려준 날짜별 학급으로 데이터를 조회합니다. 주중 반 이동이 있으면 해당 날짜의 학급을 사용합니다. |
+| 학생 전용 API | `requireStudent(authorization, requiredScope)`로 위임과 학생 계정 여부를 확인하고 반환된 사용자 ID만 사용합니다. |
+| 본인의 주간 학급 배정 | `academic.placements.self`를 승인받은 서비스는 `requireAcademicWeek(authorization, monday)`를 사용합니다. 기존 시간표 서비스의 `requireTimetableWeek`도 유지합니다. 주중 반 이동이 있으면 해당 날짜의 학급을 사용합니다. |
 | 포트 보고 | 서비스 토큰에 `ports.report`를 부여하면 Starter가 실제로 열린 포트를 자동 보고하고 기본 30초마다 갱신합니다. 보고 주기(`SBE_PORT_REPORT_INTERVAL`)는 90초보다 짧게 설정합니다. 마지막 보고 후 90초가 지나면 코어 목록에서 빠집니다. |
 
 `SBE_API_URL`에는 코어 주소, `SBE_SERVICE_ID`와 `SBE_SERVICE_TOKEN`에는 해당 서비스에 발급한 값을 넣습니다. 코어 연결에는 HTTPS와 신뢰된 인증서를 사용합니다. 격리된 로컬 개발에서만 숫자 루프백 주소와 `SBE_ALLOW_LOOPBACK_HTTP=true` 조합을 사용할 수 있습니다. 컨테이너 내부 수신 포트와 공개 포트가 다르면 `SBE_PUBLISHED_HTTP_PORT`에 외부 포트를 설정하세요. TLS 프록시의 공개 프로토콜은 `SBE_PUBLISHED_HTTP_PROTOCOL=https`로 지정합니다. [서비스 등록·실행 가이드](HowToContain.md)
+
+독립 빌드용 Starter 패키지는 SBackEnd에서 `./gradlew -p sbe-spring-boot-starter publishAllPublicationsToLocalStarterRepository`로 만들 수 있습니다. 결과는 `sbe-spring-boot-starter/build/repository`에 생성됩니다. SOJ와 SLBE는 빌드할 때 `-PsbeStarterRepository=<Maven 저장소 URL 또는 절대 경로>`를 넘기면 그 저장소에서 고정된 `0.3.0`을 가져옵니다. 이 구성에서는 SBackEnd 소스 체크아웃이 필요하지 않습니다.
 
 ### 2. 관리 기능에서 모든 페이지 읽기
 
@@ -422,13 +426,15 @@ public record AdminPermissionReader(RestClient core) {
 | `GET /service-account/roster/snapshots/{snapshotId}` | 스냅샷 명단 읽기 · 서비스 `academic.roster.read` | 쿼리 `after?: Long = 0, limit?: Integer = 50` | `200 RosterPage` |
 | `GET /service-account/roster/snapshots/{snapshotId}/changes` | 스냅샷 이후 변동 조회 · 서비스 `academic.roster.read` | 쿼리 `after: long` 필수, `limit?: Integer = 50` | `200 RosterPage` |
 | `POST /me/delegations` | 서비스 한 곳의 작업용 위임 토큰 발급 · 사용자 세션 | 본문 `{serviceId: long, scope: DelegationScope, classId?: Long}` | `200 {token: String, expiresAt: OffsetDateTime}` |
-| `POST /service-account/delegations/resolve` | 위임 대상과 현재 권한 확인 · 해당 scope의 서비스 계정 | 본문 `{token: String, scope: DelegationScope, classId?: Long, weekOf?: LocalDate}` | `200 {userId: long, serviceId: long, classId?: Long, days?: List<DayClass>}` |
+| `POST /service-account/delegations/resolve` | 위임 대상과 현재 권한 확인 · 해당 scope의 서비스 계정 | 본문 `{token: String, scope: DelegationScope, classId?: Long, weekOf?: LocalDate, requireStudent?: Boolean}` | `200 {userId: long, serviceId: long, classId?: Long, days?: List<DayClass>, isStudent?: Boolean}` |
 | `POST /service-account/delegations/roster` | 위임으로 담당 학급의 현재 재학생 명단 조회 · 서비스 `roster.delegated` | 본문 `{token: String, scope: "roster.delegated", classId: long}`. 쿼리 `after?: Long = 0, limit?: Integer = 50` | `200 RosterPage` |
 
 - `RosterPage = {entries: List<RosterEntry>, nextCursor: long, hasMore: boolean}`. `RosterEntry = {enrollmentId: long, revision: long, operation: String, studentId?: Long, academicYear?: Integer, classId?: Long, studentNumber?: Integer, status?: EnrollmentStatus}`. `operation`은 저장·갱신 `UPSERT` 또는 삭제 `REMOVE`입니다. `after`는 0 이상, `limit`은 1–100입니다.
 - 스냅샷의 최초 목록은 `after=0`에서 시작합니다. 변경 내역의 최초 `after`에는 **스냅샷 생성 응답의 `changeCursor`**를 쓰고, 이후에는 변경 내역의 `nextCursor`를 사용합니다. 승인 범위가 바뀌거나 스냅샷이 만료되어 `404 RESOURCE_NOT_FOUND`가 오면 새 스냅샷을 요청합니다. 스냅샷은 최대 5분간 유효하며 서울 자정에 만료됩니다. 변경 커서는 해당 스냅샷에서 반환한 값만 사용합니다. 시간표 예제는 코어 재확인이 90초 이상 지연되면 로컬 명단을 숨깁니다. 승인 변경의 `expectedRevision` 불일치는 `409 SCOPE_REVISION_CONFLICT`입니다.
 - `DelegationScope`는 카탈로그에서 사용자 위임이 활성화된 서비스 계정 scope입니다. 대상 서비스와 해당 scope를 가진 계정이 활성 상태여야 합니다. `roster.delegated`는 승인된 학급의 현재 담임과 양수 `classId`가 필요합니다. 다른 scope에는 `classId`를 생략합니다. 카탈로그에 사용자 권한이 연결된 경우 세션에 해당 전역 권한이 필요합니다.
-- 위임 토큰은 최대 5분이고 원래 사용자 세션이 먼저 만료되면 함께 만료됩니다. 서비스가 확인할 때도 사용자 세션, 대상 서비스, scope 및 현재 권한을 다시 검사합니다. `weekOf`는 `timetable.self`에서만 사용하며, 해당 주 월요일부터 일요일까지 `DayClass = {date: LocalDate, classId?: Long}`를 반환합니다.
+- 위임 토큰은 최대 5분이고 원래 사용자 세션이 먼저 만료되면 함께 만료됩니다. 서비스가 확인할 때도 사용자 세션, 대상 서비스, scope 및 현재 권한을 다시 검사합니다. 같은 scope를 승인받은 두 서비스도 각각 자기 서비스용 위임 토큰을 사용해야 합니다.
+- `requireStudent: true`를 요청하면 학생 계정에만 `isStudent: true`를 반환합니다. 다른 계정은 `403`이고, 이 옵션을 생략하면 기존 응답에서 계정 유형을 공개하지 않습니다. 학생 여부는 계정 유형으로 판단합니다. 재학 여부와 학급 배정은 별도로 확인합니다.
+- 본인 학급 배정은 `academic.placements.self`로 위임합니다. 기존 `timetable.self`도 같은 조회를 지원합니다. 최상위 `classId`는 서울 기준 오늘의 학급입니다. `weekOf`를 보내면 해당 주 월요일부터 일요일까지 `DayClass = {date: LocalDate, classId?: Long}` 7개를 반환하며, 미배정일에는 `classId`가 없습니다. 일반 본인 확인용 scope에 `weekOf`를 보내면 `400`입니다.
 
 코어 DB의 권한 카탈로그에 범위를 추가하면 같은 위임 API를 사용할 수 있습니다. 사용자 위임이 필요한 범위만 `delegation_enabled`를 활성화합니다. 별도 전역 사용자 권한을 요구하려면 `delegation_user_permission_id`에 해당 권한 ID를 연결합니다. 범위를 등록한 다음 서비스 계정 발급 또는 scope 변경 API로 해당 계정에 부여합니다.
 
@@ -460,7 +466,9 @@ VALUES ('service-account.sample.read', '샘플 조회 위임', true, true);
 
 코어는 관리자가 실제 명세를 가져올 때 결과와 마지막 확인 시각을 저장합니다. 시각 필드는 Unix 초이며 기록이 생기기 전에는 응답에서 생략됩니다. 조회 결과는 `UNSPECIFIED`, `OK`, `UNREACHABLE`, `AUTH_FAILED`, `TIMEOUT`, `INVALID_DOCUMENT`, `BUSY` 중 하나입니다. 현재 포트는 유효한 보고만 표시합니다. 명세를 비교할 때 Springdoc이 자동 생성한 주소를 제외하고, 실제 명세가 이전 내용과 다르면 리비전을 추가합니다. 서비스마다 최근 20개를 보관합니다.
 
-PR 검사는 코어가 생성한 명세와 `contract/openapi/sbe.json`이 일치하는지 확인하고, 코어·서브 백엔드의 기준 명세를 이전 버전과 비교합니다. 새 필수 파라미터나 속성, 응답 삭제·스키마 타입 변경을 감지합니다. 서브 백엔드 API가 바뀌면 새 OpenAPI JSON을 내보낸 뒤 `python3 scripts/export_openapi_snapshot.py downloaded-openapi.json contract/openapi/<code>.json`으로 기준 명세를 갱신합니다.
+각 저장소의 PR에서 실행 파일로 OpenAPI를 생성해 저장된 명세와 일치하는지 확인하고 이전 버전과 비교합니다. 새 필수 파라미터·속성, 응답 삭제, 스키마 타입 변경 등을 검사합니다. 코어는 `contract/openapi/sbe.json`과 기존 서비스 명세의 호환성을 확인합니다. 신규 서브 백엔드의 빌드와 명세 검증은 해당 서비스 저장소에서 수행합니다.
+
+SOJ·SLBE의 명세는 각 저장소의 `contract/openapi/<code>.json`에서 관리합니다. 로컬 PostgreSQL의 전용 테스트 DB(`soj_test` 또는 `slbe_test`)로 `SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:<port>/<code>_test`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`를 설정합니다. 각 서비스 루트에서 `./gradlew bootJar` 후 `python3 ci/check_openapi.py --write`로 갱신하고 `python3 ci/check_openapi.py --base "$(git rev-parse HEAD)"`로 비교합니다. 이 검사는 별도 임시 디렉터리에서 일회용 문서 토큰으로 실행합니다.
 
 코어의 `.env`에 서비스 코드별 주소와 토큰을 설정합니다. 아래 `example`을 등록할 서비스 코드로 바꾸고 서비스마다 두 줄을 추가합니다. 기존 개별 서비스 환경 설정도 이 키로 옮기세요.
 
@@ -550,6 +558,7 @@ IP는 코어가 실행되는 기기의 실제 사설 IPv4로 바꿉니다. 그 I
 
 - **감사 쿼리** — `beforeId?: Long`, `actorUserId?: Long`, `targetUserId?: Long`, `serviceId?: Long`, `requestId?: String`(UUID), `from?: Long`, `until?: Long`. 시각 범위는 `from ≤ occurredAt < until`. 양쪽을 지정하면 `from < until`이어야 한다.
 - **감사기록** — `{id: long, actorType: String, actorUserId: Long ∪ null, serviceId: Long ∪ null, action: String, result: String, resourceType: String ∪ null, resourceId: String ∪ null, requestId: String ∪ null, occurredAt: long, actorServiceAccountId?: Long, targetServiceAccountId?: Long, permissionId?: Long, previousStatus?: String, newStatus?: String, revision?: Long}`. `result`는 `SUCCESS`, `FAILURE`, `DENIED` 중 하나다.
+- 학급 명단·본인 배정 위임은 발급·사용 시점에 개인정보 접근으로 분류합니다. 일반 감사에서는 `resourceId`를 가립니다. 서비스의 권한을 회수해도 과거 기록의 분류와 마스킹은 유지합니다.
 - **운영지표** — `{waitingJobs: long, runningJobs: long, deadLetterJobs: long, waitingEvents: long, deadLetterEvents: long, oldestReadyJobAgeSeconds: long, poolSize: long, idleConnections: long}`.
 - 버전 불일치는 `409 REVISION_CONFLICT`. 순환 의존, 닫혔거나 겹치는 점검 구간, 기존 설정과 새 스키마의 충돌 등은 `409 OPERATION_PRECONDITION_FAILED`다. 계정 scope 교체와 토큰 교체에는 활성 서비스와 활성 계정이 필요하다.
 
@@ -588,6 +597,8 @@ IP는 코어가 실행되는 기기의 실제 사설 IPv4로 바꿉니다. 그 I
 - 서비스별 활성 예약은 256건, 최근 24시간 신규 예약은 1,024건까지 가능합니다. 종료된 예약과 멱등 키는 30일간 보관합니다. 실행 가능한 예약과 학사 이벤트가 함께 있으면 두 종류를 번갈아 전달합니다.
 - **전달 payload** — `academic.student.class_changed` v1은 `{student_id: long, academic_year: int, previous_class_id: Long ∪ null, class_id: long, revision: long}`, `service.task` v1은 `{taskKey: String}`이다. 현재 승인된 학급 ID만 전달하며 승인 범위를 떠난 학생은 v2에서 `class_id=null`과 마지막 `revision`으로 배정을 해제한다. 양쪽 모두 범위 밖이면 전달하지 않는다. 재전달 시 같은 `eventId`를 유지한다.
 - 구독 시작을 비활성 서비스에 요청하면 `409 SERVICE_INACTIVE`다. 같은 멱등 키로 예약 내용을 바꾸거나, 만료·교체된 리스를 제출하면 `409 JOB_CONFLICT`다. 소속 서비스에서 찾을 수 없는 단건 작업은 `404 JOB_OR_SERVICE_NOT_FOUND`다.
+
+Java에서 서비스 토큰을 설정하면 Starter의 `CoreJobsClient`를 주입받을 수 있습니다. `schedule`에는 같은 작업을 재시도할 때 동일한 멱등 키를 사용합니다. `claim`으로 받은 작업은 실제 처리가 끝난 뒤 `ack`하고, 처리가 실패하면 `nack`합니다. 같은 작업이 다시 전달될 수 있으므로 실제 처리도 작업 ID 또는 이벤트 ID 기준으로 중복을 방지합니다.
 
 <a id="chat"></a>
 
@@ -675,6 +686,8 @@ Java 게이트웨이가 실행되는 SBackEnd 루트의 `.env`에 `SBE_AI_CHAT_E
 
 ## 알림함과 공지
 
+`GET /api/sbe/student/index.html`에서 학교 계정으로 로그인하면 알림함, 확인할 공지, 다가오는 일정·신청 마감, 내 신청 상태를 볼 수 있습니다.
+
 알림 등록은 서비스 계정 Bearer 토큰으로 호출합니다. 발신 서비스는 코어가 토큰에서 확인합니다. 서버가 등록한 알림 유형과 수신 범위를 검사하며, 사용자의 알림 수신 설정도 따릅니다. 서비스별로 같은 멱등 키와 같은 내용을 재전송하면 기존 알림 ID를 반환합니다. 알림함은 본인 세션으로 읽고 수정합니다.
 
 | 메서드·경로 | 입력 | 응답 |
@@ -716,6 +729,12 @@ Java 게이트웨이가 실행되는 SBackEnd 루트의 `.env`에 `SBE_AI_CHAT_E
 
 일정 입력은 `{title: String, description?: String, startAtUnixSeconds: long, endAtUnixSeconds: long, audience: String, classId?: long, userId?: long, cancelled?: boolean}`입니다. `audience`에 따라 `SCHOOL`은 대상 ID를 생략하고 `CLASS`는 `classId`, `USER`는 `userId`를 넣습니다. 수정에는 `expectedRevision: long`을 전달합니다. 목록의 조회 기간은 최대 366일이며 다음 페이지는 `beforeId`로 조회합니다.
 
+서비스 일정 생성에는 선택 필드 `originalEventId: String`을 추가할 수 있습니다. 첫 글자는 영문자 또는 숫자이며, 이후에는 점·밑줄·콜론·하이픈도 쓸 수 있고 전체 128자까지 허용됩니다. 같은 서비스가 같은 원본 ID와 내용으로 다시 요청하면 최초 `201` 응답을 반환합니다. 같은 ID를 다른 내용으로 생성하면 `409 CALENDAR_ORIGINAL_EVENT_CONFLICT`입니다. 이미 생성한 일정은 코어의 일정 ID와 현재 리비전으로 수정합니다.
+
+Java 서브 백엔드는 Starter의 `CoreCalendarClient`에서 `create`, `update`, `list`, `revisions`를 호출할 수 있습니다. 별도 서비스로 연동하려면 `calendar-example`을 코어에 등록하고 서비스 계정에 `calendar.write`를 부여한 뒤 [학급 승인 API](#bridge)로 대상 학급을 승인합니다. [Java 일정 연동 예제](../examples/calendar-service/src/main/java/example/CalendarExample.java)
+
+예제는 SBackEnd에서 `./gradlew -p examples/calendar-service bootJar`로 빌드합니다. 먼저 위의 Starter 저장소를 생성하거나 `-PsbeStarterRepository`를 넘기세요. 서비스 연결 환경 변수를 설정한 상태에서 `java -jar examples/calendar-service/build/libs/calendar-service-example.jar <원본 ID> <학급 ID> <시작 Unix 초> <종료 Unix 초> <제목>`을 실행하면 등록된 일정 ID와 리비전이 출력됩니다.
+
 | 메서드·경로 | 기능 |
 | --- | --- |
 | `GET /application-workflows`, `POST /application-workflows/{id}/applications` | 신청 가능한 유형 조회, 본인 신청 접수 `{statement: String}` |
@@ -725,6 +744,25 @@ Java 게이트웨이가 실행되는 SBackEnd 루트의 `.env`에 `SBE_AI_CHAT_E
 | `GET /admin/application-workflows/assigned`, `GET /admin/application-workflows/{id}/applications`, `PUT /admin/applications/{id}/decision`, `GET /admin/applications/{id}/history` | `core.applications.review` 권한이 있는 담당 검토자가 목록·승인·반려·이력을 처리 |
 
 신청 유형 입력은 `{code: String, title: String, description?: String, classId?: long, opensAtUnixSeconds: long, closesAtUnixSeconds: long, active?: boolean, reviewerIds: long[]}`이며 수정에는 `expectedRevision: long`이 필요합니다. 승인·반려 입력은 `{expectedRevision: long, decision: String, reason?: String}`이며 `decision`은 `APPROVED` 또는 `REJECTED`입니다. 신청은 제출 당시 유형 리비전을 기록합니다. 상태 변경은 현재 리비전으로 충돌을 검사하고 이력을 남깁니다. [내부 gRPC 계약](../contract/proto/workflows.proto)
+
+<a id="extension-plan"></a>
+
+## 서비스 확장 순서와 검증 기준
+
+코어는 계정·권한·위임·학적·알림·일정·작업·운영 API를 관리합니다. 새 서비스는 [서비스 등록](HowToContain.md), 관리자의 권한·대상 승인, 자체 배포를 거쳐 공용 API를 사용합니다. 업무 데이터와 마이그레이션은 각 서비스가 관리합니다. 교시 편성은 시간표 서비스가 맡고, [학생 홈](#communications)은 기존 API를 조합합니다.
+
+아래는 단계별 완료 기준입니다. 실제 배포와 운영 데이터 검증은 별도로 기록합니다.
+
+| 순서 | 구현과 확인 방법 |
+| --- | --- |
+| 1. 독립 빌드·CI | 코어는 Rust `fmt`·`clippy`·`test`와 Java·Starter 테스트를 실행합니다. 고정 버전 Starter를 변경 이력과 함께 배포합니다. SOJ·SLBE는 각 저장소의 Gradle과 격리 PostgreSQL로 테스트합니다. 각 PR에서 해당 서비스의 OpenAPI를 생성해 호환성과 의존성을 검사합니다. |
+| 2. 공용 계약 | 두 서비스가 [위임·학적 조회](#bridge)를 사용하고, 토큰을 바꾸거나 권한을 회수하면 접근이 거부되는지 확인합니다. 기존 시간표 응답과 [감사 마스킹](#audit)을 대조합니다. 실제 HTTP → gRPC → PostgreSQL 경로에서 로그인·세션 및 일괄 배정 실패 시 일부 변경만 남지 않는지 확인합니다. |
+| 3. 배포·복구 | 앱 이미지와 전체 Compose, 예제 환경 변수, 이식 가능한 JDK 탐색과 첫 로그인·서비스 등록 절차를 새 환경에서 검증합니다. 헬스·지표·로그와 백업 복원을 확인합니다. SOJ는 제출 제한을 적용하고 실제 DMOJ 워커로 제출부터 판정 조회까지 실행한 뒤, 재시도해도 제출자에게만 [알림](#communications) 한 건이 도착하는지 확인합니다. |
+| 4. 서비스별 확장 | 코어는 MFA·감사 내보내기·알림 전달 채널을 추가합니다. SLBE는 기존 NEIS 연동을 바탕으로 학교 검색·알레르기 필터·급식 알림을 검증합니다. SOJ는 태그·난이도·통계·대회·점수판·체커를 관리하며 추천은 대회와 독립적으로 진행합니다. |
+
+**SOJ 추천 검증** — `GET /api/soj/problems/recommendations?limit=10`은 SOJ가 `oj.self` 위임으로 학생 본인을 확인하고, 열람 가능한 게시 문제 중 아직 맞히지 못한 문제를 고릅니다. SOJ가 로지스틱 회귀 모델을 학습·배포합니다. 문제 난이도·태그와 당시 본인의 풀이 이력으로 첫 시도 정답 확률을 추정하고 목표 구간에 가까운 후보를 우선합니다. 제출 소스나 다른 학생의 이력은 특징과 응답에서 제외합니다.
+
+모델과 난이도·태그 기반 기본 추천을 같은 시간순 평가 구간에서 비교합니다. 미래 판정이 섞이지 않는지, 확률 구간별 실제 정답률과 추천 순위가 어떤지 확인합니다. 이력 부족·모델 로드 실패 시 기본 추천으로 전환하고 응답에서 추천 방식과 모델 적용 여부를 구분합니다. 합성 데이터만 사용했다면 실데이터 성능은 미검증으로 표시합니다.
 
 <a id="grpc"></a>
 
@@ -1029,7 +1067,7 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | <a id="pb-sbe-bridge-v1-delegationrequest"></a>`DelegationRequest` | `service_id: int64`, `scope: string`, `class_id?: int64` |
 | <a id="pb-sbe-bridge-v1-delegation"></a>`Delegation` | `token: string`, `expires_at: string` |
 | <a id="pb-sbe-bridge-v1-resolverequest"></a>`ResolveRequest` | `token: string`, `scope: string`, `class_id?: int64`, `after: int64`, `limit: int32`, `week_of?: string` |
-| <a id="pb-sbe-bridge-v1-subject"></a>`Subject` | `user_id: int64`, `service_id: int64`, `class_id?: int64`, `days: DayClass[]` |
+| <a id="pb-sbe-bridge-v1-subject"></a>`Subject` | `user_id: int64`, `service_id: int64`, `class_id?: int64`, `days: DayClass[]`, `is_student?: bool` |
 | <a id="pb-sbe-bridge-v1-scopelistrequest"></a>`ScopeListRequest` | `service_id: int64`, `after_class_id: int64` |
 | <a id="pb-sbe-bridge-v1-scopelist"></a>`ScopeList` | `revision: int64`, `class_ids: int64[]`, `has_more: bool` |
 | <a id="pb-sbe-bridge-v1-dayclass"></a>`DayClass` | `date: string`, `class_id?: int64` |

@@ -9,8 +9,8 @@ use crate::{
     telemetry,
 };
 use bridge_rpc_impl::SchoolBridge as BridgeApi;
-use time::OffsetDateTime;
 use sqlx::{PgConnection, Postgres, Transaction};
+use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 

@@ -45,12 +45,12 @@ pub(super) async fn hash_password(
     password(&new)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if let Some((current, hash)) = current {
-            if !verify(current.as_bytes(), &hash) {
-                return Err(Status::unauthenticated(
-                    "기존 비밀번호가 올바르지 않습니다.",
-                ));
-            }
+        if let Some((current, hash)) = current
+            && !verify(current.as_bytes(), &hash)
+        {
+            return Err(Status::unauthenticated(
+                "기존 비밀번호가 올바르지 않습니다.",
+            ));
         }
         let salt = SaltString::encode_b64(&*random::<16>()?)
             .map_err(|_| Status::internal("인증 처리 실패"))?;
@@ -105,7 +105,7 @@ pub(super) async fn issue_ticket(
             ));
         }
     };
-    let token = URL_SAFE_NO_PAD.encode(&*random::<32>()?);
+    let token = URL_SAFE_NO_PAD.encode(random::<32>()?.as_slice());
     let hash = Sha256::digest(token.as_bytes());
     let (expires_at,ticket_id):(i64,Uuid)=sqlx::query_as("INSERT INTO account_tickets(user_id,purpose,login_id,token_hash,expires_at,issued_by)
         VALUES($1,$2,$3,$4,statement_timestamp()+interval '15 minutes',$5) ON CONFLICT(user_id) DO UPDATE SET

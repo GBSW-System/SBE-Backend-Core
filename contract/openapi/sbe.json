@@ -260,6 +260,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "originalEventId": {
+            "description": "서비스 일정 생성 요청의 재시도에 사용하는 원본 일정 ID",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
           "startAtUnixSeconds": {
             "format": "int64",
             "type": "integer"
@@ -1034,6 +1041,9 @@
       "ResolutionBody": {
         "properties": {
           "classId": {
+            "$ref": "#/components/schemas/JsonNode"
+          },
+          "requireStudent": {
             "$ref": "#/components/schemas/JsonNode"
           },
           "scope": {

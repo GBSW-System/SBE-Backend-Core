@@ -114,7 +114,9 @@ pub(super) async fn start(db: &mut PgConnection, service: i64) -> Result<(Snapsh
         Snapshot {
             snapshot_id: id.to_string(),
             change_cursor: 1,
-            expires_at: expires.format(&time::format_description::well_known::Rfc3339).map_err(|_| Status::internal("만료 시간 형식 오류"))?,
+            expires_at: expires
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|_| Status::internal("만료 시간 형식 오류"))?,
         },
         created,
     ))
@@ -219,7 +221,7 @@ pub(super) async fn read(
         .fetch_all(&mut *db)
         .await
         .map_err(db_error)?;
-    if let Some(last) = rows.iter().take(n as usize).last() {
+    if let Some(last) = rows.iter().take(n as usize).next_back() {
         sqlx::query("INSERT INTO roster_change_cursors(snapshot_id,position,watermark) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(id).bind(last.cursor_value).bind(last.private_cursor).execute(db).await.map_err(db_error)?;
     }

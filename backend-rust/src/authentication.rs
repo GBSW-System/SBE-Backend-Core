@@ -184,7 +184,7 @@ async fn issue_session(conn: &mut PgConnection, user_id: i64) -> Result<LoginRes
     SysRng
         .try_fill_bytes(&mut *bytes)
         .map_err(|_| LoginError::Internal)?;
-    let access_token = URL_SAFE_NO_PAD.encode(&*bytes);
+    let access_token = URL_SAFE_NO_PAD.encode(bytes.as_slice());
     let digest = Sha256::digest(access_token.as_bytes());
     // 같은 사용자 행을 잠근 상태에서 이전 세션을 정리하고 활성 세션은 열 개까지 유지한다.
     sqlx::query(

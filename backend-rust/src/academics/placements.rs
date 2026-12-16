@@ -5,9 +5,9 @@ use crate::rpc::academics::{
     ListPlacementsRequest, PlacementPage, PlacementRecord, PlacementResult,
     SetEnrollmentStatusRequest, SetPlacementRequest,
 };
-use time::{Date, OffsetDateTime};
 use serde_json::json;
 use sqlx::PgConnection;
+use time::{Date, OffsetDateTime};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -282,16 +282,21 @@ pub(super) async fn page(
     let placements = history
         .into_iter()
         .take(20)
-        .map(|row| Ok(PlacementRecord {
-            corrects_revision: row.corrects_revision,
-            revision: row.revision,
-            class_id: row.class_id,
-            student_number: row.student_number,
-            effective_date: row.effective_date.map(|d| d.to_string()),
-            recorded_at: row.recorded_at.format(&time::format_description::well_known::Rfc3339).map_err(|_| Status::internal("학적 기록 시간 형식 오류"))?,
-            status: row.status,
-        }))
-        .collect::<Result<Vec<_>,Status>>()?;
+        .map(|row| {
+            Ok(PlacementRecord {
+                corrects_revision: row.corrects_revision,
+                revision: row.revision,
+                class_id: row.class_id,
+                student_number: row.student_number,
+                effective_date: row.effective_date.map(|d| d.to_string()),
+                recorded_at: row
+                    .recorded_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(|_| Status::internal("학적 기록 시간 형식 오류"))?,
+                status: row.status,
+            })
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
     Ok(PlacementPage {
         placements,
         next_before_revision,

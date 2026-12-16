@@ -1,7 +1,6 @@
 package com.mirukusora26.sbe.starter;
 
 import java.util.Optional;
-import java.util.regex.Pattern;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -17,7 +16,6 @@ public final class CoreAiClient {
     public static final String REQUEST_ID_HEADER = "X-Request-ID";
     private static final String SCOPE_HEADER = "X-SBE-Delegation-Scope";
     private static final String DELEGATION_HEADER = "X-SBE-Delegation-Token";
-    private static final Pattern BEARER = Pattern.compile("Bearer sbe_dlg_[A-Za-z0-9_-]{43}");
 
     private final Optional<CoreApiClient> core;
 
@@ -65,7 +63,7 @@ public final class CoreAiClient {
     }
 
     private CoreApiClient connection(String authorization) {
-        if (authorization == null || !BEARER.matcher(authorization).matches()) {
+        if (!CoreDelegationClient.isDelegationBearer(authorization)) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "사용자 위임 토큰이 필요합니다.");
         }
         return core.orElseThrow(() -> new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,

@@ -7,8 +7,8 @@ use crate::rpc::security::{
     access_administration_server::AccessAdministration,
 };
 use crate::{security_support::bearer_hash, telemetry};
-use time::OffsetDateTime;
 use sqlx::{PgConnection, Postgres, Row, Transaction};
+use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -144,8 +144,11 @@ impl AccessAdminHandler {
 
         let expires_at = expires_at_unix_seconds
             .map(|value| {
-                OffsetDateTime::from_unix_timestamp(value).ok()
-                    .filter(|date| granting && *date > OffsetDateTime::now_utc() && value <= 253402300799)
+                OffsetDateTime::from_unix_timestamp(value)
+                    .ok()
+                    .filter(|date| {
+                        granting && *date > OffsetDateTime::now_utc() && value <= 253402300799
+                    })
                     .ok_or_else(|| {
                         Status::invalid_argument(
                             "만료 시각은 미래여야 하며 권한 부여 시에만 설정할 수 있습니다.",

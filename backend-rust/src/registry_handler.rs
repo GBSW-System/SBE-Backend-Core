@@ -1,9 +1,15 @@
 //! 서비스 설정의 현재 값과 변경 이력을 제공하는 gRPC 핸들러. 읽기·쓰기 권한을 구분하고 DB의 리비전 충돌을 호출자에게 전달한다.
 
-use crate::database::{ConfigRestoreError, ConfigUpdateError};
 use crate::database::ConfigurationAction;
+use crate::database::{ConfigRestoreError, ConfigUpdateError};
 use crate::database::{Database, ReadQuery, ReadResult};
-use crate::rpc::registry::{RestoreServiceConfigurationRequest, GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest, GetServiceConfigurationResponse, ListServiceConfigurationRevisionsRequest, ListServiceConfigurationRevisionsResponse, RestoreServiceConfigurationResponse};
+use crate::rpc::registry::service_registry_server::ServiceRegistry;
+use crate::rpc::registry::{
+    GetServiceConfigurationAtRevisionRequest, GetServiceConfigurationRequest,
+    GetServiceConfigurationResponse, ListServiceConfigurationRevisionsRequest,
+    ListServiceConfigurationRevisionsResponse, RestoreServiceConfigurationRequest,
+    RestoreServiceConfigurationResponse,
+};
 use crate::rpc::registry::{
     UpdateServiceConfigurationRequest, UpdateServiceConfigurationResponse,
     update_service_configuration_request::Change,
@@ -12,7 +18,6 @@ use crate::school_services::db_error;
 use sqlx::{Postgres, Transaction};
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
-use crate::rpc::registry::service_registry_server::ServiceRegistry;
 
 /// 서비스 설정 RPC가 공유 DB 풀을 통해 권한, 현재 설정 및 이력에 접근하게 한다.
 pub struct RegistryHandler {
@@ -39,13 +44,14 @@ impl RegistryHandler {
 
         // 현재 설정과 이력 모두 해당 서비스의 읽기 권한이 필요하다.
         // 권한을 먼저 확인해야 다른 서비스의 이력 존재 여부도 노출되지 않는다.
-        let (mut tx, _) = self.require_configuration_access(
-            metadata,
-            service_id,
-            ConfigurationAction::Read,
-            request_id,
-        )
-        .await?;
+        let (mut tx, _) = self
+            .require_configuration_access(
+                metadata,
+                service_id,
+                ConfigurationAction::Read,
+                request_id,
+            )
+            .await?;
 
         // 조회할 테이블과, 결과가 없을 때 돌려줄 메시지를 함께 고른다.
         let (query, missing) = match revision {
@@ -113,19 +119,20 @@ impl RegistryHandler {
         let mut tx = self.db.pool().begin().await.map_err(db_error)?;
         // 권한 변경과 세션 폐기는 이 트랜잭션이 끝날 때까지 기다린다.
         crate::security_support::global_actor(&mut tx, &token_hash, "").await?;
-        let (user_id, allowed) = Database::configuration_access_on(&mut tx, &token_hash, service_id, action)
-            .await
-            .map_err(|e| {
-                // DB 장애는 서버에 기록한다. 사용자 토큰은 로그에 넣지 않는다.
-                crate::telemetry::log_db_error(
-                    "configuration.access",
-                    Some(service_id),
-                    Some(request_id),
-                    &e,
-                );
-                Status::internal("서비스 설정 권한을 확인할 수 없습니다.")
-            })?
-            .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
+        let (user_id, allowed) =
+            Database::configuration_access_on(&mut tx, &token_hash, service_id, action)
+                .await
+                .map_err(|e| {
+                    // DB 장애는 서버에 기록한다. 사용자 토큰은 로그에 넣지 않는다.
+                    crate::telemetry::log_db_error(
+                        "configuration.access",
+                        Some(service_id),
+                        Some(request_id),
+                        &e,
+                    );
+                    Status::internal("서비스 설정 권한을 확인할 수 없습니다.")
+                })?
+                .ok_or_else(|| Status::unauthenticated("유효한 세션이 아닙니다."))?;
 
         if !allowed {
             return Err(Status::permission_denied(
@@ -169,30 +176,37 @@ impl ServiceRegistry for RegistryHandler {
         let input = request.get_ref();
 
         // 리비전 번호 목록도 해당 서비스의 설정 읽기 권한이 필요하다.
-        let (mut tx, _) = self.require_configuration_access(
-            request.metadata(),
-            input.service_id,
-            ConfigurationAction::Read,
-            req_id,
-        )
-        .await?;
+        let (mut tx, _) = self
+            .require_configuration_access(
+                request.metadata(),
+                input.service_id,
+                ConfigurationAction::Read,
+                req_id,
+            )
+            .await?;
 
         // 첫 페이지(None)는 허용하고, 직접 보낸 0과 음수는 거절한다.
         if input.before_revision.is_some_and(|rev| rev <= 0) {
-            return Err(Status::invalid_argument("before_revision은 1 이상이어야 합니디."));
+            return Err(Status::invalid_argument(
+                "before_revision은 1 이상이어야 합니디.",
+            ));
         }
 
-        let page = Database::list_configuration_revisions_on(&mut tx, input.service_id, input.before_revision)
-            .await
-            .map_err(|e| {
-                crate::telemetry::log_db_error(
-                    "configuration.list_revision",
-                    Some(input.service_id),
-                    Some(req_id),
-                    &e,
-                );
-                Status::internal("서비스 설정 리비전 목록을 조회할 수 없습니다.")
-            })?;
+        let page = Database::list_configuration_revisions_on(
+            &mut tx,
+            input.service_id,
+            input.before_revision,
+        )
+        .await
+        .map_err(|e| {
+            crate::telemetry::log_db_error(
+                "configuration.list_revision",
+                Some(input.service_id),
+                Some(req_id),
+                &e,
+            );
+            Status::internal("서비스 설정 리비전 목록을 조회할 수 없습니다.")
+        })?;
 
         // 빈 페이지도 정상 응답이다, DB에서 계산한 다음 커서를 그대로 전달한다.
         tx.commit().await.map_err(db_error)?;
@@ -223,42 +237,61 @@ impl ServiceRegistry for RegistryHandler {
             )
             .await?;
 
-        let expected = input.expected_revision
-            .filter(|r| *r >= 0)
-            .ok_or_else(|| {
-                Status::invalid_argument("expected_revision은 필수이며 0 이상이어야 합니다.")
-            })?;
+        let expected = input.expected_revision.filter(|r| *r >= 0).ok_or_else(|| {
+            Status::invalid_argument("expected_revision은 필수이며 0 이상이어야 합니다.")
+        })?;
 
         if input.source_revision <= 0 {
-            return Err(Status::invalid_argument("source_revision은 1 이상이어야 합니다."));
+            return Err(Status::invalid_argument(
+                "source_revision은 1 이상이어야 합니다.",
+            ));
         }
 
-        let revision = Database::restore_service_configuration_on(&mut tx, service_id, expected, input.source_revision, actor)
-            .await
-            .map_err(|e| match e {
-                ConfigRestoreError::ServiceNotFound(_) => {
-                    Status::not_found("서비스를 찾을 수 없습니다.")
-                }
+        let revision = Database::restore_service_configuration_on(
+            &mut tx,
+            service_id,
+            expected,
+            input.source_revision,
+            actor,
+        )
+        .await
+        .map_err(|e| match e {
+            ConfigRestoreError::ServiceNotFound(_) => {
+                Status::not_found("서비스를 찾을 수 없습니다.")
+            }
 
-                ConfigRestoreError::SourceRevisionNotFound { .. } => {
-                    Status::not_found("복원할 원본 리비전을 찾을 수 없습니다.")
-                }
+            ConfigRestoreError::SourceRevisionNotFound { .. } => {
+                Status::not_found("복원할 원본 리비전을 찾을 수 없습니다.")
+            }
 
-                ConfigRestoreError::RevisionConflict { expected, current } => {
-                    Status::aborted(format!("요청 리비전 {expected}, 현재 리비전 {current}"))
-                }
+            ConfigRestoreError::RevisionConflict { expected, current } => {
+                Status::aborted(format!("요청 리비전 {expected}, 현재 리비전 {current}"))
+            }
 
-                ConfigRestoreError::Database(err) if err.as_database_error().and_then(|e| e.constraint()) == Some("configuration_history_quota") => Status::resource_exhausted("서비스의 설정 이력 저장 한도에 도달했습니다."),
-                ConfigRestoreError::Database(err) if err.as_database_error().and_then(|error| error.constraint()) == Some("chk_service_config_schema") => Status::invalid_argument("서비스 설정 스키마와 일치하지 않습니다."),
-                ConfigRestoreError::Database(err) => {
-                    // DB 오류는 같은 요청 ID로 서버 로그에서 추적할 수 있다.
-                    crate::telemetry::log_db_error(
-                        "configuration.restore", Some(service_id), Some(req_id), &err,
-                    );
+            ConfigRestoreError::Database(err)
+                if err.as_database_error().and_then(|e| e.constraint())
+                    == Some("configuration_history_quota") =>
+            {
+                Status::resource_exhausted("서비스의 설정 이력 저장 한도에 도달했습니다.")
+            }
+            ConfigRestoreError::Database(err)
+                if err.as_database_error().and_then(|error| error.constraint())
+                    == Some("chk_service_config_schema") =>
+            {
+                Status::invalid_argument("서비스 설정 스키마와 일치하지 않습니다.")
+            }
+            ConfigRestoreError::Database(err) => {
+                // DB 오류는 같은 요청 ID로 서버 로그에서 추적할 수 있다.
+                crate::telemetry::log_db_error(
+                    "configuration.restore",
+                    Some(service_id),
+                    Some(req_id),
+                    &err,
+                );
 
-                    Status::internal("서비스 설정을 복원할 수 없습니다.")
-                }
-            })?;
+                Status::internal("서비스 설정을 복원할 수 없습니다.")
+            }
+        })?;
 
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(RestoreServiceConfigurationResponse {
@@ -305,7 +338,9 @@ impl ServiceRegistry for RegistryHandler {
         // proto의 oneof가 Rust에서는 Option<Change>로 생성된다.
         let configuration: Option<serde_json::Value> = match input.change {
             Some(Change::ConfigurationJson(json)) => {
-                if json.len() > 65_536 { return Err(Status::resource_exhausted("설정은 64 KiB 이하여야 합니다.")); }
+                if json.len() > 65_536 {
+                    return Err(Status::resource_exhausted("설정은 64 KiB 이하여야 합니다."));
+                }
                 let value = serde_json::from_str(&json).map_err(|_| {
                     Status::invalid_argument("configuration_json의 JSON 형식이 잘못되었습니다.")
                 })?;
@@ -321,32 +356,40 @@ impl ServiceRegistry for RegistryHandler {
         };
 
         let new_revision = Database::update_service_configuration_on(
-                &mut tx,
-                service_id,
-                excepted_revision,
-                configuration.as_ref(), // Option<Value>를 Option<&Value>로 빌려온다.
-                user_id,                // 검증된 세션에서 얻은 변경자 ID
-            )
-            .await
-            .map_err(|e| match e {
-                ConfigUpdateError::NotFound(_) => Status::not_found("서비스를 찾을 수 없습니다."),
-                ConfigUpdateError::RevisionConflict { expected, current } => {
-                    Status::aborted(format!(
-                        "설정이 이미 변경되었습니다. 요청 리비전 {expected}, 현재 리비전 {current}"
-                    ))
-                }
-                ConfigUpdateError::Database(e) if e.as_database_error().and_then(|e| e.constraint()) == Some("configuration_history_quota") => Status::resource_exhausted("서비스의 설정 이력 저장 한도에 도달했습니다."),
-                ConfigUpdateError::Database(e) if e.as_database_error().and_then(|error| error.constraint()) == Some("chk_service_config_schema") => Status::invalid_argument("서비스 설정 스키마와 일치하지 않습니다."),
-                ConfigUpdateError::Database(e) => {
-                    crate::telemetry::log_db_error(
-                        "configuration.write",
-                        Some(service_id),
-                        Some(request_id),
-                        &e,
-                    );
-                    Status::internal("서비스 설정을 저장할 수 없습니다.")
-                }
-            })?;
+            &mut tx,
+            service_id,
+            excepted_revision,
+            configuration.as_ref(), // Option<Value>를 Option<&Value>로 빌려온다.
+            user_id,                // 검증된 세션에서 얻은 변경자 ID
+        )
+        .await
+        .map_err(|e| match e {
+            ConfigUpdateError::NotFound(_) => Status::not_found("서비스를 찾을 수 없습니다."),
+            ConfigUpdateError::RevisionConflict { expected, current } => Status::aborted(format!(
+                "설정이 이미 변경되었습니다. 요청 리비전 {expected}, 현재 리비전 {current}"
+            )),
+            ConfigUpdateError::Database(e)
+                if e.as_database_error().and_then(|e| e.constraint())
+                    == Some("configuration_history_quota") =>
+            {
+                Status::resource_exhausted("서비스의 설정 이력 저장 한도에 도달했습니다.")
+            }
+            ConfigUpdateError::Database(e)
+                if e.as_database_error().and_then(|error| error.constraint())
+                    == Some("chk_service_config_schema") =>
+            {
+                Status::invalid_argument("서비스 설정 스키마와 일치하지 않습니다.")
+            }
+            ConfigUpdateError::Database(e) => {
+                crate::telemetry::log_db_error(
+                    "configuration.write",
+                    Some(service_id),
+                    Some(request_id),
+                    &e,
+                );
+                Status::internal("서비스 설정을 저장할 수 없습니다.")
+            }
+        })?;
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(UpdateServiceConfigurationResponse {
             configuration_revision: new_revision,

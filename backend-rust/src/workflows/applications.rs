@@ -252,10 +252,10 @@ pub(super) async fn submit(
         "SELECT revision,class_id,active AND opens_at<=statement_timestamp() AND closes_at>statement_timestamp()
          FROM application_workflows WHERE id=$1 FOR SHARE",
     ).bind(workflow_id).fetch_optional(&mut *db).await.map_err(db_error)?.ok_or_else(missing)?;
-    if let Some(class_id) = class {
-        if class_for_user(db, user).await? != Some(class_id) {
-            return Err(missing());
-        }
+    if let Some(class_id) = class
+        && class_for_user(db, user).await? != Some(class_id)
+    {
+        return Err(missing());
     }
     if !open {
         return Err(Status::failed_precondition("신청 접수 기간이 아닙니다."));

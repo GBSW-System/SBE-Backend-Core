@@ -102,6 +102,7 @@ public class WebSecurityConfig {
                         .permitAll()
                         .requestMatchers(HttpMethod.GET,
                                 "/admin/access/audit",
+                                "/student/index.html", "/student/home.css", "/student/home.js",
                                 "/services/{id}/configuration",
                                 "/services/{id}/configuration/revisions",
                                 "/services/{id}/configuration/revisions/{revision}")

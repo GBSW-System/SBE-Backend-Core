@@ -128,14 +128,14 @@ async fn ai_folder_sessions_have_independent_histories_and_require_ownership(
         limit: Some(1),
     };
     assert_eq!(
-        chat.list_ai_folder_sessions(request(2, page.clone()))
+        chat.list_ai_folder_sessions(request(2, page))
             .await
             .unwrap_err()
             .code(),
         Code::NotFound,
     );
     let latest = chat
-        .list_ai_folder_sessions(request(1, page.clone()))
+        .list_ai_folder_sessions(request(1, page))
         .await?
         .into_inner();
     assert_eq!(latest.rooms, vec![second.clone()]);

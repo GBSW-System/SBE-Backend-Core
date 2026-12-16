@@ -145,22 +145,22 @@ pub(super) async fn search_audit(a: &mut Access<'_>, q: AuditQuery) -> Result<Au
         .transpose()
         .map_err(|_| invalid())?
         .map(|u| u.to_string());
-    let rows=sqlx::query("WITH visible AS (
+    // 개인정보 감사의 조회 대상과 일반 감사에서 가릴 대상을 같은 분류로 판정한다.
+    let rows=sqlx::query("WITH classified AS (
+        SELECT a.*, private_delegation OR action IN (
+            'academic.profile_read','academic.history_read','academic.placement_read','academic.roster_read',
+            'club.history_read','club.members_read','club.applications_read','event.class_claimed','roster.snapshot_reused',
+            'roster.delegated_read','roster.snapshot_created','roster.snapshot_read','roster.changes_read'
+        ) AS academic_access FROM audit_logs a
+    ), visible AS (
         SELECT id, actor_type, CASE WHEN action='auth.login' AND result<>'SUCCESS' THEN NULL ELSE actor_user_id END AS actor_user_id,
             service_id,action,result,resource_type,
-            CASE WHEN action='auth.login' AND result<>'SUCCESS' OR
-                  NOT $8 AND (action IN ('academic.profile_read','academic.history_read','academic.placement_read','academic.roster_read',
-                       'club.history_read','club.members_read','club.applications_read','event.class_claimed','roster.snapshot_reused',
-                       'roster.delegated_read','roster.snapshot_created','roster.snapshot_read','roster.changes_read')
-                       OR action IN ('delegation.used','delegation.issued') AND resource_type IN ('roster.delegated','timetable.self'))
+            CASE WHEN action='auth.login' AND result<>'SUCCESS' OR NOT $8 AND academic_access
                  THEN NULL ELSE resource_id END AS resource_id,
             request_id,created_at,actor_service_account_id,data
-        FROM audit_logs WHERE CASE WHEN $8 THEN
+        FROM classified WHERE CASE WHEN $8 THEN
               (resource_type='private_profile' AND (event_type='ACCESS' OR action='private_profile.updated'))
-              OR action IN ('academic.profile_read','academic.history_read','academic.placement_read','academic.roster_read',
-                       'club.history_read','club.members_read','club.applications_read','event.class_claimed','roster.snapshot_reused',
-                       'roster.delegated_read','roster.snapshot_created','roster.snapshot_read','roster.changes_read')
-              OR (resource_type IN ('timetable.self','roster.delegated') AND action IN ('delegation.used','delegation.issued'))
+              OR academic_access
             ELSE resource_type IS DISTINCT FROM 'private_profile' END)
        SELECT id,actor_type::text,actor_user_id,service_id,action,result::text,resource_type,resource_id,
           request_id::text,floor(extract(epoch from created_at))::bigint,actor_service_account_id,

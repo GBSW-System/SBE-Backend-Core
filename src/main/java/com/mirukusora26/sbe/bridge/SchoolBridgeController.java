@@ -240,9 +240,10 @@ public class SchoolBridgeController {
      * @param token 사용자로부터 전달받은 위임 토큰
      * @param scope 서비스가 요청하는 위임 작업 범위
      * @param classId 대상 학급의 ID
-     * @param weekOf 시간표의 기준 주를 식별할 날짜
+     * @param weekOf 날짜별 학급 배정의 기준 주
+     * @param requireStudent 학생 전용 요청에서만 계정 유형을 확인한다.
      */
-    record ResolutionBody(JsonNode token, JsonNode scope, JsonNode classId, JsonNode weekOf) {
+    record ResolutionBody(JsonNode token, JsonNode scope, JsonNode classId, JsonNode weekOf, JsonNode requireStudent) {
         /**
          * 로그나 디버그 출력에 민감한 필드가 포함되지 않도록 표시용 문자열을 사용한다.
          *
@@ -297,6 +298,10 @@ public class SchoolBridgeController {
     ResponseEntity<ObjectNode> resolve(@RequestHeader(value="Authorization",required=false) String bearer,
             @RequestBody ResolutionBody body) {
         var request = body.request();
+        var student = body.requireStudent();
+        if (student != null && !student.isNull() && !student.isBoolean()) {
+            throw Status.INVALID_ARGUMENT.asRuntimeException();
+        }
         var week = body.weekOf();
         if (week != null && !week.isNull()) {
             if (!week.isString()) throw Status.INVALID_ARGUMENT.asRuntimeException();
@@ -304,6 +309,12 @@ public class SchoolBridgeController {
         }
         var subject = gateway.forSession(stub,bearer).resolve(request.build());
         var out = json.createObjectNode().put("userId",subject.getUserId()).put("serviceId",subject.getServiceId());
+        // 일반 위임 응답에는 계정 유형을 노출하지 않는다. 구버전 Rust의 누락 필드로 승인할 수 없다.
+        if (student != null && student.isBoolean() && student.booleanValue()) {
+            if (!subject.hasIsStudent()) throw Status.UNAVAILABLE.asRuntimeException();
+            if (!subject.getIsStudent()) throw Status.PERMISSION_DENIED.asRuntimeException();
+            out.put("isStudent", true);
+        }
         if (subject.hasClassId()) out.put("classId",subject.getClassId());
         if (subject.getDaysCount() > 0) {
             var days = out.putArray("days");
