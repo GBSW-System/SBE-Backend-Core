@@ -330,21 +330,100 @@ async fn jobs_redrive_is_scoped_and_idempotent_and_audit_is_separate(
        ('USER','ADMINISTRATIVE','role.permission_added','role','5','SUCCESS','{\"permissionId\":11}'),
        ('USER','ADMINISTRATIVE','service.account_rotated','service','7','SUCCESS','{\"accountId\":22}')")
         .execute(&pool).await?;
-    let general = ops.search_audit(request(AuditQuery::default(),"auditor-test")).await?.into_inner();
-    assert!(general.entries.iter().all(|r| r.action!="private_profile.updated"));
-    for action in ["delegation.used","auth.login"] {
-        assert!(general.entries.iter().any(|r|r.action==action && r.resource_id.is_none()));
+    let general = ops
+        .search_audit(request(AuditQuery::default(), "auditor-test"))
+        .await?
+        .into_inner();
+    assert!(
+        general
+            .entries
+            .iter()
+            .all(|r| r.action != "private_profile.updated")
+    );
+    for action in ["delegation.used", "auth.login"] {
+        assert!(
+            general
+                .entries
+                .iter()
+                .any(|r| r.action == action && r.resource_id.is_none())
+        );
     }
-    assert!(general.entries.iter().any(|r|r.permission_id==Some(11)));
-    assert!(general.entries.iter().any(|r|r.target_service_account_id==Some(22)));
-    let private=ops.search_audit(admin(AuditQuery{privacy:true,..Default::default()})).await?.into_inner();
-    assert!(private.entries.iter().any(|r|r.action=="private_profile.updated" && r.resource_id.as_deref()==Some("91")));
-    assert!(private.entries.iter().any(|r|r.action=="delegation.used" && r.resource_id.as_deref()==Some("27")));
+    assert!(general.entries.iter().any(|r| r.permission_id == Some(11)));
+    assert!(
+        general
+            .entries
+            .iter()
+            .any(|r| r.target_service_account_id == Some(22))
+    );
+    let private = ops
+        .search_audit(admin(AuditQuery {
+            privacy: true,
+            ..Default::default()
+        }))
+        .await?
+        .into_inner();
+    assert!(
+        private.entries.iter().any(
+            |r| r.action == "private_profile.updated" && r.resource_id.as_deref() == Some("91")
+        )
+    );
+    assert!(
+        private
+            .entries
+            .iter()
+            .any(|r| r.action == "delegation.used" && r.resource_id.as_deref() == Some("27"))
+    );
 
     assert_eq!(
         ops.get_metrics(admin(())).await?.into_inner().waiting_jobs,
         1
     );
+    Ok(())
+}
+
+/// 배정 열람 권한을 회수해도 당시 발급과 사용 기록의 개인정보 분류 및 일반 감사 마스킹을 유지한다.
+#[sqlx::test(migrations = "./migrations", fixtures("ops"))]
+async fn delegation_audit_preserves_classification_after_revocation(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let ops = Operations::new(Database::from_pool(pool.clone()));
+    sqlx::raw_sql(
+        "INSERT INTO audit_logs(actor_type,event_type,action,resource_type,resource_id,result) VALUES
+            ('USER','ACCESS','delegation.issued','academic.placements.self',NULL,'SUCCESS'),
+            ('SERVICE','ACCESS','delegation.used','academic.placements.self','41','SUCCESS'),
+            ('SERVICE','ACCESS','delegation.used','oj.self',NULL,'SUCCESS');
+         UPDATE permissions SET delegation_self_placements=false, delegation_enabled=false
+         WHERE code='service-account.academic.placements.self';",
+    )
+    .execute(&pool)
+    .await?;
+    let general = ops
+        .search_audit(request(AuditQuery::default(), "auditor-test"))
+        .await?
+        .into_inner();
+    assert_eq!(general.entries.len(), 3);
+    assert!(
+        general
+            .entries
+            .iter()
+            .all(|entry| entry.resource_id.is_none())
+    );
+    let privacy = ops
+        .search_audit(admin(AuditQuery {
+            privacy: true,
+            ..Default::default()
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(privacy.entries.len(), 2);
+    assert!(
+        privacy
+            .entries
+            .iter()
+            .all(|entry| entry.resource_type.as_deref() == Some("academic.placements.self"))
+    );
+    assert_eq!(privacy.entries[0].resource_id.as_deref(), Some("41"));
+    assert_eq!(privacy.entries[1].action, "delegation.issued");
     Ok(())
 }
 

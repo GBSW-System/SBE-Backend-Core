@@ -35,7 +35,10 @@ pub enum ReadQuery {
     #[cfg(test)]
     EnrolledCount(i32), // 학년도로 재학 중인 학생 수 조회
     ServiceConfiguration(i64), // 서비스 ID로 설정 조회
-    ServiceConfigurationAt { service_id: i64, revision: i64 }, // 서비스 하나의 과거 설정을 지정한 리비전으로 조회
+    ServiceConfigurationAt {
+        service_id: i64,
+        revision: i64,
+    }, // 서비스 하나의 과거 설정을 지정한 리비전으로 조회
 }
 
 /// 설정 JSON과 그 값의 리비전을 한 행에서 읽는다. SQL NULL과 JSON null을 구분한다.
@@ -113,7 +116,10 @@ impl Database {
         Self::read_on(&mut *self.pool.acquire().await?, query).await
     }
 
-    pub async fn read_on(db: &mut sqlx::PgConnection, query: ReadQuery) -> Result<ReadResult, sqlx::Error> {
+    pub async fn read_on(
+        db: &mut sqlx::PgConnection,
+        query: ReadQuery,
+    ) -> Result<ReadResult, sqlx::Error> {
         match query {
             #[cfg(test)]
             ReadQuery::ServiceName(code) => {
@@ -182,7 +188,8 @@ impl Database {
         before_revision: Option<i64>,
     ) -> Result<ConfigurationRevisionPage, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let result = Self::list_configuration_revisions_on(&mut tx, service_id, before_revision).await?;
+        let result =
+            Self::list_configuration_revisions_on(&mut tx, service_id, before_revision).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -261,7 +268,14 @@ impl Database {
         changed_by: i64,
     ) -> Result<i64, ConfigUpdateError> {
         let mut tx = self.pool.begin().await?;
-        let result = Self::update_service_configuration_on(&mut tx, service_id, expected_revision, configuration, changed_by).await?;
+        let result = Self::update_service_configuration_on(
+            &mut tx,
+            service_id,
+            expected_revision,
+            configuration,
+            changed_by,
+        )
+        .await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -329,7 +343,14 @@ impl Database {
         changed_by: i64,
     ) -> Result<i64, ConfigRestoreError> {
         let mut tx = self.pool.begin().await?;
-        let result = Self::restore_service_configuration_on(&mut tx, service_id, expected_revision, source_revision, changed_by).await?;
+        let result = Self::restore_service_configuration_on(
+            &mut tx,
+            service_id,
+            expected_revision,
+            source_revision,
+            changed_by,
+        )
+        .await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -341,16 +362,14 @@ impl Database {
         source_revision: i64,
         changed_by: i64,
     ) -> Result<i64, ConfigRestoreError> {
-
-
         // 이 서비스의 현재 리비전을 읽고, 트랜잭션이 끝날 때까지 행을 잠근다.
         let current = sqlx::query_scalar::<_, i64>(
             "SELECT configuration_revision FROM services WHERE id = $1 FOR NO KEY UPDATE",
         )
-            .bind(service_id)
-            .fetch_optional(&mut *db)
-            .await?
-            .ok_or(ConfigRestoreError::ServiceNotFound(service_id))?;
+        .bind(service_id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(ConfigRestoreError::ServiceNotFound(service_id))?;
 
         // 호출자가 설정을 본 뒤에 다른 사람이 수정했다면 복원을 중단한다.
         if current != expected_revision {
@@ -361,28 +380,37 @@ impl Database {
         }
 
         // 같은 트랜잭션에서 실행한다. 여기서 0행이면 복사할 원본 이력이 없다.
-        let revision = sqlx::query_scalar::<_, i64>(
-            include_str!("restore_service_configuration.sql"),
-        )
-            .bind(service_id)         // $1: 대상 서비스
-            .bind(expected_revision)  // $2: 호출자가 확인한 현재 리비전
-            .bind(source_revision)    // $3: 복원할 과거 리비전
-            .bind(changed_by)         // $4: 인증된 작업자의 사용자 ID
-            .fetch_optional(&mut *db)
-            .await?
-            .ok_or(ConfigRestoreError::SourceRevisionNotFound {
-                service_id,
-                revision: source_revision,
-            })?;
+        let revision =
+            sqlx::query_scalar::<_, i64>(include_str!("restore_service_configuration.sql"))
+                .bind(service_id) // $1: 대상 서비스
+                .bind(expected_revision) // $2: 호출자가 확인한 현재 리비전
+                .bind(source_revision) // $3: 복원할 과거 리비전
+                .bind(changed_by) // $4: 인증된 작업자의 사용자 ID
+                .fetch_optional(&mut *db)
+                .await?
+                .ok_or(ConfigRestoreError::SourceRevisionNotFound {
+                    service_id,
+                    revision: source_revision,
+                })?;
 
         Ok(revision)
     }
 
     /// 유효한 세션이면 사용자 ID와 해당 서비스에 대한 `action`의 허용 여부를 반환하고, 세션이 없으면 `None`을 반환한다.
     #[cfg(test)]
-    pub(crate) async fn configuration_access(&self, token_hash: &[u8;32], service_id: i64, action: ConfigurationAction)
-        -> Result<Option<(i64,bool)>, sqlx::Error> {
-        Self::configuration_access_on(&mut *self.pool.acquire().await?, token_hash, service_id, action).await
+    pub(crate) async fn configuration_access(
+        &self,
+        token_hash: &[u8; 32],
+        service_id: i64,
+        action: ConfigurationAction,
+    ) -> Result<Option<(i64, bool)>, sqlx::Error> {
+        Self::configuration_access_on(
+            &mut *self.pool.acquire().await?,
+            token_hash,
+            service_id,
+            action,
+        )
+        .await
     }
     pub(crate) async fn configuration_access_on(
         db: &mut sqlx::PgConnection,

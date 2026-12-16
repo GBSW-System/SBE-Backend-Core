@@ -136,9 +136,15 @@ mod tests {
     #[sqlx::test(migrations = "./migrations")]
     async fn creates_exactly_two_administrators(pool: PgPool) -> anyhow::Result<()> {
         let d = directory(&pool);
-        let first = d.create_bootstrap_account(create("root-one")).await?.into_inner();
+        let first = d
+            .create_bootstrap_account(create("root-one"))
+            .await?
+            .into_inner();
         assert_eq!(first.remaining_uses, 1);
-        let second = d.create_bootstrap_account(create("root-two")).await?.into_inner();
+        let second = d
+            .create_bootstrap_account(create("root-two"))
+            .await?
+            .into_inner();
         assert_eq!(second.remaining_uses, 0);
         assert_eq!(
             d.create_bootstrap_account(create("root-three"))
@@ -153,11 +159,15 @@ mod tests {
             .await?;
         assert_eq!(users, 2);
 
-        let encoded: String =
-            sqlx::query_scalar("SELECT password_hash FROM user_credentials WHERE login_id='root-one'")
-                .fetch_one(&pool)
-                .await?;
-        assert!(crate::authentication::verify(b"classroom-testing-passphrase", &encoded));
+        let encoded: String = sqlx::query_scalar(
+            "SELECT password_hash FROM user_credentials WHERE login_id='root-one'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(crate::authentication::verify(
+            b"classroom-testing-passphrase",
+            &encoded
+        ));
         let (system, granted): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM permissions WHERE is_system AND is_active AND service_id IS NULL),
                     (SELECT count(*) FROM user_permissions WHERE user_id=$1 AND effect='ALLOW' AND expires_at IS NULL)",
@@ -218,7 +228,9 @@ mod tests {
         for n in 0..5 {
             let d = d.clone();
             tasks.push(tokio::spawn(async move {
-                d.create_bootstrap_account(create(&format!("racer-{n}"))).await.map(|_| ())
+                d.create_bootstrap_account(create(&format!("racer-{n}")))
+                    .await
+                    .map(|_| ())
             }));
         }
         let mut ok = 0;
@@ -226,7 +238,10 @@ mod tests {
             match task.await? {
                 Ok(()) => ok += 1,
                 Err(status) => assert!(
-                    matches!(status.code(), Code::PermissionDenied | Code::ResourceExhausted),
+                    matches!(
+                        status.code(),
+                        Code::PermissionDenied | Code::ResourceExhausted
+                    ),
                     "{status:?}"
                 ),
             }

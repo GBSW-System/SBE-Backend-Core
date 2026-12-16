@@ -166,4 +166,27 @@ class CoreDelegationClientTests {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(ResponseStatusException.class,
                 error -> assertThat(error.getStatusCode()).isEqualTo(expected));
     }
+    @Test
+    void studentOnlyRequestsRequireAnExplicitConfirmation() {
+        for (var extra : new String[]{"", ",\"isStudent\":\"true\"", ",\"isStudent\":false", ",\"isStudent\":true"}) {
+            server.expect(requestTo(RESOLVE)).andExpect(content().json(
+                    "{\"scope\":\"practice.self\",\"requireStudent\":true}"))
+                    .andRespond(withSuccess("{\"userId\":3,\"serviceId\":7" + extra + "}", MediaType.APPLICATION_JSON));
+        }
+        assertDenied(() -> client.requireStudent(BEARER, "practice.self"), HttpStatus.BAD_GATEWAY);
+        assertDenied(() -> client.requireStudent(BEARER, "practice.self"), HttpStatus.BAD_GATEWAY);
+        assertDenied(() -> client.requireStudent(BEARER, "practice.self"), HttpStatus.FORBIDDEN);
+        assertThat(client.requireStudent(BEARER, "practice.self")).isEqualTo(3);
+        server.verify();
+    }
+
+    @Test
+    void academicWeekUsesItsOwnApprovedScope() {
+        String days = IntStream.range(0, 7).mapToObj(i -> day(i, 12)).collect(Collectors.joining(","));
+        server.expect(requestTo(RESOLVE)).andExpect(content().json(
+                "{\"scope\":\"academic.placements.self\",\"weekOf\":\"2026-11-30\"}"))
+                .andRespond(withSuccess("{\"userId\":3,\"serviceId\":7,\"days\":[" + days + "]}", MediaType.APPLICATION_JSON));
+        assertThat(client.requireAcademicWeek(BEARER, MONDAY)).hasSize(7);
+        server.verify();
+    }
 }

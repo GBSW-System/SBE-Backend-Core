@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+    <link rel="stylesheet" href="./home.css">
+    <script src="./home.js" defer></script>
+    <title>학생 홈</title>
+</head>
+<body>
+<header class="site-header">
+    <div class="shell toolbar">
+        <h1>학생 홈</h1>
+        <div class="actions" id="session-actions" hidden>
+            <button type="button" id="refresh">새로고침</button>
+            <button type="button" id="logout">로그아웃</button>
+        </div>
+    </div>
+</header>
+<main class="shell content">
+    <section id="login" class="card login" aria-labelledby="login-title">
+        <h2 id="login-title">학교 계정으로 로그인</h2>
+        <form id="login-form">
+            <label for="login-id">아이디</label>
+            <input id="login-id" autocomplete="username" maxlength="100" required>
+            <label for="password">비밀번호</label>
+            <input id="password" type="password" autocomplete="current-password" required>
+            <button class="primary" type="submit" id="login-button" disabled>로그인</button>
+            <p class="status" id="login-message" role="status"></p>
+        </form>
+        <noscript>로그인하려면 자바스크립트가 필요합니다.</noscript>
+    </section>
+    <div id="dashboard" class="dashboard" hidden>
+        <section class="card" id="inbox" aria-labelledby="inbox-title">
+            <header class="card-header">
+                <h2 id="inbox-title">알림함</h2>
+                <span class="pill" id="unread-count" hidden></span>
+            </header>
+            <p class="status" role="status"></p>
+            <ul class="entries"></ul>
+        </section>
+        <section class="card" id="announcements" aria-labelledby="announcements-title">
+            <header class="card-header"><h2 id="announcements-title">확인할 공지</h2></header>
+            <p class="status" role="status"></p>
+            <ul class="entries"></ul>
+        </section>
+        <section class="card" id="dates" aria-labelledby="dates-title">
+            <header class="card-header"><h2 id="dates-title">다가오는 일정</h2></header>
+            <p class="status" role="status"></p>
+            <ul class="entries"></ul>
+        </section>
+        <section class="card" id="applications" aria-labelledby="applications-title">
+            <header class="card-header"><h2 id="applications-title">내 신청</h2></header>
+            <p class="status" role="status"></p>
+            <ul class="entries"></ul>
+        </section>
+    </div>
+</main>
+</body>
+</html>

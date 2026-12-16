@@ -1,12 +1,12 @@
 //! PostgreSQL에서 서비스 설정의 권한, 페이지 커서, 낙관적 잠금과 복원 이력을 검증한다.
 
 use super::{ConfigRestoreError, ConfigUpdateError, Database, ReadMode, ReadQuery, ReadResult};
+use crate::registry_handler::RegistryHandler;
 use crate::rpc::registry::service_registry_server::ServiceRegistry;
 use crate::rpc::registry::{
     GetServiceConfigurationAtRevisionRequest, ListServiceConfigurationRevisionsRequest,
     RestoreServiceConfigurationRequest,
 };
-use crate::registry_handler::RegistryHandler;
 use serde_json::json;
 use sqlx::PgPool;
 use tonic::{Code, Request};
@@ -22,7 +22,10 @@ async fn batched_selects_keep_input_order_in_both_modes(pool: PgPool) -> anyhow:
                     ReadQuery::ServiceName("dorm".into()),
                     ReadQuery::EnrolledCount(2026),
                     ReadQuery::ServiceName("missing".into()),
-                    ReadQuery::ServiceConfigurationAt { service_id: 101, revision: 1 },
+                    ReadQuery::ServiceConfigurationAt {
+                        service_id: 101,
+                        revision: 1,
+                    },
                     ReadQuery::ServiceName("oj".into()),
                 ],
                 mode,
@@ -456,13 +459,19 @@ async fn restore_rpc_writer_and_rejects_retry(pool: PgPool) -> anyhow::Result<()
     assert_eq!(row, (Some(2), Some(1)));
 
     // 현재 번호가 3이 됐으므로, expected_revision=2를 다시 보내면 충돌한다.
-    let retry = handler.restore_service_configuration(request()).await.unwrap_err();
+    let retry = handler
+        .restore_service_configuration(request())
+        .await
+        .unwrap_err();
     assert_eq!(retry.code(), Code::Aborted);
     Ok(())
 }
 
 /// 복원 요청의 권한과 리비전 입력을 검사해 잘못된 변경을 차단하는지 확인한다.
-#[sqlx::test(migrations = "./migrations", fixtures("configuration_history", "restore_writer"))]
+#[sqlx::test(
+    migrations = "./migrations",
+    fixtures("configuration_history", "restore_writer")
+)]
 async fn restore_rpc_checks_access_and_input(pool: PgPool) {
     let handler = RegistryHandler::new(Database { pool });
     let writer = Some("Bearer restore-test-session");
@@ -470,17 +479,24 @@ async fn restore_rpc_checks_access_and_input(pool: PgPool) {
 
     // 서비스, 기대 리비전, 원본 리비전, 세션, 기대하는 gRPC 상태
     for (id, expected, source, auth, code) in [
-        (101, Some(2), 1, None,   Code::Unauthenticated),
+        (101, Some(2), 1, None, Code::Unauthenticated),
         (101, Some(2), 1, reader, Code::PermissionDenied),
         (102, Some(1), 1, writer, Code::PermissionDenied),
-        (101, None,    1, writer, Code::InvalidArgument),
+        (101, None, 1, writer, Code::InvalidArgument),
         (101, Some(2), 0, writer, Code::InvalidArgument),
         (101, Some(0), 1, writer, Code::Aborted),
         (101, Some(2), 9, writer, Code::NotFound),
     ] {
         let req = restore_request(id, expected, source, auth);
-        let error = handler.restore_service_configuration(req).await.unwrap_err();
-        assert_eq!(error.code(), code, "service={id}, expected={expected:?}, source={source}");
+        let error = handler
+            .restore_service_configuration(req)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            code,
+            "service={id}, expected={expected:?}, source={source}"
+        );
     }
 }
 
@@ -490,16 +506,28 @@ async fn independent_history_budgets_and_shared_bodies(pool: PgPool) -> anyhow::
     let db = Database { pool: pool.clone() };
     db.restore_service_configuration(101, 2, 1, 1).await?;
     db.restore_service_configuration(101, 3, 1, 1).await?;
-    let bodies: i64 = sqlx::query_scalar("SELECT count(*) FROM service_configuration_documents WHERE service_id=101")
-        .fetch_one(&pool).await?;
+    let bodies: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM service_configuration_documents WHERE service_id=101",
+    )
+    .fetch_one(&pool)
+    .await?;
     assert_eq!(bodies, 1);
-    sqlx::query("UPDATE service_configuration_budgets SET used_bytes=16777216 WHERE service_id=101")
-        .execute(&pool).await?;
-    assert!(db.update_service_configuration(101,4,None,1).await.is_err());
-    let current: i64 = sqlx::query_scalar("SELECT configuration_revision FROM services WHERE id=101")
-        .fetch_one(&pool).await?;
-    assert_eq!(current,4);
-    assert_eq!(db.update_service_configuration(102,1,None,1).await?, 2);
+    sqlx::query(
+        "UPDATE service_configuration_budgets SET used_bytes=16777216 WHERE service_id=101",
+    )
+    .execute(&pool)
+    .await?;
+    assert!(
+        db.update_service_configuration(101, 4, None, 1)
+            .await
+            .is_err()
+    );
+    let current: i64 =
+        sqlx::query_scalar("SELECT configuration_revision FROM services WHERE id=101")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(current, 4);
+    assert_eq!(db.update_service_configuration(102, 1, None, 1).await?, 2);
     Ok(())
 }
 

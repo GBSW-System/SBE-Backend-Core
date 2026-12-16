@@ -1,9 +1,10 @@
 plugins {
     `java-library`
+    `maven-publish`
 }
 
 group = "com.mirukusora26.sbe"
-version = "0.1.0"
+version = "0.3.0"
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(25)
@@ -30,4 +31,27 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("starter") {
+            from(components["java"])
+        }
+    }
+    repositories {
+        maven {
+            name = "localStarter"
+            url = layout.buildDirectory.dir("repository").get().asFile.toURI()
+        }
+    }
+}
+
+// 이전 버전이나 Maven 저장소의 시각별 메타데이터가 릴리스에 섞이지 않게 한다.
+tasks.register<Zip>("starterArchive") {
+    dependsOn("publishAllPublicationsToLocalStarterRepository")
+    archiveFileName.set("sbe-starter-${project.version}.zip")
+    from(layout.buildDirectory.dir("repository")) {
+        include("com/mirukusora26/sbe/sbe-spring-boot-starter/${project.version}/**")
+    }
 }

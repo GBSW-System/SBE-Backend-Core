@@ -223,6 +223,10 @@
           "code": {
             "type": "string"
           },
+          "difficulty": {
+            "format": "int32",
+            "type": "integer"
+          },
           "examples": {
             "items": {
               "$ref": "#/components/schemas/Example"
@@ -262,6 +266,12 @@
           "statement": {
             "type": "string"
           },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "timeLimitMs": {
             "format": "int32",
             "type": "integer"
@@ -292,6 +302,10 @@
           "code": {
             "type": "string"
           },
+          "difficulty": {
+            "format": "int32",
+            "type": "integer"
+          },
           "id": {
             "format": "int64",
             "type": "integer"
@@ -310,12 +324,76 @@
             "format": "int32",
             "type": "integer"
           },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "timeLimitMs": {
             "format": "int32",
             "type": "integer"
           },
           "title": {
             "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Recommendation": {
+        "properties": {
+          "difficulty": {
+            "format": "int32",
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "predictedProbability": {
+            "description": "첫 제출 AC 확률. 기본 추천·재도전에서는 null",
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "problemId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Recommendations": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Recommendation"
+            },
+            "type": "array"
+          },
+          "method": {
+            "enum": [
+              "LOGISTIC_REGRESSION",
+              "DIFFICULTY_TAGS"
+            ],
+            "type": "string"
+          },
+          "modelVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -369,9 +447,19 @@
             "format": "int64",
             "type": "integer"
           },
+          "difficulty": {
+            "format": "int32",
+            "type": "integer"
+          },
           "revision": {
             "format": "int32",
             "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "title": {
             "type": "string"
@@ -466,6 +554,13 @@
           }
         },
         "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "studentDelegation": {
+        "description": "학생 본인의 oj.self 위임 토큰",
+        "scheme": "bearer",
+        "type": "http"
       }
     }
   },
@@ -1080,6 +1175,62 @@
         },
         "tags": [
           "problem-controller"
+        ]
+      }
+    },
+    "/problems/recommendations": {
+      "get": {
+        "description": "첫 제출 정답 확률 65%에 가까운 미시도 문제를 우선합니다.",
+        "operationId": "recommend",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "format": "int32",
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Recommendations"
+                }
+              }
+            },
+            "description": "학생 본인의 추천 목록"
+          },
+          "400": {
+            "description": "limit 범위 오류"
+          },
+          "401": {
+            "description": "유효한 위임 토큰 필요"
+          },
+          "403": {
+            "description": "학생 계정 또는 권한 확인 실패"
+          },
+          "502": {
+            "description": "코어의 위임 확인 응답 오류"
+          },
+          "503": {
+            "description": "코어 연결 실패"
+          }
+        },
+        "security": [
+          {
+            "studentDelegation": []
+          }
+        ],
+        "summary": "내 미해결 게시 문제 추천",
+        "tags": [
+          "recommendation-controller"
         ]
       }
     },

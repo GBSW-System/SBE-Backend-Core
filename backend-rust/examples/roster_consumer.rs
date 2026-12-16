@@ -5,11 +5,11 @@
 mod core_url;
 
 use anyhow::{Context, Result, bail, ensure};
-use time::OffsetDateTime;
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool};
 use std::{env, time::Duration};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// 코어가 발급한 명단 스냅샷 식별자, 이후 변경을 읽을 시작 커서와 사용 기한이다.

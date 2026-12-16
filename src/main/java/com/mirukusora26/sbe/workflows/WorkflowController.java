@@ -24,6 +24,7 @@ import com.mirukusora26.sbe.web.ApiError;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.List;
 import org.springframework.http.CacheControl;
@@ -106,7 +107,10 @@ public class WorkflowController {
     }
 
     record CalendarBody(Long expectedRevision, String title, String description, Long startAtUnixSeconds,
-                        Long endAtUnixSeconds, String audience, Long classId, Long userId, Boolean cancelled) {
+                        Long endAtUnixSeconds, String audience, Long classId, Long userId, Boolean cancelled,
+                        @Schema(description = "서비스 일정 생성 요청의 재시도에 사용하는 원본 일정 ID",
+                                minLength = 1, maxLength = 128, pattern = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+                        String originalEventId) {
         @Override public String toString() { return "CalendarBody[redacted]"; }
     }
 
@@ -323,6 +327,7 @@ public class WorkflowController {
         var command = CalendarSave.newBuilder().setEvent(input);
         if (id != null) command.setId(id);
         if (body.expectedRevision() != null) command.setExpectedRevision(body.expectedRevision());
+        if (body.originalEventId() != null) command.setOriginalEventId(body.originalEventId());
         return command.build();
     }
 
@@ -391,10 +396,11 @@ public class WorkflowController {
 
     @ExceptionHandler(StatusRuntimeException.class)
     ResponseEntity<ApiError> rpcError(StatusRuntimeException error) {
-        if (error.getStatus().getCode() == Status.Code.FAILED_PRECONDITION) {
-            return noStore(ApiError.response(HttpStatus.CONFLICT, "WORKFLOW_CLOSED"));
-        }
-        return noStore(ApiError.fromGrpc(error, "WORKFLOW_RESOURCE_NOT_FOUND", "WORKFLOW_CONFLICT"));
+        return noStore(switch (error.getStatus().getCode()) {
+            case FAILED_PRECONDITION -> ApiError.response(HttpStatus.CONFLICT, "WORKFLOW_CLOSED");
+            case ALREADY_EXISTS -> ApiError.response(HttpStatus.CONFLICT, "CALENDAR_ORIGINAL_EVENT_CONFLICT");
+            default -> ApiError.fromGrpc(error, "WORKFLOW_RESOURCE_NOT_FOUND", "WORKFLOW_CONFLICT");
+        });
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class,

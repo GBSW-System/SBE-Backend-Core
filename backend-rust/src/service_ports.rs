@@ -192,8 +192,13 @@ impl ServicePorts for PortRegistry {
         let input = request.into_inner();
         validate(&input)?;
         // 서비스별 임대 수와 교체를 원자적으로 계산한다.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('port-lease:' || $1::bigint::text, 0))")
-            .bind(actor.service_id).execute(&mut *tx).await.map_err(db_error)?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('port-lease:' || $1::bigint::text, 0))",
+        )
+        .bind(actor.service_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
         sqlx::query("DELETE FROM service_port_leases l WHERE l.service_id=$1 AND
             (l.expires_at <= clock_timestamp() OR l.lifecycle_revision <> $2 OR NOT EXISTS (
              SELECT 1 FROM service_accounts a JOIN service_account_permissions g ON g.service_account_id=a.id
@@ -203,9 +208,19 @@ impl ServicePorts for PortRegistry {
                 AND a.credential_revision=l.credential_revision))")
             .bind(actor.service_id).bind(actor.lifecycle_revision).execute(&mut *tx).await.map_err(db_error)?;
         if !input.ports.is_empty() {
-            let others: i64 = sqlx::query_scalar("SELECT count(*) FROM service_port_leases WHERE service_id=$1 AND instance_id<>$2")
-                .bind(actor.service_id).bind(&input.instance_id).fetch_one(&mut *tx).await.map_err(db_error)?;
-            if others >= 64 { return Err(Status::resource_exhausted("서비스당 최대 64개 인스턴스를 등록할 수 있습니다.")); }
+            let others: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM service_port_leases WHERE service_id=$1 AND instance_id<>$2",
+            )
+            .bind(actor.service_id)
+            .bind(&input.instance_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if others >= 64 {
+                return Err(Status::resource_exhausted(
+                    "서비스당 최대 64개 인스턴스를 등록할 수 있습니다.",
+                ));
+            }
         }
         let lease = if input.ports.is_empty() {
             withdraw(&mut tx, &actor, &input.instance_id).await?
@@ -232,8 +247,11 @@ impl ServicePorts for PortRegistry {
         request: Request<ListPortsRequest>,
     ) -> Result<Response<PortInventory>, Status> {
         let hash = bearer_hash(request.metadata())?;
-        use tonic::transport::server::{TlsConnectInfo,TcpConnectInfo};
-        let secure = request.extensions().get::<TlsConnectInfo<TcpConnectInfo>>().is_some();
+        use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+        let secure = request
+            .extensions()
+            .get::<TlsConnectInfo<TcpConnectInfo>>()
+            .is_some();
         let grpc = request.local_addr().map(|addr| addr.port());
         let input = request.into_inner();
         let mut tx = self.db.pool().begin().await.map_err(db_error)?;

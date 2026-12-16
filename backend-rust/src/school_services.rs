@@ -1,12 +1,12 @@
 //! 교내 서비스의 등록과 활성 상태, 필수 의존 관계, 서브 백엔드의 서비스 계정 발급·회수를 관리한다.
 
 use crate::database::Database;
-use crate::security_support::{bearer_hash, require_global};
 use crate::rpc::services::{
     IssueServiceAccountRequest, IssuedServiceAccount, OwnConfiguration, RegisterServiceRequest,
     RevokeServiceAccountRequest, ServiceId, ServiceInfo, SetServiceStatusRequest,
     school_services_server::SchoolServices as SchoolServicesApi,
 };
+use crate::security_support::{bearer_hash, require_global};
 use crate::telemetry;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{TryRng, rngs::SysRng};
@@ -27,15 +27,17 @@ const MAX_SERVICE_SCOPE_BYTES: usize = 128 - SERVICE_SCOPE_PREFIX.len();
 pub(crate) fn valid_service_scope(scope: &str) -> bool {
     scope.len() <= MAX_SERVICE_SCOPE_BYTES
         && scope.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && scope
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte))
+        && scope.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        })
 }
 
 /// 발급과 범위 변경에 공통으로 사용할 요청 크기와 권한 이름을 검증하고 중복을 제거한다.
 pub(crate) fn normalize_service_scopes(scopes: &mut Vec<String>) -> Result<(), Status> {
     if scopes.len() > MAX_SERVICE_SCOPES || scopes.iter().any(|scope| !valid_service_scope(scope)) {
-        return Err(Status::invalid_argument("서비스 계정의 허용 권한을 확인하세요."));
+        return Err(Status::invalid_argument(
+            "서비스 계정의 허용 권한을 확인하세요.",
+        ));
     }
     scopes.sort_unstable();
     scopes.dedup();
@@ -63,7 +65,9 @@ pub(crate) async fn service_scope_ids(
         return Err(Status::invalid_argument("등록된 서비스 권한이 아닙니다."));
     }
     if rows.iter().any(|(_, active)| !active) {
-        return Err(Status::failed_precondition("사용할 수 없는 서비스 권한입니다."));
+        return Err(Status::failed_precondition(
+            "사용할 수 없는 서비스 권한입니다.",
+        ));
     }
     Ok(rows.into_iter().map(|(id, _)| id).collect())
 }
@@ -103,7 +107,7 @@ pub(crate) fn new_credential() -> Result<(String, [u8; 32]), Status> {
     SysRng
         .try_fill_bytes(&mut *random)
         .map_err(|_| Status::internal("서비스 자격 증명을 발급할 수 없습니다."))?;
-    let access_token = format!("sbe_svc_{}", URL_SAFE_NO_PAD.encode(&*random));
+    let access_token = format!("sbe_svc_{}", URL_SAFE_NO_PAD.encode(random.as_slice()));
     let hash = Sha256::digest(access_token.as_bytes());
     Ok((access_token, hash.into()))
 }
@@ -202,15 +206,27 @@ pub(crate) async fn require_service_account(
              FROM service_accounts a JOIN services s ON s.id=a.service_id
              WHERE a.token_hash=$1 AND a.status='ACTIVE' AND s.status='ACTIVE' FOR SHARE OF s,a",
         )
-        .bind(hash.as_slice()).fetch_optional(&mut *db).await.map_err(db_error)?
+        .bind(hash.as_slice())
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(db_error)?
         .ok_or_else(|| Status::unauthenticated("유효한 서비스 자격 증명이 필요합니다."))?;
     // 잠금을 기다린 동안 커밋된 범위 변경은 다음 SQL 문의 새 스냅샷에서 확인한다.
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM service_account_permissions g JOIN permissions p ON p.id=g.permission_id
          WHERE g.service_account_id=$1 AND p.code=$2 AND p.service_id IS NULL AND p.is_system AND p.is_active)",
     ).bind(account_id).bind(format!("{SERVICE_SCOPE_PREFIX}{scope}")).fetch_one(db).await.map_err(db_error)?;
-    if !allowed { return Err(Status::permission_denied("이 서비스 계정의 권한이 부족합니다.")); }
-    Ok(ServiceCredential { service_id, account_id, credential_revision, lifecycle_revision })
+    if !allowed {
+        return Err(Status::permission_denied(
+            "이 서비스 계정의 권한이 부족합니다.",
+        ));
+    }
+    Ok(ServiceCredential {
+        service_id,
+        account_id,
+        credential_revision,
+        lifecycle_revision,
+    })
 }
 
 #[tonic::async_trait]

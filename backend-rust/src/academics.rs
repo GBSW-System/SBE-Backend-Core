@@ -5,8 +5,8 @@ use crate::{
     rpc::academics::{academics_server::Academics as AcademicRpc, *},
     security_support::{bearer_hash, global_actor, require_global},
 };
-use time::Date;
 use sqlx::{Postgres, Transaction};
+use time::Date;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
 pub(crate) mod placements;

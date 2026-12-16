@@ -23,7 +23,7 @@ message RosterPage { repeated RosterRow entries=1; int64 next_cursor=2; bool has
 message DelegationRequest { int64 service_id=1; string scope=2; optional int64 class_id=3; }
 message Delegation { string token=1; string expires_at=2; }
 message ResolveRequest { string token=1; string scope=2; optional int64 class_id=3; int64 after=4; int32 limit=5; optional string week_of=6; }
-message Subject { int64 user_id=1; int64 service_id=2; optional int64 class_id=3; repeated DayClass days=4; }
+message Subject { int64 user_id=1; int64 service_id=2; optional int64 class_id=3; repeated DayClass days=4; optional bool is_student=5; }
 message ScopeListRequest { int64 service_id=1; int64 after_class_id=2; }
 message ScopeList { int64 revision=1; repeated int64 class_ids=2; bool has_more=3; }
 message DayClass { string date=1; optional int64 class_id=2; }

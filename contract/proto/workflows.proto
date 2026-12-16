@@ -53,6 +53,8 @@ message CalendarSave {
   optional int64 id = 1;
   optional int64 expected_revision = 2;
   CalendarInput event = 3;
+  // Stable ID from the originating service. Only used when creating a service event.
+  optional string original_event_id = 4;
 }
 
 message CalendarEvent {

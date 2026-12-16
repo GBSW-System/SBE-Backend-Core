@@ -444,6 +444,76 @@ async fn schedule_limit_keeps_retries_and_fair_delivery(pool: PgPool) -> anyhow:
     Ok(())
 }
 
+// 선호하는 종류가 다른 트랜잭션에 잠기면 대체 큐를 사용하고, 잠금이 풀리면 다시 우선한다.
+#[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
+async fn locked_event_falls_back_to_highest_priority_ready_schedule(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = EventExecution::new(Database::from_pool(pool.clone()));
+    api.set_subscription(subscription(71, true)).await?;
+    add_event(&pool, 1).await?;
+    dispatch::dispatch_one(&pool).await?;
+    sqlx::query(
+        "INSERT INTO jobs(service_id,job_type,payload,schedule_key,priority,available_at)
+        VALUES (71,'service.task','{}','normal',1,now()), (71,'service.task','{}','high',9,now()),
+               (71,'service.task','{}','future',10,now()+interval '1 day')",
+    )
+    .execute(&pool)
+    .await?;
+    let high: i64 =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE service_id=71 AND schedule_key='high'")
+            .fetch_one(&pool)
+            .await?;
+    let mut other = pool.begin().await?;
+    let event: i64 = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE service_id=71 AND source_outbox_id IS NOT NULL FOR UPDATE",
+    )
+    .fetch_one(&mut *other)
+    .await?;
+    let next = api
+        .claim_job(auth("timetable", ()))
+        .await?
+        .into_inner()
+        .job
+        .unwrap();
+    assert_eq!(next.job_id, high);
+    other.rollback().await?;
+    let next = api
+        .claim_job(auth("timetable", ()))
+        .await?
+        .into_inner()
+        .job
+        .unwrap();
+    assert_eq!(next.job_id, event);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
+async fn daily_schedule_limit_counts_recent_completed_jobs_and_allows_replays(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = EventExecution::new(Database::from_pool(pool.clone()));
+    sqlx::query(
+        "INSERT INTO jobs(service_id,job_type,payload,schedule_key,status,created_at)
+        SELECT 71,'service.task','{}',i::text,'COMPLETED',now()-
+            CASE WHEN i=0 THEN interval '2 days' ELSE interval '1 hour' END
+        FROM generate_series(0,1023)i",
+    )
+    .execute(&pool)
+    .await?;
+    let request = || auth("timetable", schedule(1, "last-slot"));
+    let id = api.schedule_task(request()).await?.into_inner().job_id;
+    assert_eq!(api.schedule_task(request()).await?.into_inner().job_id, id);
+    assert_eq!(
+        api.schedule_task(auth("timetable", schedule(1, "extra")))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations", fixtures("consumers"))]
 async fn maintenance_expires_abandoned_preview_without_new_submissions(
     pool: PgPool,

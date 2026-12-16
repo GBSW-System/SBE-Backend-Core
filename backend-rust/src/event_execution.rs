@@ -11,9 +11,9 @@ use crate::{
     telemetry,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use time::OffsetDateTime;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
+use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -270,9 +270,13 @@ impl ExecutionRpc for EventExecution {
                 if scheduled > OffsetDateTime::now_utc() + time::Duration::days(30) {
                     return Err(Status::invalid_argument("예약 가능 기간은 30일입니다."));
                 }
-                let (pending, daily):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status IN ('PENDING','RUNNING')),count(*) FILTER(WHERE created_at>statement_timestamp()-interval '1 day') FROM jobs WHERE service_id=$1 AND schedule_key IS NOT NULL AND (status IN ('PENDING','RUNNING') OR created_at>statement_timestamp()-interval '1 day')")
-                    .bind(service).fetch_one(&mut *tx).await.map_err(db_error)?;
-                if pending >= 256 || daily >= 1024 {
+                let at_limit: bool =
+                    sqlx::query_scalar(include_str!("event_execution/schedule_limit.sql"))
+                        .bind(service)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                if at_limit {
                     return Err(Status::resource_exhausted(
                         "서비스 예약 한도에 도달했습니다.",
                     ));

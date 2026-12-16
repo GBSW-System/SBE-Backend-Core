@@ -1957,6 +1957,84 @@ AFTER INSERT OR UPDATE OF expires_at ON service_port_leases
 FOR EACH ROW EXECUTE FUNCTION api_doc_record_port_report();
 $sbe_migration$);
 
+-- 0024_service_calendar_idempotency.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (24, 'service calendar idempotency', decode('0f7ca0c22bc8144981a7b110e07d0ee246d2ec31299dbb034d57dfe64ddcf60e6984b6da9262f026211a9a7b6e0acb5a', 'hex'),
+$sbe_migration$-- A service can reuse its stable event ID to retrieve the original create result.
+ALTER TABLE calendar_events
+    ADD COLUMN original_event_id text COLLATE "C",
+    ADD CONSTRAINT calendar_events_original_event_id_valid CHECK (
+        original_event_id IS NULL OR (
+            source_service_id IS NOT NULL
+            AND original_event_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+        )
+    );
+
+CREATE UNIQUE INDEX calendar_events_service_original_id
+    ON calendar_events (source_service_id, original_event_id)
+    WHERE original_event_id IS NOT NULL;
+$sbe_migration$);
+
+-- 0025_job_queue_indexes.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (25, 'job queue indexes', decode('46147680df42350c22fbd1f436f044f91f833b4c8b6426a09a6ae7144f92b44166fc2651fb6da8ac3738e84031278249', 'hex'),
+$sbe_migration$-- 수령할 종류를 먼저 고른 뒤 우선순위, ID 순서로 잠글 수 있는 첫 행까지만 읽는다.
+CREATE INDEX job_claim_events ON jobs (service_id, priority DESC, id)
+    WHERE status = 'PENDING' AND source_outbox_id IS NOT NULL;
+
+-- 같은 인덱스로 대기 예약을 우선순위대로 수령하고, 서비스별 대기/실행 한도를 검사한다.
+CREATE INDEX scheduled_jobs_active ON jobs (service_id, status, priority DESC, id)
+    WHERE schedule_key IS NOT NULL AND status IN ('PENDING', 'RUNNING');
+$sbe_migration$);
+
+-- 0026_delegated_placements.sql
+INSERT INTO pg_temp.sbe_init_migrations (version, description, checksum, script)
+VALUES (26, 'delegated placements', decode('ffd754de391e60eb236f483c320ae4686061c59e9125e52a794a6d48f5bdf6d5fa1e652ebdf38ffddfd85c855e8ece24', 'hex'),
+$sbe_migration$-- 위임 대상을 확인하는 권한과 본인의 날짜별 학급을 조회하는 권한을 분리한다.
+ALTER TABLE permissions
+    ADD COLUMN delegation_self_placements boolean NOT NULL DEFAULT false,
+    ADD CONSTRAINT self_placement_service_scope CHECK (
+        NOT delegation_self_placements OR (
+            is_system AND service_id IS NULL
+            AND starts_with(code COLLATE "C", 'service-account.')
+            AND code <> 'service-account.roster.delegated'
+        )
+    );
+
+UPDATE permissions SET delegation_self_placements = true
+WHERE code = 'service-account.timetable.self' AND is_system AND service_id IS NULL;
+
+INSERT INTO permissions(code, name, is_system, delegation_enabled, delegation_self_placements)
+VALUES ('service-account.academic.placements.self', '본인 학급 배정 조회', true, true, true);
+
+-- 정책을 확대한 경우 기존 위임 토큰이 새 개인정보 권한까지 획득하지 않도록 한다.
+ALTER TABLE user_delegations ADD COLUMN self_placements boolean NOT NULL DEFAULT false;
+UPDATE user_delegations SET self_placements = true WHERE scope = 'timetable.self';
+
+-- 발급·사용 시점에 분류를 고정해 권한 회수나 카탈로그 삭제가 과거 감사의 마스킹을 바꾸지 않게 한다.
+ALTER TABLE audit_logs ADD COLUMN private_delegation boolean NOT NULL DEFAULT false;
+UPDATE audit_logs SET private_delegation = true
+WHERE action IN ('delegation.used', 'delegation.issued')
+  AND resource_type IN ('timetable.self', 'roster.delegated');
+
+CREATE FUNCTION classify_delegation_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    -- 학급 ID가 있는 위임은 항상 보호한다. 본인 배정 조회는 미배정 상태에서도 접근 이력이다.
+    NEW.private_delegation := NEW.resource_id IS NOT NULL OR EXISTS (
+        SELECT FROM permissions
+        WHERE code COLLATE "C" = 'service-account.' || NEW.resource_type COLLATE "C"
+          AND delegation_self_placements
+    );
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER classify_delegation_audit
+BEFORE INSERT ON audit_logs
+FOR EACH ROW WHEN (NEW.action IN ('delegation.used', 'delegation.issued'))
+EXECUTE FUNCTION classify_delegation_audit();
+$sbe_migration$);
+
 -- 먼저 전체 이력을 확인한다. 다른 버전의 설치나 중간이 비어 있는 이력에 덧쓰지 않는다.
 DO $sbe_init$
 DECLARE

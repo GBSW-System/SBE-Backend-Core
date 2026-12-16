@@ -6,7 +6,6 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClientException;
@@ -15,8 +14,8 @@ import tools.jackson.databind.JsonNode;
 
 /** 코어에서 위임 토큰의 소유자, 대상 서비스와 현재 권한을 확인한다. */
 public final class CoreDelegationClient {
-    /** Authorization 헤더 전체가 위임 토큰 형식과 맞을 때만 토큰 부분을 추출한다. */
-    private static final Pattern BEARER = Pattern.compile("Bearer (sbe_dlg_[A-Za-z0-9_-]{43})");
+    private static final String SCHEME = "Bearer ";
+    private static final String DELEGATION_PREFIX = SCHEME + "sbe_dlg_";
     /** 서비스 토큰이 설정된 배포에서만 제공되는 코어 연결이다. 값이 없으면 위임 검증 요청을 거절한다. */
     private final Optional<CoreApiClient> core;
     /** 코어가 반환한 위임 대상과 대조할 이 서비스의 ID다. */
@@ -38,9 +37,11 @@ public final class CoreDelegationClient {
      *
      * @param token 호출자가 제시한 사용자 위임 토큰
      * @param scope 이번 작업에 필요한 권한 이름
-     * @param weekOf 주간 수업 조회를 시작할 월요일. 다른 요청에서는 생략한다.
+     * @param weekOf 주간 학급 조회를 시작할 월요일. 다른 요청에서는 생략한다.
+     * @param requireStudent 학생 전용 요청에만 포함한다.
      */
-    private record Resolve(String token, String scope, @JsonInclude(JsonInclude.Include.NON_NULL) String weekOf) {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private record Resolve(String token, String scope, String weekOf, Boolean requireStudent) {
         /**
          * 위임 토큰이 로그에 노출되지 않도록 요청 객체의 문자열 표현을 제한한다.
          *
@@ -61,10 +62,18 @@ public final class CoreDelegationClient {
      * @throws ResponseStatusException 사용자 위임을 확인할 수 없는 경우
      */
     public long requireUser(String authorization, String requiredScope) {
-        if (requiredScope == null || requiredScope.isBlank()) {
-            throw new IllegalArgumentException("엔드포인트의 필수 위임 범위를 지정하세요.");
+        return resolve(authorization, requiredScope, null, false).get("userId").longValue();
+    }
+
+    /** 위임 검증과 학생 계정 확인을 한 번에 요청한다. 확인을 지원하지 않는 코어는 거부한다. */
+    public long requireStudent(String authorization, String requiredScope) {
+        var subject = resolve(authorization, requiredScope, null, true);
+        var student = subject.path("isStudent");
+        if (!student.isBoolean()) throw invalidSubject();
+        if (!student.booleanValue()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "학생 계정이 필요합니다.");
         }
-        return resolve(authorization, requiredScope, null).get("userId").longValue();
+        return subject.get("userId").longValue();
     }
 
     /**
@@ -85,10 +94,19 @@ public final class CoreDelegationClient {
      * @throws ResponseStatusException 사용자 위임을 확인할 수 없거나 주간 응답이 잘못된 경우
      */
     public List<DayClass> requireTimetableWeek(String authorization, LocalDate monday) {
+        return week(authorization, "timetable.self", monday);
+    }
+
+    /** 승인된 서비스에서 위임 사용자 본인의 날짜별 학급 배정을 조회한다. */
+    public List<DayClass> requireAcademicWeek(String authorization, LocalDate monday) {
+        return week(authorization, "academic.placements.self", monday);
+    }
+
+    private List<DayClass> week(String authorization, String scope, LocalDate monday) {
         if (monday == null || monday.getDayOfWeek() != DayOfWeek.MONDAY) {
-            throw new IllegalArgumentException("시간표 조회 기간은 월요일부터 시작합니다.");
+            throw new IllegalArgumentException("조회 기간은 월요일부터 시작합니다.");
         }
-        var days = resolve(authorization, "timetable.self", monday.toString()).path("days");
+        var days = resolve(authorization, scope, monday.toString(), false).path("days");
         if (!days.isArray() || days.size() != 7) {
             throw invalidSubject();
         }
@@ -113,11 +131,14 @@ public final class CoreDelegationClient {
      * @param authorization 요청의 Authorization 헤더 값
      * @param scope 확인할 권한 이름
      * @param weekOf 주간 배정 조회의 시작일. 일반 위임 확인에서는 null이다.
+     * @param student 학생 계정 확인이 필요한지 지정한다.
      * @return 사용자와 위임 대상 서비스가 일치한 코어 응답
      */
-    private JsonNode resolve(String authorization, String scope, String weekOf) {
-        var bearer = BEARER.matcher(authorization == null ? "" : authorization);
-        if (!bearer.matches()) {
+    private JsonNode resolve(String authorization, String scope, String weekOf, boolean student) {
+        if (scope == null || scope.isBlank()) {
+            throw new IllegalArgumentException("엔드포인트의 필수 위임 범위를 지정하세요.");
+        }
+        if (!isDelegationBearer(authorization)) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "사용자 위임 토큰이 필요합니다.");
         }
         if (core.isEmpty() || serviceId < 1) {
@@ -128,7 +149,7 @@ public final class CoreDelegationClient {
             // 서비스 계정 인증은 코어 전용 헤더로 전달하고 사용자의 위임 토큰은 본문에 담는다.
             return core.get().http().post().uri("/service-account/delegations/resolve")
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(new Resolve(bearer.group(1), scope, weekOf))
+                    .body(new Resolve(authorization.substring(SCHEME.length()), scope, weekOf, student ? true : null))
                     .exchange((request, response) -> {
                         var status = response.getStatusCode();
                         if (status.value() == 401 || status.value() == 403) {
@@ -152,6 +173,22 @@ public final class CoreDelegationClient {
         } catch (RestClientException e) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "코어 인증 서비스를 사용할 수 없습니다.");
         }
+    }
+
+    /** 두 위임 클라이언트에 같은 고정 길이와 Base64 URL 문자 규칙을 적용한다. */
+    static boolean isDelegationBearer(String authorization) {
+        if (authorization == null || authorization.length() != DELEGATION_PREFIX.length() + 43
+                || !authorization.startsWith(DELEGATION_PREFIX)) {
+            return false;
+        }
+        for (int i = DELEGATION_PREFIX.length(); i < authorization.length(); i++) {
+            char c = authorization.charAt(i);
+            if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+                    || c >= '0' && c <= '9' || c == '_' || c == '-')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

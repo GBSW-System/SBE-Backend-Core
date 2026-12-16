@@ -6,7 +6,10 @@ use url::{Host, Url};
 /// 코어 주소의 프록시 경로를 보존하고 `/api/sbe/`로 끝나는 기본 URL을 반환한다.
 /// 루프백을 제외하면 HTTPS를 요구하며 사용자 정보나 쿼리가 섞인 주소를 거부한다.
 pub fn core_api_base(input: &str) -> Result<Url> {
-    core_api_base_with_policy(input, std::env::var("SBE_ALLOW_LOOPBACK_HTTP").as_deref() == Ok("true"))
+    core_api_base_with_policy(
+        input,
+        std::env::var("SBE_ALLOW_LOOPBACK_HTTP").as_deref() == Ok("true"),
+    )
 }
 
 pub fn core_api_base_with_policy(input: &str, allow_loopback_http: bool) -> Result<Url> {

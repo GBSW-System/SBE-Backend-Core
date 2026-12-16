@@ -123,7 +123,7 @@ async fn student_moves_append_ordered_history_and_minimal_events(
         before_revision: None,
     };
     let page = api
-        .list_placements(request(input.clone(), "fixture-student-session"))
+        .list_placements(request(input, "fixture-student-session"))
         .await?
         .into_inner();
     assert_eq!(
@@ -140,7 +140,7 @@ async fn student_moves_append_ordered_history_and_minimal_events(
     assert!(!page.placements[0].recorded_at.is_empty());
     let their = ListPlacementsRequest {
         student_id: 9000,
-        ..input.clone()
+        ..input
     };
     assert_eq!(
         api.list_placements(request(their, "fixture-student-session"))

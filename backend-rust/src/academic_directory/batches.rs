@@ -146,7 +146,9 @@ pub(super) async fn preview(db: &mut PgConnection, actor: i64, b: Batch) -> Resu
     let id = Uuid::new_v4();
     let expires:time::OffsetDateTime=sqlx::query_scalar("INSERT INTO academic_batch_previews(id,actor_id,entries) VALUES($1,$2,$3) RETURNING expires_at")
         .bind(id).bind(actor).bind(json!({"batch":b,"fingerprint":fingerprint})).fetch_one(db).await.map_err(error)?;
-    Ok(json!({"batchId":id,"count":b.entries.len(),"expiresAt":expires.format(&time::format_description::well_known::Rfc3339).map_err(|_| Status::internal("만료 시간 형식 오류"))?,"kind":b.kind}))
+    Ok(
+        json!({"batchId":id,"count":b.entries.len(),"expiresAt":expires.format(&time::format_description::well_known::Rfc3339).map_err(|_| Status::internal("만료 시간 형식 오류"))?,"kind":b.kind}),
+    )
 }
 /// 작업자가 만든 미리보기를 잠그고 만료·기준 리비전을 확인한다. 이미 적용된 배치의 재요청에는 저장한 결과를 돌려준다.
 pub(super) async fn apply(db: &mut PgConnection, actor: i64, id: Uuid) -> Result<Value, Status> {

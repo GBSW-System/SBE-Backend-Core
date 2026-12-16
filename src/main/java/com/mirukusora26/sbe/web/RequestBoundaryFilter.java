@@ -85,8 +85,13 @@ public class RequestBoundaryFilter extends OncePerRequestFilter {
 
     /** 단일 Bearer 토큰의 형식을 검사한다. 쉼표는 여러 헤더가 합쳐진 값일 수 있다. */
     public static boolean isBearer(String value) {
-        return value != null && value.startsWith("Bearer ") && value.length() > 7
-                && value.substring(7).chars().allMatch(c -> c >= '!' && c <= '~' && c != ',');
+        final String prefix = "Bearer ";
+        if (value == null || value.length() <= prefix.length() || !value.startsWith(prefix)) return false;
+        for (int i = prefix.length(); i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '!' || c > '~' || c == ',') return false;
+        }
+        return true;
     }
 
     @Override

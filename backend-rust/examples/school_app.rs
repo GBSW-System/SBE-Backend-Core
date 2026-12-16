@@ -14,12 +14,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use time::{Date, Duration as Days};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{env, time::Duration};
+use time::{Date, Duration as Days};
 use uuid::Uuid;
 
 #[path = "school_app/applications.rs"]
@@ -165,12 +165,28 @@ fn cursor(p: &Page) -> Result<i64, ApiError> {
     }
 }
 /// 조회 결과를 최대 50개로 자르고 마지막 ID와 다음 페이지 존재 여부를 JSON에 담는다.
-async fn audit_page(db: &mut sqlx::PgConnection, actor: i64, headers: &HeaderMap, items: &[Value]) -> Result<(), sqlx::Error> {
-    let ids: Vec<i64> = items.iter().take(50).filter_map(|row| row["id"].as_i64()).collect();
-    let request_id = headers.get("x-request-id").and_then(|v|v.to_str().ok())
-        .and_then(|v|Uuid::parse_str(v).ok()).unwrap_or_else(Uuid::new_v4);
+async fn audit_page(
+    db: &mut sqlx::PgConnection,
+    actor: i64,
+    headers: &HeaderMap,
+    items: &[Value],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = items
+        .iter()
+        .take(50)
+        .filter_map(|row| row["id"].as_i64())
+        .collect();
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .unwrap_or_else(Uuid::new_v4);
     sqlx::query("INSERT INTO admin_read_audit(actor_id,request_id,viewed_ids) VALUES($1,$2,$3)")
-        .bind(actor).bind(request_id).bind(ids).execute(db).await?;
+        .bind(actor)
+        .bind(request_id)
+        .bind(ids)
+        .execute(db)
+        .await?;
     Ok(())
 }
 
@@ -181,11 +197,17 @@ fn listing(mut items: Vec<Value>) -> Json<Value> {
 }
 
 fn mount_routes(base_path: &str, routes: Router<App>) -> Result<Router<App>> {
-    ensure!(base_path.strip_prefix('/').is_some_and(|path| {
-        path.split('/').all(|segment| !segment.is_empty() && segment.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
-        }))
-    }), "SCHOOL_APP_BASE_PATH에는 슬래시로 나눈 경로만 지정하세요.");
+    ensure!(
+        base_path.strip_prefix('/').is_some_and(|path| {
+            path.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+        }),
+        "SCHOOL_APP_BASE_PATH에는 슬래시로 나눈 경로만 지정하세요."
+    );
     Ok(Router::new().nest(base_path, routes))
 }
 
@@ -241,19 +263,26 @@ async fn main() -> Result<()> {
             .build()?,
     };
     let addr: std::net::SocketAddr = env::var("SCHOOL_APP_LISTEN")
-        .unwrap_or_else(|_| "127.0.0.1:8090".into()).parse()?;
-    ensure!(addr.ip().is_loopback(), "예제 HTTP 리스너는 루프백에만 열 수 있습니다. 외부 접근에는 HTTPS 프록시를 사용하세요.");
+        .unwrap_or_else(|_| "127.0.0.1:8090".into())
+        .parse()?;
+    ensure!(
+        addr.ip().is_loopback(),
+        "예제 HTTP 리스너는 루프백에만 열 수 있습니다. 외부 접근에는 HTTPS 프록시를 사용하세요."
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(
         listener,
         app.layer(DefaultBodyLimit::max(384 * 1024))
-            .layer(axum::middleware::from_fn(|mut request: axum::extract::Request, next: axum::middleware::Next| async move {
-                let id = axum::http::HeaderValue::from_str(&Uuid::new_v4().to_string()).expect("UUID is ASCII");
-                request.headers_mut().insert("x-request-id", id.clone());
-                let mut response = next.run(request).await;
-                response.headers_mut().insert("x-request-id", id);
-                response
-            }))
+            .layer(axum::middleware::from_fn(
+                |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let id = axum::http::HeaderValue::from_str(&Uuid::new_v4().to_string())
+                        .expect("UUID is ASCII");
+                    request.headers_mut().insert("x-request-id", id.clone());
+                    let mut response = next.run(request).await;
+                    response.headers_mut().insert("x-request-id", id);
+                    response
+                },
+            ))
             .layer(axum::middleware::map_response(
                 |mut res: Response| async move {
                     res.headers_mut().insert(

@@ -204,6 +204,168 @@ async fn delegation_rechecks_scope_resource_session_and_user_permission(
     Ok(())
 }
 
+/// 두 서비스가 승인된 같은 학적 기능을 사용하더라도 위임 토큰과 서비스 권한은 공유하지 않는다.
+#[sqlx::test(migrations = "./migrations")]
+async fn self_placements_are_scoped_and_preserve_legacy_week(pool: PgPool) -> anyhow::Result<()> {
+    const SCOPE: &str = "academic.placements.self";
+    let api = setup(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO service_account_permissions(service_account_id,permission_id)
+         SELECT a.id,p.id FROM service_accounts a CROSS JOIN permissions p
+         WHERE a.id IN (61,62) AND p.code IN ('service-account.academic.placements.self','service-account.timetable.self');
+         INSERT INTO enrollments(id,student_id,academic_year,class_id,placement_revision,student_number)
+         VALUES (11,902,2026,42,2,1);",
+    )
+    .execute(&pool)
+    .await?;
+    let monday: time::Date = sqlx::query_scalar("SELECT date_trunc('week',CURRENT_DATE)::date - 7")
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO enrollment_placement_history(enrollment_id,revision,class_id,status,effective_date)
+         VALUES (11,1,41,'ENROLLED',$1::date+1),(11,2,42,'ENROLLED',$1::date+3)",
+    )
+    .bind(monday)
+    .execute(&pool)
+    .await?;
+    let issue = |service_id, scope: &str| {
+        api.delegate(call(
+            DelegationRequest {
+                service_id,
+                scope: scope.to_owned(),
+                class_id: None,
+            },
+            "child",
+        ))
+    };
+    // 요청한 날짜가 수요일이어도 월요일부터 7일이며, 화요일 첫 배정과 목요일 반 이동을 반영한다.
+    let request = |token, scope: &str| ResolveRequest {
+        token,
+        scope: scope.to_owned(),
+        week_of: Some((monday + time::Duration::days(2)).to_string()),
+        ..Default::default()
+    };
+    let first = request(issue(80, SCOPE).await?.into_inner().token, SCOPE);
+    let second = request(issue(81, SCOPE).await?.into_inner().token, SCOPE);
+    let legacy = request(
+        issue(80, "timetable.self").await?.into_inner().token,
+        "timetable.self",
+    );
+    let subject = api.resolve(call(first.clone(), "svc")).await?.into_inner();
+    assert_eq!(
+        (subject.user_id, subject.service_id, subject.is_student),
+        (902, 80, Some(true))
+    );
+    assert_eq!(subject.class_id, Some(42));
+    assert_eq!(subject.days.len(), 7);
+    assert_eq!(subject.days[0].date, monday.to_string());
+    assert_eq!(
+        subject
+            .days
+            .iter()
+            .map(|day| day.class_id)
+            .collect::<Vec<_>>(),
+        [
+            None,
+            Some(41),
+            Some(41),
+            Some(42),
+            Some(42),
+            Some(42),
+            Some(42)
+        ]
+    );
+    assert_eq!(
+        api.resolve(call(legacy, "svc")).await?.into_inner(),
+        subject
+    );
+    let other = api
+        .resolve(call(second.clone(), "other"))
+        .await?
+        .into_inner();
+    assert_eq!(other.service_id, 81);
+    assert_eq!(other.days, subject.days);
+    for (request, token) in [
+        (first.clone(), "other"),
+        (second.clone(), "svc"),
+        (request(first.token.clone(), "timetable.self"), "svc"),
+    ] {
+        assert_eq!(
+            api.resolve(call(request, token)).await.unwrap_err().code(),
+            Code::Unauthenticated
+        );
+    }
+    sqlx::query(
+        "DELETE FROM service_account_permissions g USING permissions p
+         WHERE g.permission_id=p.id AND g.service_account_id=61 AND p.code='service-account.academic.placements.self'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        api.resolve(call(first, "svc")).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        issue(80, SCOPE).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        api.resolve(call(second, "other")).await?.into_inner(),
+        other
+    );
+    Ok(())
+}
+
+/// 본인 확인용 토큰은 학생 여부만 확인할 수 있고, 정책 확대 후에도 배정 정보를 새로 얻지 못한다.
+#[sqlx::test(migrations = "./migrations")]
+async fn identity_delegation_does_not_inherit_placement_access(pool: PgPool) -> anyhow::Result<()> {
+    let api = setup(&pool).await?;
+    sqlx::query(
+        "INSERT INTO service_account_permissions(service_account_id,permission_id)
+         SELECT 61,id FROM permissions WHERE code='service-account.oj.self'",
+    )
+    .execute(&pool)
+    .await?;
+    let issue = |user| {
+        api.delegate(call(
+            DelegationRequest {
+                service_id: 80,
+                scope: "oj.self".into(),
+                class_id: None,
+            },
+            user,
+        ))
+    };
+    let mut request = ResolveRequest {
+        scope: "oj.self".into(),
+        ..Default::default()
+    };
+    for (user, student) in [("teacher", false), ("child", true)] {
+        request.token = issue(user).await?.into_inner().token;
+        let subject = api
+            .resolve(call(request.clone(), "svc"))
+            .await?
+            .into_inner();
+        assert_eq!(subject.is_student, Some(student));
+        assert!(subject.class_id.is_none() && subject.days.is_empty());
+    }
+    request.week_of = Some("2026-04-01".into());
+    assert_eq!(
+        api.resolve(call(request.clone(), "svc"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    sqlx::query("UPDATE permissions SET delegation_self_placements=TRUE WHERE code='service-account.oj.self'")
+        .execute(&pool).await?;
+    assert_eq!(
+        api.resolve(call(request, "svc")).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    Ok(())
+}
+
 /// 카탈로그에서 새 위임 정책을 추가하고 기존 토큰에 정책 변경을 적용한다.
 #[sqlx::test(migrations = "./migrations")]
 async fn delegation_follows_new_catalog_policy(pool: PgPool) -> anyhow::Result<()> {
@@ -253,7 +415,10 @@ async fn delegation_follows_new_catalog_policy(pool: PgPool) -> anyhow::Result<(
         scope: "exports.publish".into(),
         ..Default::default()
     };
-    let subject = api.resolve(call(resolved.clone(), "svc")).await?.into_inner();
+    let subject = api
+        .resolve(call(resolved.clone(), "svc"))
+        .await?
+        .into_inner();
     assert_eq!((subject.user_id, subject.service_id), (901, 80));
     sqlx::query(
         "UPDATE permissions SET delegation_enabled=FALSE, delegation_user_permission_id=NULL
