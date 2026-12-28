@@ -185,6 +185,7 @@ pub(crate) async fn require_service(
 }
 
 /// 서비스 계정 인증 당시의 소유 서비스와 계정 ID, 자격 증명 및 서비스 상태의 버전을 담는다.
+#[derive(sqlx::FromRow)]
 pub(crate) struct ServiceCredential {
     pub(crate) service_id: i64,
     pub(crate) account_id: i64,
@@ -200,33 +201,24 @@ pub(crate) async fn require_service_account(
     hash: &[u8; 32],
     scope: &str,
 ) -> Result<ServiceCredential, Status> {
-    let (service_id, account_id, credential_revision, lifecycle_revision) =
-        sqlx::query_as::<_, (i64, i64, i64, i64)>(
-            "SELECT a.service_id, a.id, a.credential_revision, s.lifecycle_revision
-             FROM service_accounts a JOIN services s ON s.id=a.service_id
-             WHERE a.token_hash=$1 AND a.status='ACTIVE' AND s.status='ACTIVE' FOR SHARE OF s,a",
-        )
-        .bind(hash.as_slice())
-        .fetch_optional(&mut *db)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| Status::unauthenticated("유효한 서비스 자격 증명이 필요합니다."))?;
+    let account =
+        sqlx::query_as::<_, ServiceCredential>(include_str!("school_services/lock_account.sql"))
+            .bind(hash.as_slice())
+            .fetch_optional(&mut *db)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| Status::unauthenticated("유효한 서비스 자격 증명이 필요합니다."))?;
     // 잠금을 기다린 동안 커밋된 범위 변경은 다음 SQL 문의 새 스냅샷에서 확인한다.
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM service_account_permissions g JOIN permissions p ON p.id=g.permission_id
          WHERE g.service_account_id=$1 AND p.code=$2 AND p.service_id IS NULL AND p.is_system AND p.is_active)",
-    ).bind(account_id).bind(format!("{SERVICE_SCOPE_PREFIX}{scope}")).fetch_one(db).await.map_err(db_error)?;
+    ).bind(account.account_id).bind(format!("{SERVICE_SCOPE_PREFIX}{scope}")).fetch_one(db).await.map_err(db_error)?;
     if !allowed {
         return Err(Status::permission_denied(
             "이 서비스 계정의 권한이 부족합니다.",
         ));
     }
-    Ok(ServiceCredential {
-        service_id,
-        account_id,
-        credential_revision,
-        lifecycle_revision,
-    })
+    Ok(account)
 }
 
 #[tonic::async_trait]

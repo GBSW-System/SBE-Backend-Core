@@ -183,9 +183,16 @@
         view.root.setAttribute('aria-busy', 'true');
         status(view.message, '불러오는 중…');
         try {
-            const result = await loaders[id]({token: active.token, signal: request.signal});
+            let preview;
+            const showPreview = (rows) => {
+                if (!current()) return;
+                preview = rows;
+                view.list.replaceChildren(...rows);
+                if (id === 'inbox') unreadCount.hidden = true;
+            };
+            const result = await loaders[id]({token: active.token, signal: request.signal}, showPreview);
             if (!current()) return;
-            view.list.replaceChildren(...result.rows);
+            if (preview !== result.rows) view.list.replaceChildren(...result.rows);
             status(view.message, [notice, result.message].filter(Boolean).join(' '), result.failed);
             if (id === 'inbox') {
                 unreadCount.hidden = result.count == null;
@@ -238,24 +245,46 @@
         if (results.every((item) => item.status === 'rejected')) throw results[0].reason;
     }
 
-    async function loadInbox(options) {
-        const results = await Promise.allSettled([
-            api('me/notifications?limit=6', options).then(entries),
-            api('me/notifications/unread-count', options).then((response) => {
-                if (!Number.isSafeInteger(response?.count) || response.count < 0) throw new Error('Invalid count');
-                return response.count;
-            })
-        ]);
-        requiredSession(results);
-        const [list, count] = results;
-        const rows = (list.value ?? []).map((item) => {
-            const label = text(item.label, '학교 알림');
-            const button = item.readAtUnixSeconds == null && validId(item.id)
-                ? action('읽음 표시', label, 'inbox', 'me/notifications/' + item.id + '/read') : null;
-            return row(label, time(item.createdAtUnixSeconds), button);
+    function notificationRow(item) {
+        const label = text(item.label, '학교 알림');
+        const button = item.readAtUnixSeconds == null && validId(item.id)
+            ? action('읽음 표시', label, 'inbox', 'me/notifications/' + item.id + '/read') : null;
+        return row(label, time(item.createdAtUnixSeconds), button);
+    }
+
+    async function loadInbox(options, showPreview) {
+        const active = session;
+        const loadCount = async () => {
+            options.signal.throwIfAborted();
+            const response = await api('me/notifications/unread-count', options);
+            if (!Number.isSafeInteger(response?.count) || response.count < 0) throw new Error('Invalid count');
+            return response.count;
+        };
+        const page = api('me/notifications?limit=6', options).then((response) => {
+            const items = entries(response);
+            const rows = items.map(notificationRow);
+            // 전체 알림이 첫 페이지에 있으면 같은 응답에서 정확한 수를 얻는다.
+            const complete = response.nextBeforeId == null && items.length === response.items.length;
+            const count = complete ? items.filter((item) => item.readAtUnixSeconds == null).length : null;
+            if (!complete && !active.needsInboxCount) showPreview(rows);
+            return {rows, count};
         });
-        const failed = results.some((item) => item.status === 'rejected');
-        return {rows, count: count.value, failed,
+        // 다음 페이지가 있거나 목록 조회가 실패했다면 이후 새로고침은 병렬 처리한다.
+        const total = active.needsInboxCount ? loadCount() : page.then(
+            ({count}) => count ?? loadCount(),
+            (error) => {
+                if (error.status === 401) throw error;
+                return loadCount();
+            }
+        );
+        const results = await Promise.allSettled([page, total]);
+        requiredSession(results);
+        const [list, unread] = results;
+        if (!options.signal.aborted) active.needsInboxCount = list.value?.count == null;
+        const rows = list.value?.rows ?? [];
+        const count = list.value?.count ?? unread.value;
+        const failed = !list.value || count == null;
+        return {rows, count, failed,
             message: failed ? '알림함 일부를 불러오지 못했어요.' : rows.length ? '' : '받은 알림이 없어요.'};
     }
 
