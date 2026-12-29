@@ -4,6 +4,9 @@ plugins {
     id("io.spring.dependency-management") version "1.1.7"
 }
 
+// GHSA-hjgg-fgrg-v37h 수정 버전이 Spring Boot BOM에 반영될 때까지 사용한다.
+extra["tomcat.version"] = "11.0.30"
+
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(25)
 }

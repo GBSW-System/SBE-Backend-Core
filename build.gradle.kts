@@ -16,6 +16,9 @@ group = "com.mirukusora26"
 version = "0.0.1-SNAPSHOT"
 description = "SBackEnd"
 
+// GHSA-hjgg-fgrg-v37h 수정 버전이 Spring Boot BOM에 반영될 때까지 사용한다.
+extra["tomcat.version"] = "11.0.30"
+
 springBoot {
     mainClass.set("com.mirukusora26.sbe.SBackEndApplication")
 }
