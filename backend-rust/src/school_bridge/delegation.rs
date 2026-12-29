@@ -6,16 +6,32 @@ use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+#[derive(sqlx::FromRow)]
 struct DelegationPolicy {
+    // 비활성 권한은 부여 목록과 일치할 수 없도록 ID를 반환하지 않는다.
+    active_permission_id: Option<i64>,
     user_permission: Option<String>,
     self_placements: bool,
+    // 발급에는 서비스 토큰이 없다. 검증 때는 세 값이 모두 있어야 활성 계정이다.
+    service_id: Option<i64>,
+    account_id: Option<i64>,
+    roster_scope_revision: Option<i64>,
 }
 
-/// 학급 제약, 사용자에게 필요한 전역 권한과 본인 배정 조회 허용 여부를 함께 확인한다.
+#[derive(sqlx::FromRow)]
+struct DelegatedIdentity {
+    user_id: Option<i64>,
+    token_hash: Option<Vec<u8>>,
+    is_student: Option<bool>,
+}
+
+/// 활성 계정을 찾지 못해도 정책을 반환해 잘못된 범위·날짜를 인증 오류보다 먼저 판정한다.
+/// 계정 권한은 잠금 대기 중 회수될 수 있으므로 여기서 읽지 않는다.
 async fn delegation_policy(
     db: &mut PgConnection,
     scope: &str,
     class: Option<i64>,
+    service_hash: Option<&[u8; 32]>,
 ) -> Result<DelegationPolicy, Status> {
     let invalid = || Status::invalid_argument("지원하지 않는 작업 또는 대상 학급입니다.");
     let valid_class = if scope == "roster.delegated" {
@@ -26,21 +42,53 @@ async fn delegation_policy(
     if !valid_class || !crate::school_services::valid_service_scope(scope) {
         return Err(invalid());
     }
-    let (user_permission, self_placements) = sqlx::query_as(
-        "SELECT required.code::text, scope.delegation_self_placements FROM permissions AS scope
-         LEFT JOIN permissions AS required ON required.id=scope.delegation_user_permission_id
-         WHERE scope.code COLLATE \"C\"=$1 AND scope.service_id IS NULL AND scope.is_system AND scope.delegation_enabled
-         FOR SHARE OF scope",
-    )
+    sqlx::query_as(concat!(
+        "WITH policy AS (
+            SELECT CASE WHEN scope.is_active THEN scope.id END AS active_permission_id,
+                   required.code::text AS user_permission,
+                   scope.delegation_self_placements AS self_placements
+            FROM permissions AS scope
+            LEFT JOIN permissions AS required ON required.id=scope.delegation_user_permission_id
+            WHERE scope.code COLLATE \"C\"=$2 AND scope.service_id IS NULL
+              AND scope.is_system AND scope.delegation_enabled
+            FOR SHARE OF scope
+         )
+         SELECT policy.*, account.service_id, account.account_id, account.roster_scope_revision
+         FROM policy LEFT JOIN (",
+        include_str!("../school_services/lock_account.sql"),
+        ") account ON TRUE"
+    ))
+    .bind(service_hash.map(|hash| hash.as_slice()))
     .bind(format!("service-account.{scope}"))
     .fetch_optional(db)
     .await
     .map_err(db_error)?
-    .ok_or_else(invalid)?;
-    Ok(DelegationPolicy {
-        user_permission,
-        self_placements,
-    })
+    .ok_or_else(invalid)
+}
+
+/// 그룹 교사 위임은 범용 사용자 확인 API로 소비할 때도 같은 프로필 조건을 적용한다.
+/// 시스템 권한을 일괄 부여받은 일반 계정에는 교사 자격이 생기지 않는다.
+async fn check_subject(
+    db: &mut PgConnection,
+    hash: &[u8; 32],
+    user: i64,
+    scope: &str,
+    required: Option<&str>,
+) -> Result<(), Status> {
+    if let Some(permission) = required {
+        require_global(db, hash, permission).await?;
+    }
+    if scope == "groups.teach" {
+        sqlx::query("SELECT user_id FROM directory_teachers WHERE user_id=$1")
+            .bind(user)
+            .fetch_optional(db)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| {
+                Status::permission_denied("활성 교사 계정과 그룹 업무 권한이 필요합니다.")
+            })?;
+    }
+    Ok(())
 }
 
 /// 사용자가 해당 학급의 담임이며 서비스에도 그 학급의 명단 열람이 승인됐는지 검사한다.
@@ -66,18 +114,24 @@ pub(super) async fn issue(
     rid: Uuid,
     r: DelegationRequest,
 ) -> Result<Delegation, Status> {
-    let policy = delegation_policy(db, &r.scope, r.class_id).await?;
+    let policy = delegation_policy(db, &r.scope, r.class_id, None).await?;
     let (session,user,session_expiry):(i64,i64,OffsetDateTime)=sqlx::query_as("SELECT s.id,s.user_id,s.expires_at FROM user_sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR UPDATE OF s FOR SHARE OF u")
         .bind(hash.as_slice()).fetch_optional(&mut *db).await.map_err(db_error)?.ok_or_else(||Status::unauthenticated("유효한 세션이 필요합니다."))?;
-    let scope_revision:i64=sqlx::query_scalar("SELECT s.roster_scope_revision FROM services s WHERE s.id=$1 AND s.status='ACTIVE' AND EXISTS(
-        SELECT FROM service_accounts a JOIN service_account_permissions g ON g.service_account_id=a.id JOIN permissions p ON p.id=g.permission_id
-        WHERE a.service_id=s.id AND a.status='ACTIVE' AND p.code=$2 AND p.is_system AND p.is_active AND p.service_id IS NULL) FOR SHARE OF s")
-        .bind(r.service_id).bind(format!("service-account.{}",r.scope)).fetch_optional(&mut *db).await.map_err(db_error)?
-        .ok_or_else(||Status::permission_denied("서비스에 승인된 작업이 아닙니다."))?;
-    if let Some(permission) = policy.user_permission {
-        require_global(db, hash, &permission).await?;
-    }
+    let scope_revision: i64 = sqlx::query_scalar(
+        "SELECT s.roster_scope_revision FROM services s
+         WHERE s.id=$1 AND s.status='ACTIVE' AND EXISTS(
+            SELECT FROM service_accounts a JOIN service_account_permissions g ON g.service_account_id=a.id
+            WHERE a.service_id=s.id AND a.status='ACTIVE' AND g.permission_id=$2)
+         FOR SHARE OF s",
+    )
+    .bind(r.service_id)
+    .bind(policy.active_permission_id)
+    .fetch_optional(&mut *db)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| Status::permission_denied("서비스에 승인된 작업이 아닙니다."))?;
+    check_subject(db, hash, user, &r.scope, policy.user_permission.as_deref()).await?;
     if let Some(class) = r.class_id {
         class_access(db, user, r.service_id, class).await?
     }
@@ -142,32 +196,59 @@ pub(crate) async fn resolve_with_permission(
     r: &ResolveRequest,
     user_permission: Option<&str>,
 ) -> Result<Subject, Status> {
-    let policy = delegation_policy(db, &r.scope, r.class_id).await?;
+    let policy = delegation_policy(db, &r.scope, r.class_id, Some(hash)).await?;
     if r.week_of.is_some() && !policy.self_placements {
         return Err(Status::invalid_argument(
             "본인 학급 배정 조회에만 날짜를 지정할 수 있습니다.",
         ));
     }
-    let account = crate::school_services::require_service_account(db, hash, &r.scope).await?;
-    let service = account.service_id;
-    if r.token.len() != 51 || !r.token.starts_with("sbe_dlg_") {
+    let (Some(service), Some(account_id), Some(revision)) = (
+        policy.service_id,
+        policy.account_id,
+        policy.roster_scope_revision,
+    ) else {
+        return Err(Status::unauthenticated(
+            "유효한 서비스 자격 증명이 필요합니다.",
+        ));
+    };
+    let digest = (r.token.len() == 51 && r.token.starts_with("sbe_dlg_"))
+        .then(|| Sha256::digest(r.token.as_bytes()));
+    // 정책 행을 잠갔으므로 권한 코드 대신 같은 ID로 현재 계정의 부여 여부를 검사한다.
+    // 권한이 없으면 행 자체가 없고, 권한은 있지만 위임이 유효하지 않으면 열이 NULL이다.
+    let identity = sqlx::query_as::<_, DelegatedIdentity>(include_str!("resolve.sql"))
+        .bind(account_id)
+        .bind(policy.active_permission_id)
+        .bind(digest.as_ref().map(|d| &d[..]))
+        .bind(service)
+        .bind(&r.scope)
+        .bind(r.class_id)
+        .bind(policy.self_placements)
+        .bind(revision)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::permission_denied("이 서비스 계정의 권한이 부족합니다."))?;
+    if digest.is_none() {
         return Err(Status::unauthenticated("유효한 위임 토큰이 필요합니다."));
     }
-    let digest = Sha256::digest(r.token.as_bytes());
-    // 학급 승인이 바뀌면 발급 시점의 버전이 달라져, 만료 전이라도 기존 학급 위임을 사용할 수 없다.
-    let (user,session_hash,is_student):(i64,Vec<u8>,bool)=sqlx::query_as("SELECT s.user_id,s.token_hash,u.account_type='STUDENT' FROM user_delegations d JOIN user_sessions s ON s.id=d.session_id JOIN users u ON u.id=s.user_id
-        JOIN services svc ON svc.id=d.service_id WHERE d.token_hash=$1 AND d.service_id=$2 AND d.scope=$3
-        AND d.self_placements=$5
-        AND d.class_id IS NOT DISTINCT FROM $4 AND (d.class_id IS NULL OR d.scope_revision=svc.roster_scope_revision)
-        AND d.expires_at>statement_timestamp() AND s.revoked_at IS NULL AND s.expires_at>statement_timestamp() AND u.status='ACTIVE' FOR SHARE OF s,u")
-        .bind(&digest[..]).bind(service).bind(&r.scope).bind(r.class_id).bind(policy.self_placements).fetch_optional(&mut *db).await.map_err(db_error)?
-        .ok_or_else(||Status::unauthenticated("현재 작업에 유효한 위임 토큰이 필요합니다."))?;
+    let (Some(user), Some(session_hash), Some(is_student)) =
+        (identity.user_id, identity.token_hash, identity.is_student)
+    else {
+        return Err(Status::unauthenticated(
+            "현재 작업에 유효한 위임 토큰이 필요합니다.",
+        ));
+    };
     let session_hash = session_hash
         .try_into()
         .map_err(|_| Status::internal("세션 검증 실패"))?;
-    if let Some(permission) = policy.user_permission {
-        require_global(db, &session_hash, &permission).await?;
-    }
+    check_subject(
+        db,
+        &session_hash,
+        user,
+        &r.scope,
+        policy.user_permission.as_deref(),
+    )
+    .await?;
     if let Some(permission) = user_permission {
         require_global(db, &session_hash, permission).await?;
     }
@@ -185,7 +266,7 @@ pub(crate) async fn resolve_with_permission(
     }
     sqlx::query("INSERT INTO audit_logs(request_id,actor_type,actor_user_id,actor_service_account_id,service_id,event_type,action,resource_type,resource_id,result)
         VALUES($1,'SERVICE',$2,$3,$4,'ACCESS','delegation.used',$5,$6,'SUCCESS')")
-        .bind(rid.to_string()).bind(user).bind(account.account_id).bind(service).bind(&r.scope).bind(class_id.map(|v|v.to_string())).execute(&mut *db).await.map_err(db_error)?;
+        .bind(rid.to_string()).bind(user).bind(account_id).bind(service).bind(&r.scope).bind(class_id.map(|v|v.to_string())).execute(&mut *db).await.map_err(db_error)?;
     let days = if let Some(raw) = &r.week_of {
         let date = time::Date::parse(
             raw,

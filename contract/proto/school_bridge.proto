@@ -13,6 +13,19 @@ service SchoolBridge {
   rpc Delegate(DelegationRequest) returns (Delegation);
   rpc Resolve(ResolveRequest) returns (Subject);
   rpc DelegatedRoster(ResolveRequest) returns (RosterPage);
+  // 학사 관리자 전용 그룹·공유 관리. 원본 ID와 통합 디렉터리 ID를 구분한다.
+  rpc ResolveDirectoryGroup(DirectorySource) returns (DirectoryGroup);
+  rpc CreateDirectoryGroup(NewDirectoryGroup) returns (DirectoryGroup);
+  rpc ReplaceDirectoryMembers(DirectoryMembership) returns (DirectoryGroup);
+  rpc SetDirectoryGrant(DirectoryGrant) returns (DirectoryGroup);
+  // 서비스 인증에 더해 단기 사용자 위임이 필요한 조회·선택 요청.
+  rpc FindDirectoryGroups(DirectorySearch) returns (DirectoryGroups);
+  rpc FindDirectoryUsers(DirectorySearch) returns (DirectoryUsers);
+  rpc ResolveDirectoryUsers(DirectoryIds) returns (DirectoryUsers);
+  rpc CreateDirectorySelection(DirectorySelection) returns (DirectoryUsers);
+  rpc MyDirectorySelections(DirectorySelf) returns (DirectoryMatches);
+  // 서비스 동기화에는 원 교사, 위임 조회에는 현재 교사의 권한도 함께 검사한다.
+  rpc ReadDirectorySelection(DirectoryRead) returns (DirectoryUsers);
 }
 message RosterScope { int64 service_id=1; int64 class_id=2; bool granted=3; optional int64 expected_revision=4; }
 message ScopeVersion { int64 revision=1; }
@@ -27,3 +40,33 @@ message Subject { int64 user_id=1; int64 service_id=2; optional int64 class_id=3
 message ScopeListRequest { int64 service_id=1; int64 after_class_id=2; }
 message ScopeList { int64 revision=1; repeated int64 class_ids=2; bool has_more=3; }
 message DayClass { string date=1; optional int64 class_id=2; }
+
+message DirectorySource { string kind=1; int64 source_id=2; }
+message NewDirectoryGroup { string name=1; repeated int64 user_ids=2; }
+message DirectoryMembership { int64 group_id=1; int64 expected_revision=2; repeated int64 user_ids=3; }
+message DirectoryGrant {
+  int64 group_id=1;
+  oneof target { int64 teacher_id=2; int64 service_id=3; }
+  bool granted=4;
+  optional int64 expires_at_unix_seconds=5;
+}
+message DirectoryGroup { int64 group_id=1; string kind=2; string name=3; int64 revision=4; }
+message DirectoryUser { int64 user_id=1; string name=2; }
+message DirectorySearch {
+  string token=1; string query=2; string kind=3; optional int64 group_id=4;
+  int64 after_id=5; int32 limit=6;
+}
+message DirectoryIds { string token=1; repeated int64 user_ids=2; int64 after_id=3; int32 limit=4; }
+message DirectoryGroups { repeated DirectoryGroup items=1; optional int64 next_after_id=2; }
+message DirectoryUsers { repeated DirectoryUser items=1; optional int64 next_after_id=2; optional string selection_id=3; }
+message DirectorySelection {
+  string token=1; repeated int64 group_ids=2; repeated int64 user_ids=3;
+  repeated int64 exclude_user_ids=4; string mode=5; int32 limit=6;
+}
+message DirectoryRead {
+  string selection_id=1; int64 after_id=2; int32 limit=3;
+  // 생략은 서비스 동기화, 지정은 현재 조회자의 groups.teach 위임이다.
+  optional string token=4;
+}
+message DirectorySelf { string token=1; }
+message DirectoryMatches { repeated string selection_ids=1; }

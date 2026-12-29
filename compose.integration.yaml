@@ -1,0 +1,133 @@
+# scripts/integration/stack.py supplies an isolated build tree, credentials and project name.
+# No host ports. App traffic stays on the shared loopback, PostgreSQL on an internal bridge.
+x-java: &java
+  image: eclipse-temurin:25-jre
+  network_mode: service:probe
+  entrypoint: ["/bin/sh", "-ec", "set -a; . /settings/env; exec java -Xmx320m -XX:ActiveProcessorCount=2 -jar /app.jar"]
+  user: "10001"
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  healthcheck: &tcp
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+    interval: 2s
+    timeout: 3s
+    retries: 45
+
+services:
+  db:
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "log_min_error_statement=panic"]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/password
+    secrets: [password]
+    volumes: [data:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+
+  probe:
+    init: true
+    build:
+      context: scripts/integration
+      dockerfile: Probe.Dockerfile
+    depends_on:
+      db: {condition: service_healthy}
+    secrets: [password]
+    volumes:
+      - ./scripts/integration:/suite:ro
+      - rust-config:/settings/rust
+      - gateway-config:/settings/gateway
+      - slbe-config:/settings/slbe
+      - soj-config:/settings/soj
+      - worker-config:/settings/worker
+      - problems:/problems
+    tmpfs: [/state]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:9090/count', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rust:
+    build:
+      context: ${SBE_LAB:?Run scripts/integration/stack.py}/rust
+      dockerfile: Rust.Dockerfile
+    network_mode: service:probe
+    depends_on:
+      probe: {condition: service_healthy}
+    volumes: [rust-config:/settings:ro]
+    entrypoint: ["/bin/sh", "-ec", "set -a; . /settings/env; exec sbe-backend"]
+    healthcheck:
+      <<: *tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/50051"]
+
+  gateway:
+    <<: *java
+    depends_on:
+      rust: {condition: service_healthy}
+    volumes:
+      - gateway-config:/settings:ro
+      - ${SBE_LAB}/SBackEnd.jar:/app.jar:ro
+
+  slbe:
+    <<: *java
+    profiles: [mock, judge]
+    depends_on:
+      gateway: {condition: service_healthy}
+    volumes:
+      - slbe-config:/settings:ro
+      - ${SBE_LAB}/SLBE.jar:/app.jar:ro
+    healthcheck:
+      <<: *tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081"]
+
+  soj:
+    <<: *java
+    profiles: [mock, judge]
+    depends_on:
+      gateway: {condition: service_healthy}
+    volumes:
+      - soj-config:/settings:ro
+      - ${SBE_LAB}/SOJ.jar:/app.jar:ro
+      - problems:/problems
+    healthcheck:
+      <<: *tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8082"]
+
+  worker:
+    profiles: [judge]
+    build: ${SBE_LAB}/judge
+    network_mode: service:probe
+    depends_on:
+      soj: {condition: service_healthy}
+    volumes: [worker-config:/settings:ro, problems:/problems:ro]
+    cap_drop: [ALL]
+    cap_add: [SYS_PTRACE]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 96
+    mem_limit: 512m
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - >-
+        set -a; . /settings/env; exec /usr/bin/tini -- /opt/dmoj/bin/python
+        /etc/soj/run.py -c /etc/soj/judge.yml --no-ansi -e PY3 -p 9999 127.0.0.1
+
+networks:
+  default:
+    internal: true
+
+secrets:
+  password:
+    file: ${SBE_LAB}/password
+
+volumes:
+  data:
+  rust-config:
+  gateway-config:
+  slbe-config:
+  soj-config:
+  worker-config:
+  problems:

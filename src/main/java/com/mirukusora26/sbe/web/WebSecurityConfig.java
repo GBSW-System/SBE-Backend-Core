@@ -5,6 +5,7 @@ import com.mirukusora26.sbe.academic.AcademicDirectoryController;
 import com.mirukusora26.sbe.apidocs.AdminApiDocsController;
 import com.mirukusora26.sbe.access.AccountDirectoryController;
 import com.mirukusora26.sbe.access.BootstrapAccountController;
+import com.mirukusora26.sbe.bridge.DirectoryController;
 import com.mirukusora26.sbe.bridge.SchoolBridgeController;
 import com.mirukusora26.sbe.chat.ChatController;
 import com.mirukusora26.sbe.communications.CommunicationsController;
@@ -77,6 +78,7 @@ public class WebSecurityConfig {
                         AcademicDirectoryController.writeMatchers(),
                         OperationsController.writeMatchers(),
                         SchoolBridgeController.writeMatchers(),
+                        DirectoryController.writeMatchers(),
                         ChatController.writeMatchers(),
                         CommunicationsController.writeMatchers(),
                         WorkflowController.writeMatchers(),

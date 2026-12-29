@@ -15,6 +15,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub(crate) mod delegation;
+mod directory;
 mod roster;
 
 /// 학급 열람 승인, 명단 동기화, 사용자 위임 요청을 PostgreSQL 트랜잭션으로 처리한다.
@@ -64,7 +65,7 @@ async fn audit_service_read(
     id: &str,
 ) -> Result<(), Status> {
     sqlx::query("INSERT INTO audit_logs(request_id,service_id,actor_type,actor_service_account_id,event_type,action,resource_type,resource_id,result)
-        SELECT $1,service_id,'SERVICE',id,'ACCESS',$3,CASE WHEN $3='roster.delegated_read' THEN 'school_class' ELSE 'roster_snapshot' END,$4,'SUCCESS' FROM service_accounts WHERE token_hash=$2")
+        SELECT $1,service_id,'SERVICE',id,'ACCESS',$3,CASE WHEN $3='roster.delegated_read' THEN 'school_class' WHEN $3 LIKE 'directory.%' THEN 'directory_selection' ELSE 'roster_snapshot' END,$4,'SUCCESS' FROM service_accounts WHERE token_hash=$2")
         .bind(rid.to_string()).bind(hash.as_slice()).bind(action).bind(id).execute(db).await.map_err(db_error)?;
     Ok(())
 }
@@ -207,6 +208,76 @@ impl BridgeApi for SchoolBridge {
         .await?;
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(page))
+    }
+    /// 원본 유형과 원본 ID를 공통 그룹 ID로 바꾼다.
+    async fn resolve_directory_group(
+        &self,
+        request: Request<DirectorySource>,
+    ) -> Result<Response<DirectoryGroup>, Status> {
+        directory::resolve_directory_group(self, request).await
+    }
+    /// 관리자가 사용자 지정 그룹과 첫 버전을 만든다.
+    async fn create_directory_group(
+        &self,
+        request: Request<NewDirectoryGroup>,
+    ) -> Result<Response<DirectoryGroup>, Status> {
+        directory::create_directory_group(self, request).await
+    }
+    /// 버전 충돌 검사 후 사용자 지정 구성원을 교체한다.
+    async fn replace_directory_members(
+        &self,
+        request: Request<DirectoryMembership>,
+    ) -> Result<Response<DirectoryGroup>, Status> {
+        directory::replace_directory_members(self, request).await
+    }
+    /// 서비스 또는 교사 한 명에게 그룹을 공유하거나 회수한다.
+    async fn set_directory_grant(
+        &self,
+        request: Request<DirectoryGrant>,
+    ) -> Result<Response<DirectoryGroup>, Status> {
+        directory::set_directory_grant(self, request).await
+    }
+    /// 현재 교사와 서비스가 함께 승인받은 그룹을 찾는다.
+    async fn find_directory_groups(
+        &self,
+        request: Request<DirectorySearch>,
+    ) -> Result<Response<DirectoryGroups>, Status> {
+        directory::find_directory_groups(self, request).await
+    }
+    /// 허용된 그룹의 사용자 이름과 ID를 조회한다.
+    async fn find_directory_users(
+        &self,
+        request: Request<DirectorySearch>,
+    ) -> Result<Response<DirectoryUsers>, Status> {
+        directory::find_directory_users(self, request).await
+    }
+    /// 개별 지정한 사용자 전체가 승인 범위에 있는지 확인한다.
+    async fn resolve_directory_users(
+        &self,
+        request: Request<DirectoryIds>,
+    ) -> Result<Response<DirectoryUsers>, Status> {
+        directory::resolve_directory_users(self, request).await
+    }
+    /// 지정한 그룹과 개인을 합쳐 고정 또는 동기화 명단을 만든다.
+    async fn create_directory_selection(
+        &self,
+        request: Request<DirectorySelection>,
+    ) -> Result<Response<DirectoryUsers>, Status> {
+        directory::create_directory_selection(self, request).await
+    }
+    /// 본인 위임으로 현재 포함된 선택 ID만 확인한다.
+    async fn my_directory_selections(
+        &self,
+        request: Request<DirectorySelf>,
+    ) -> Result<Response<DirectoryMatches>, Status> {
+        directory::my_directory_selections(self, request).await
+    }
+    /// 소유 서비스와 교사의 유효 권한을 다시 검사하고 선택 명단을 읽는다.
+    async fn read_directory_selection(
+        &self,
+        request: Request<DirectoryRead>,
+    ) -> Result<Response<DirectoryUsers>, Status> {
+        directory::read_directory_selection(self, request).await
     }
 }
 impl SchoolBridge {

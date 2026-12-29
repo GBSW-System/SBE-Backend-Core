@@ -204,6 +204,126 @@ async fn delegation_rechecks_scope_resource_session_and_user_permission(
     Ok(())
 }
 
+/// 현재 담임과 담당 학급을 사용해 명단 위임 검증 요청을 준비한다.
+async fn teacher_delegation(api: &SchoolBridge) -> Result<ResolveRequest, Status> {
+    let request = DelegationRequest {
+        service_id: 80,
+        scope: "roster.delegated".into(),
+        class_id: Some(41),
+    };
+    let delegated = api.delegate(call(request.clone(), "teacher")).await?;
+    Ok(ResolveRequest {
+        token: delegated.into_inner().token,
+        scope: request.scope,
+        class_id: request.class_id,
+        ..Default::default()
+    })
+}
+
+/// 자격 증명을 잠그는 동안 회수된 권한은 잠금 전 스냅샷을 사용해 통과할 수 없다.
+#[sqlx::test(migrations = "./migrations")]
+async fn delegation_checks_grants_after_waiting_for_account(pool: PgPool) -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    let api = setup(&pool).await?;
+    let mut request = teacher_delegation(&api).await?;
+    let mut admin = pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM service_accounts WHERE id=61 FOR UPDATE")
+            .fetch_one(&mut *admin)
+            .await?;
+    let revoke = async {
+        // 임의의 지연 대신 검증 트랜잭션이 실제로 잠금을 기다리는 시점을 확인한다.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *admin)
+            .await?
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        sqlx::raw_sql(
+            "DELETE FROM service_account_permissions g USING permissions p
+             WHERE g.permission_id=p.id AND g.service_account_id=61
+               AND p.code='service-account.roster.delegated';
+             UPDATE service_accounts SET credential_revision=credential_revision+1 WHERE id=61;",
+        )
+        .execute(&mut *admin)
+        .await?;
+        admin.commit().await?;
+        anyhow::Ok(())
+    };
+    let (committed, result) = tokio::join!(revoke, api.resolve(call(request.clone(), "svc")));
+    committed?;
+    assert_eq!(result.unwrap_err().code(), Code::PermissionDenied);
+    assert_eq!(
+        teacher_delegation(&api).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    // 권한 없는 계정은 토큰의 형식·유효성도 구분할 수 없다.
+    request.token.clear();
+    assert_eq!(
+        api.resolve(call(request, "svc")).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    let uses: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_logs WHERE action='delegation.used'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(uses, 0);
+    Ok(())
+}
+
+/// 정책·계정·토큰 검사 순서와 발급 후 비활성화된 정책의 즉시 차단을 보장한다.
+#[sqlx::test(migrations = "./migrations")]
+async fn delegation_rejects_inactive_scope_and_invalid_credentials(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = setup(&pool).await?;
+    let request = teacher_delegation(&api).await?;
+    let check = |r, token| api.resolve(call(r, token));
+    let invalid_date = ResolveRequest {
+        week_of: Some("2026-01-12".into()),
+        ..request.clone()
+    };
+    assert_eq!(
+        check(invalid_date, "unknown").await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        check(request.clone(), "unknown").await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    let malformed = ResolveRequest {
+        token: String::new(),
+        ..request.clone()
+    };
+    assert_eq!(
+        check(malformed, "svc").await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    sqlx::query(
+        "UPDATE permissions SET is_active=FALSE WHERE code='service-account.roster.delegated'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        check(request, "svc").await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        teacher_delegation(&api).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    Ok(())
+}
+
 /// 두 서비스가 승인된 같은 학적 기능을 사용하더라도 위임 토큰과 서비스 권한은 공유하지 않는다.
 #[sqlx::test(migrations = "./migrations")]
 async fn self_placements_are_scoped_and_preserve_legacy_week(pool: PgPool) -> anyhow::Result<()> {
@@ -604,3 +724,6 @@ async fn old_year_snapshot_and_live_delegation_limit(pool: PgPool) -> anyhow::Re
     );
     Ok(())
 }
+
+#[path = "directory/tests.rs"]
+mod directory_tests;

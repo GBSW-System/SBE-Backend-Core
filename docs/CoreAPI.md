@@ -2,7 +2,7 @@
 
 Java 서브 백엔드가 **Spring `RestClient`로 코어 REST API를 호출하는 방법**을 정리합니다. 각 API 표에서 경로·인증·요청 필드와 Java 응답 타입을 확인할 수 있습니다.
 
-Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 113개와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 있습니다.
+Java 게이트웨이와 Rust 코어 사이의 업무 gRPC 167개는 [원본 계약](../contract/proto)에 있습니다. 주요 메시지와 상태 확인 메서드 2개는 [코어 개발자용 부록](#grpc)에 정리했습니다.
 
 실행 환경은 패치된 JDK 25.0.5 이상과 PostgreSQL 18.7 이상을 사용합니다. 코어는 마이그레이션 전에 실제 DB 서버 버전을 확인합니다. 기존 5432 서버를 사용하는 경우 먼저 데이터 백업과 DB의 마이너 버전 업데이트를 완료하세요.
 
@@ -17,13 +17,13 @@ Java → Rust의 기본 전송은 서버 인증 TLS입니다. `./run.sh`는 로�
 3. [계정·인증·권한](#identity) — [로그인·비밀번호](#login) · [개인정보·환경설정](#profiles) · [권한 등록·조회·부여](#permissions)
 4. [서비스 등록·서비스 계정·설정 이력·포트](#services) — [서비스 등록·계정 발급](#registration) · [설정·리비전 복원](#configuration) · [포트 보고·조회](#ports)
 5. [학사·조직·동아리](#academics) — [학적·배정 이력](#enrollment) · [명단·동아리·일괄 배정](#academic-catalog)
-6. [학적 연동·사용자 위임](#bridge)
+6. [학적 연동·사용자 위임](#bridge) · [공용 그룹 디렉터리와 선택 명단](#group-directory)
 7. [서비스 운영·감사·모니터링](#operations) — [계정 유지보수·점검](#maintenance) · [설정 스키마·플래그](#flags) · [감사·지표](#audit)
 8. [이벤트·작업 실행](#events)
 9. [개인·전체·그룹·AI 채팅](#chat)
 10. [알림함·공지](#communications)
 11. [일정·신청 및 승인](#workflows)
-12. [서비스 확장 순서와 검증 기준](#extension-plan)
+12. [서비스 확장 순서와 검증 기준](#extension-plan) · [로컬 통합 실행과 성능 비교](#integration)
 13. [부록 · 코어 내부 gRPC 서비스, 메서드, 메시지 타입](#grpc)
 
 <a id="java"></a>
@@ -443,6 +443,58 @@ INSERT INTO permissions (code, name, is_system, delegation_enabled)
 VALUES ('service-account.sample.read', '샘플 조회 위임', true, true);
 ```
 
+<a id="group-directory"></a>
+
+### 공용 그룹 디렉터리와 선택 명단
+
+관리자는 `core.academics.manage`로 그룹을 만들고 공유합니다. 교사는 활성 `TEACHER` 프로필과 전역 권한 `school.groups.teach`가 필요합니다. 접근 관리자가 [사용자 또는 역할에 부여](#permissions)합니다. 서비스 계정에는 교사용 `groups.teach`, 본인 확인용 `groups.self`를 필요한 범위만 부여합니다. 교사가 담당하거나 공유받은 그룹 중 **호출 서비스에도 승인된 그룹**만 조회할 수 있습니다.
+
+`Group`은 `{groupId: long, kind: String, name: String, revision: long}`입니다. 원본 ID가 같아도 학급(`CLASS`), 동아리(`CLUB`), 학과·부서(`DEPARTMENT`)는 서로 다른 `groupId`를 가집니다. 수동 그룹은 `CUSTOM`입니다.
+
+| 관리자 경로 | 입력 | 반환 |
+| --- | --- | --- |
+| `POST /admin/directory/groups/resolve` | `{kind: String, sourceId: long}` · 학급, 동아리, 학과·부서 | `200 Group` |
+| `POST /admin/directory/groups` | `{name: String, userIds: List<Long>}` · 이름 1~100자, 활성 사용자 최대 5,000명 | `201 Group` |
+| `PUT /admin/directory/groups/{groupId}/members` | 사용자 지정 그룹의 전체 구성원 `{expectedRevision: long, userIds: List<Long>}` · `[]`로 비움 | `200 Group` · 버전 충돌 `409` |
+| `PUT /admin/directory/groups/{groupId}/teachers/{teacherId}` | `{expiresAtUnixSeconds?: Long}` · 미래 Unix 초, 생략 시 만료 없음 | `200 Group` |
+| `DELETE /admin/directory/groups/{groupId}/teachers/{teacherId}` | 본문 없음 | `200 Group` |
+| `PUT /admin/directory/groups/{groupId}/services/{serviceId}` | 학급 외 그룹에 `{expiresAtUnixSeconds?: Long}` | `200 Group` |
+| `DELETE /admin/directory/groups/{groupId}/services/{serviceId}` | 학급 외 그룹, 본문 없음 | `200 Group` |
+
+학급의 서비스 승인은 위의 `roster-scopes`에서 **원본 classId**로 관리합니다. 현재 학년도 담임과 동아리 지도교사는 기본 담당자입니다. 명시적 회수나 공유 만료가 기본 담당보다 우선합니다. 학급은 서울 기준 오늘 효력이 있는 배정과 정정을 사용합니다. 동아리는 현재 가입자, 학과·부서는 해당 학급 학생과 소속 교사를 포함합니다.
+
+아래 요청은 모두 `POST`이며 서비스 계정 Bearer를 사용합니다. `token`은 `POST /me/delegations`에서 해당 서비스에 발급한 사용자 위임 토큰입니다. 교사 요청에는 `groups.teach`, 본인 요청에는 `groups.self`를 사용하고 `classId`는 생략합니다. 경로의 `D`는 `/service-account/delegations/directory`입니다.
+
+| 경로 | JSON 본문 | 반환 |
+| --- | --- | --- |
+| `D/groups/search` | `{token: String, kind?: String, query?: String, afterId?: Long, limit?: Integer}` | `200 {items: List<{groupId: long, kind: String, name: String}>, nextAfterId?: Long}` |
+| `D/groups/{groupId}/members` | `{token: String, query?: String, afterId?: Long, limit?: Integer}` | `200 People` |
+| `D/users/search` | `{token: String, query?: String, afterId?: Long, limit?: Integer}` · 이름 일부, 정확한 학번 또는 사용자 ID | `200 People` |
+| `D/users/resolve` | `{token: String, userIds: List<Long>, afterId?: Long, limit?: Integer}` · 1~500명, 범위 밖 ID가 섞이면 전체 거절 | `200 People` |
+| `D/selections/resolve` | `{token: String, groupIds?: List<Long>, userIds?: List<Long>, excludeUserIds?: List<Long>, mode: String, limit?: Integer}` | `200 People`과 `selectionId: String`(UUID) |
+| `/service-account/directory/selections/{selectionId}/members` | `{token?: String, afterId?: Long, limit?: Integer}` · 서비스 계정의 `groups.teach`로 재조회 | `200 People`과 같은 `selectionId` |
+| `D/my-selections` | `{token: String}` · 일반 사용자 본인 | `200 {selectionIds: List<String>}` · 현재 서비스에서 본인이 포함된 유효한 선택만 |
+
+- `People`은 `{items: List<{userId: long, name: String}>, nextAfterId?: Long}`입니다. 검색어는 최대 100자, 페이지 기본 크기는 100, 허용 범위는 1~500입니다. `afterId`는 직전 응답의 `nextAfterId`이고 마지막 페이지에서는 이 필드를 생략합니다.
+- 선택은 그룹 최대 100개와 직접 지정 사용자 최대 500명의 합집합에서 중복과 제외(최대 500명)를 뺍니다. 그룹 또는 직접 지정은 하나 이상 필요합니다. 직접 지정은 현재 승인된 그룹의 구성원만 가능하며, 선택한 그룹 우선·그룹 ID순으로 근거 하나를 기록합니다.
+- `SNAPSHOT`은 생성 시점 구성원을 고정합니다. `SYNC`는 매번 현재 그룹을 반영하며 직접 지정한 사용자와 제외는 유지합니다. 제외가 가장 우선합니다. 가입·탈퇴가 있을 때 전체 동기화는 첫 페이지부터 다시 읽습니다.
+- 교사가 명단을 열면 **매 페이지**에 현재 교사의 `groups.teach` 위임을 `token`으로 보냅니다. 원 교사와 조회 교사, 서비스 모두 선택한 그룹과 직접 지정의 근거 그룹 전체에 대해 현재 승인을 받아야 합니다. 공동 담당자나 새 소유자도 동일합니다. 위임 오류·권한 거부 시 토큰을 빼고 재시도하지 않습니다.
+- 사용자 요청과 독립된 서비스 동기화만 `token`을 생략합니다. 이때도 원 교사와 서비스의 권한은 확인합니다. 명시적 `null`은 `400`, 빈 문자열과 다른 scope의 위임은 `401`입니다.
+- 서비스에는 `selectionId`만 저장합니다. 코어는 원 교사와 서비스 ID, 선택의 근거를 보관하고 위임 토큰은 보관하지 않습니다. 다음 페이지부터 재조회 경로를 사용합니다. 비활성 사용자는 두 모드 모두 제외합니다.
+- 승인된 빈 명단은 `200`과 `items: []`입니다. 교사 정지·권한 회수 또는 필요한 공유 만료·회수 시 재조회는 `403`이고 본인 목록에서 빠집니다. 타 서비스의 선택 ID는 `404`입니다. 응답이 거부되면 이전에 받은 명단으로 계속 접근을 허용하지 않습니다.
+
+**명단 조회 검증.** PostgreSQL 18.7의 별도 DB에 합성 계정 24,100개, 배정 이력 72,000건, 선택 20,000건, 고정 명단 120만 행을 넣었습니다. 초기 구현과 같은 권한 조건에서 반별 후보를 먼저 좁히고 본인 선택은 사용자·그룹 인덱스로 찾도록 바꿨습니다. 학과, 한 학급, 여러 학급, 수동 그룹, 혼합 그룹, 학번 검색, 본인 선택, 동기화, 고정 명단 9가지 조회 결과가 모두 일치했습니다.
+
+| SQL 실행 시간 중앙값 | 초기 구현 | 변경 후 |
+| --- | ---: | ---: |
+| 학과 구성원 | 69.72 ms | 14.57 ms |
+| 5개 학급 합집합 | 19.77 ms | 5.98 ms |
+| 본인 선택 ID | 5.28 ms | 1.33 ms |
+| 동기화 명단 | 1.24 ms | 0.41 ms |
+| 고정 명단 | 1.14 ms | 0.35 ms |
+
+같은 데이터의 두 복사본에서 `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`를 1회 예열 후 9회 실행했습니다. 페이지 요청은 첫 100명과 다음 페이지 확인용 1명을 조회했습니다. 수치는 DB 실행 시간이며 쿼리 계획, HTTP, gRPC, 네트워크 시간은 제외했습니다.
+
 <a id="operations"></a>
 
 ## 서비스 운영과 감사
@@ -688,6 +740,8 @@ Java 게이트웨이가 실행되는 SBackEnd 루트의 `.env`에 `SBE_AI_CHAT_E
 
 `GET /api/sbe/student/index.html`에서 학교 계정으로 로그인하면 알림함, 확인할 공지, 다가오는 일정·신청 마감, 내 신청 상태를 볼 수 있습니다.
 
+알림 6개를 요청해 다음 페이지가 없으면 이 목록에서 안 읽은 수를 계산합니다. 다음 페이지가 있으면 첫 목록을 먼저 보여 주고 전체 개수를 별도로 조회합니다. 목록만 실패해도 전체 개수와 다른 카드는 각각 표시합니다. 세션이 만료되면 화면과 진행 중인 요청을 정리합니다.
+
 알림 등록은 서비스 계정 Bearer 토큰으로 호출합니다. 발신 서비스는 코어가 토큰에서 확인합니다. 서버가 등록한 알림 유형과 수신 범위를 검사하며, 사용자의 알림 수신 설정도 따릅니다. 서비스별로 같은 멱등 키와 같은 내용을 재전송하면 기존 알림 ID를 반환합니다. 알림함은 본인 세션으로 읽고 수정합니다.
 
 | 메서드·경로 | 입력 | 응답 |
@@ -763,6 +817,64 @@ Java 서브 백엔드는 Starter의 `CoreCalendarClient`에서 `create`, `update
 **SOJ 추천 검증** — `GET /api/soj/problems/recommendations?limit=10`은 SOJ가 `oj.self` 위임으로 학생 본인을 확인하고, 열람 가능한 게시 문제 중 아직 맞히지 못한 문제를 고릅니다. SOJ가 로지스틱 회귀 모델을 학습·배포합니다. 문제 난이도·태그와 당시 본인의 풀이 이력으로 첫 시도 정답 확률을 추정하고 목표 구간에 가까운 후보를 우선합니다. 제출 소스나 다른 학생의 이력은 특징과 응답에서 제외합니다.
 
 모델과 난이도·태그 기반 기본 추천을 같은 시간순 평가 구간에서 비교합니다. 미래 판정이 섞이지 않는지, 확률 구간별 실제 정답률과 추천 순위가 어떤지 확인합니다. 이력 부족·모델 로드 실패 시 기본 추천으로 전환하고 응답에서 추천 방식과 모델 적용 여부를 구분합니다. 합성 데이터만 사용했다면 실데이터 성능은 미검증으로 표시합니다.
+
+<a id="integration"></a>
+
+### 로컬 통합 실행과 성능 비교
+
+Git 체크아웃 `SBackEnd/`, `SLBE/`, `SOJ/`를 같은 상위 폴더에 둡니다. JDK 25.0.5 이상인 25 계열로 `JAVA_HOME`을 설정하고 Python 3.10 이상, curl, Docker Compose의 `--wait`와 BuildKit을 준비합니다. 첫 빌드는 인터넷 연결이 필요합니다. `SBackEnd/`에서 아래 명령 하나로 [통합 Compose](../compose.integration.yaml)를 실행합니다.
+
+```bash
+python3 scripts/integration/stack.py judge
+```
+
+- `core`는 Core Java·Rust와 PostgreSQL만으로 로그인, 학생 홈, 위임 및 권한 회수를 확인합니다. 다른 저장소가 필요 없습니다.
+- `mock`은 SLBE·SOJ까지 구동하고 모의 워커가 정해진 결과를 보냅니다. 제출 코드는 실행하지 않습니다.
+- `judge`는 SOJ의 DMOJ 이미지로 고정된 Python 덧셈 예제 두 케이스를 채점합니다. 같은 키로 재전송해도 제출자 알림이 한 건이고 비교 계정은 0건인지 확인합니다. 모든 모드에서 검증용 컨테이너가 절차를 실행합니다.
+
+[실행 스크립트](../scripts/integration/stack.py)가 저장소별 소스를 임시 경로에 복사하고 Java JAR을 빌드합니다. 두 서비스에 [Starter v0.3.0](https://github.com/GBSW-System/SubBackEndStarter/releases/tag/v0.3.0)의 고정 SHA-256과 일치하는 ZIP을 사용하며 내장 JAR도 대조합니다. 이미 받은 ZIP은 `--starter 경로`로 지정합니다. `--offline`은 Gradle 캐시에만 적용됩니다.
+
+기존 `.env`와 운영 DB는 사용하지 않습니다. 임시 PostgreSQL 18.7에 앱별 DB와 역할을 만들고 SQLx 26 이상, 관리자 첫 로그인과 DB 준비 응답을 확인합니다. 재학생 두 명과 서비스 계정을 발급한 뒤 SLBE 테이블, SOJ Flyway 10 이상, 사용자 위임을 거친 학교 등록과 문제 게시를 확인합니다. 급식 응답은 모의 NEIS가 제공합니다.
+
+**API 직접 확인**은 `python3 scripts/integration/stack.py mock --inspect`로 실행합니다. 완료 후 출력되는 `env SBE_LAB=… docker compose … exec -T probe python probe.py inspect` 명령 전체를 다른 터미널에 붙여 넣으면 DB 준비 상태, 알림 수, SOJ 상태와 예시 급식이 나옵니다. 원래 터미널에서 Enter를 누르면 해당 실행의 컨테이너와 볼륨을 제거합니다. 기본 실행은 자동으로 정리합니다.
+
+**사용 범위**는 합성 데이터와 정해진 예제를 사용하는 개발 검증입니다. 앱들이 컨테이너 안의 루프백을 공유하고 호스트에 포트를 열지 않습니다. 외부 배포용 TLS, 서비스 간 네트워크 분리, 임의 제출 코드의 격리는 별도로 검증해야 합니다.
+
+#### 같은 부하로 비교하기
+
+```bash
+python3 scripts/integration/stack.py judge --samples 200 --submissions 20 --baseline
+python3 scripts/integration/stack.py judge --samples 200 --submissions 20
+```
+
+기준 실행은 로컬 Git에 있는 Core `78b7989`, SLBE `380bef6`, SOJ `30aaef7`(Flyway 9)을 사용합니다. 다음 실행은 각 저장소의 저장된 현재 파일을 사용합니다. 체크아웃은 변경하지 않습니다. 변경 후 같은 명령을 순서대로 다시 실행해 JSON 결과를 비교합니다.
+
+| 지표 | 측정 범위 |
+| --- | --- |
+| HTTP `p95_ms`, `error_rate` | 각 경로 동시 4건, 예열 20건 후 지정 횟수. 성공 요청의 95백분위와 전체 요청 중 실패 비율입니다. 추천은 공개 문제 1개와 이력이 없는 학생 기준입니다. |
+| 학생 홈 | Node가 게이트웨이의 실제 `home.js`를 실행합니다. 발급된 세션을 넣고 10회 예열 후 한 화면씩 카드 완료까지 측정합니다. 로그인과 브라우저 렌더링은 제외합니다. 제출 7건 이상이면 여러 페이지의 알림도 측정합니다. |
+| `calls_per_unit` | 앱별 `pg_stat_statements` 호출 수 차이를 요청 또는 화면 수로 나눕니다. 감사 기록을 포함하며 트랜잭션 제어, 알려진 백그라운드 폴링과 트리거 내부 SQL은 제외합니다. 잔여 백그라운드 호출이 섞일 수 있습니다. `neis`는 식단 요청만 셉니다. 주말 빈 결과는 해당 테스트 행의 만료 시각을 3분 앞당겨 두 번째 요청을 보냅니다. |
+| 채점 | 동일 문제를 한 건씩 제출합니다. 최초 제출 HTTP 시간, DB의 `submitted_at → started_at` 대기 시간, `started_at → finished_at` 처리 시간을 분리합니다. 알림 대기는 처리 시간에서 제외합니다. `--submissions`는 실제 워커에서 1~30건을 지원합니다. |
+
+학생 홈의 독립 실패와 세션 종료 동작은 Node 22 이상에서 `node --test scripts/test_student_home.cjs`로 확인합니다.
+
+#### 로컬 합성 데이터 측정 예시
+
+위 명령으로 ARM64 Docker에서 측정한 한 쌍의 결과입니다. 두 실행 모두 측정한 요청과 화면의 오류율은 0%였습니다. 시간은 p95 밀리초이며 SQL은 한 요청 또는 한 화면당 횟수입니다.
+
+| 경로 | 기준 → 변경 후 시간 | 기준 → 변경 후 SQL |
+| --- | ---: | ---: |
+| 학생 본인 위임 | 8.05 → 6.22 | 5 → 3 |
+| 급식 관리 위임 | 4.05 → 3.70 | 8 → 6 |
+| 주간 학급 배정 위임 | 2.93 → 3.03 | 7 → 5 |
+| 학생 홈 알림 1건 | 4.93 → 4.15 | 26 → 22 |
+| 학생 홈 알림 20건 | 4.97 → 5.92 | 26 → 26 |
+| 캐시된 급식 | 2.48 → 2.51 | 1 → 1 |
+| 추천 후보 1개 | 9.14 → 11.81 | Core 5 → 3, SOJ 3 → 3 |
+
+첫 급식은 두 버전 모두 SQL 15회, 모의 NEIS 1회였고 캐시 적중 시 NEIS 호출은 없었습니다. 주말 빈 결과를 3분 간격으로 두 번 조회한 경우 NEIS 호출은 2회에서 1회로 줄었습니다. 여러 페이지의 알림은 첫 목록을 받은 뒤 총계를 요청하므로 최초 완료 시간이 늘 수 있습니다. 추천과 주간 배정의 지연 시간은 실행마다 변동했습니다.
+
+실제 DMOJ에서 각 20건 모두 AC였고 제출별 알림은 제출자 1건, 비교 계정 0건이었습니다. 제출 HTTP는 7.38 → 7.64ms, 큐 대기는 407.96 → 2.80ms, 채점 처리는 137.12 → 124.56ms였습니다. 이 수치는 단일 워커 순차 제출 기준입니다. 워커 로그에 `seccomp_rule_add` 경고가 남아 있어 임의 코드 격리 여부는 확인되지 않았습니다.
 
 <a id="grpc"></a>
 
@@ -1053,6 +1165,16 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | `Delegate` | [`DelegationRequest`](#pb-sbe-bridge-v1-delegationrequest) | [`Delegation`](#pb-sbe-bridge-v1-delegation) | 사용자 위임 토큰 발급 |
 | `Resolve` | [`ResolveRequest`](#pb-sbe-bridge-v1-resolverequest) | [`Subject`](#pb-sbe-bridge-v1-subject) | 위임 토큰과 대상 업무 권한 확인 |
 | `DelegatedRoster` | [`ResolveRequest`](#pb-sbe-bridge-v1-resolverequest) | [`RosterPage`](#pb-sbe-bridge-v1-rosterpage) | 위임 범위의 학급 명단 조회 |
+| `ResolveDirectoryGroup` | [`DirectorySource`](#pb-sbe-bridge-v1-directorysource) | [`DirectoryGroup`](#pb-sbe-bridge-v1-directorygroup) | 그룹 ID 변환 |
+| `CreateDirectoryGroup` | [`NewDirectoryGroup`](#pb-sbe-bridge-v1-newdirectorygroup) | [`DirectoryGroup`](#pb-sbe-bridge-v1-directorygroup) | 사용자 지정 그룹 생성 |
+| `ReplaceDirectoryMembers` | [`DirectoryMembership`](#pb-sbe-bridge-v1-directorymembership) | [`DirectoryGroup`](#pb-sbe-bridge-v1-directorygroup) | 구성원 교체 |
+| `SetDirectoryGrant` | [`DirectoryGrant`](#pb-sbe-bridge-v1-directorygrant) | [`DirectoryGroup`](#pb-sbe-bridge-v1-directorygroup) | 교사 또는 서비스 공유·회수 |
+| `FindDirectoryGroups` | [`DirectorySearch`](#pb-sbe-bridge-v1-directorysearch) | [`DirectoryGroups`](#pb-sbe-bridge-v1-directorygroups) | 승인 그룹 검색 |
+| `FindDirectoryUsers` | [`DirectorySearch`](#pb-sbe-bridge-v1-directorysearch) | [`DirectoryUsers`](#pb-sbe-bridge-v1-directoryusers) | 승인 구성원 검색 |
+| `ResolveDirectoryUsers` | [`DirectoryIds`](#pb-sbe-bridge-v1-directoryids) | [`DirectoryUsers`](#pb-sbe-bridge-v1-directoryusers) | 개별 사용자 확인 |
+| `CreateDirectorySelection` | [`DirectorySelection`](#pb-sbe-bridge-v1-directoryselection) | [`DirectoryUsers`](#pb-sbe-bridge-v1-directoryusers) | 고정·동기화 명단 생성 |
+| `MyDirectorySelections` | [`DirectorySelf`](#pb-sbe-bridge-v1-directoryself) | [`DirectoryMatches`](#pb-sbe-bridge-v1-directorymatches) | 본인 포함 선택 ID 조회 |
+| `ReadDirectorySelection` | [`DirectoryRead`](#pb-sbe-bridge-v1-directoryread) | [`DirectoryUsers`](#pb-sbe-bridge-v1-directoryusers) | 명단 재조회 |
 
 **sbe.bridge.v1 메시지 필드** · [계약 파일](../contract/proto/school_bridge.proto)
 
@@ -1071,6 +1193,19 @@ protobuf 표기에서 `?`는 명시적으로 생략 가능한 필드, `T[]`는 r
 | <a id="pb-sbe-bridge-v1-scopelistrequest"></a>`ScopeListRequest` | `service_id: int64`, `after_class_id: int64` |
 | <a id="pb-sbe-bridge-v1-scopelist"></a>`ScopeList` | `revision: int64`, `class_ids: int64[]`, `has_more: bool` |
 | <a id="pb-sbe-bridge-v1-dayclass"></a>`DayClass` | `date: string`, `class_id?: int64` |
+| <a id="pb-sbe-bridge-v1-directorysource"></a>`DirectorySource` | `kind: string`, `source_id: int64` |
+| <a id="pb-sbe-bridge-v1-directorymembership"></a>`DirectoryMembership` | `group_id: int64`, `expected_revision: int64`, `user_ids: int64[]` |
+| <a id="pb-sbe-bridge-v1-directorygrant"></a>`DirectoryGrant` | `group_id: int64`, `teacher_id?: int64`, `service_id?: int64`, `granted: bool`, `expires_at_unix_seconds?: int64` · `target`은 두 대상 중 하나만 지정 |
+| <a id="pb-sbe-bridge-v1-directorygroup"></a>`DirectoryGroup` | `group_id: int64`, `kind: string`, `name: string`, `revision: int64` |
+| <a id="pb-sbe-bridge-v1-directoryuser"></a>`DirectoryUser` | `user_id: int64`, `name: string` |
+| <a id="pb-sbe-bridge-v1-directorysearch"></a>`DirectorySearch` | `token: string`, `query: string`, `kind: string`, `group_id?: int64`, `after_id: int64`, `limit: int32` |
+| <a id="pb-sbe-bridge-v1-directoryids"></a>`DirectoryIds` | `token: string`, `user_ids: int64[]`, `after_id: int64`, `limit: int32` |
+| <a id="pb-sbe-bridge-v1-directorygroups"></a>`DirectoryGroups` | `items: DirectoryGroup[]`, `next_after_id?: int64` |
+| <a id="pb-sbe-bridge-v1-directoryusers"></a>`DirectoryUsers` | `items: DirectoryUser[]`, `next_after_id?: int64`, `selection_id?: string` |
+| <a id="pb-sbe-bridge-v1-directoryselection"></a>`DirectorySelection` | `token: string`, `group_ids: int64[]`, `user_ids: int64[]`, `exclude_user_ids: int64[]`, `mode: string`, `limit: int32` |
+| <a id="pb-sbe-bridge-v1-directoryread"></a>`DirectoryRead` | `selection_id: string`, `after_id: int64`, `limit: int32`, `token?: string` |
+| <a id="pb-sbe-bridge-v1-directoryself"></a>`DirectorySelf` | `token: string` |
+| <a id="pb-sbe-bridge-v1-directorymatches"></a>`DirectoryMatches` | `selection_ids: string[]` |
 
 <a id="grpc-operations"></a>
 
